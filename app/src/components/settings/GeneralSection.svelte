@@ -171,7 +171,7 @@
 
   <section class="set-group">
     <h2 class="set-group__title">Trải nghiệm sử dụng</h2>
-    <div class="k-card set-card set-card--accordions">
+    <div class="set-accordions">
       <AccordionSection
         title="Âm thanh"
         summary={settingsStore.values['audio.enabled'] ? 'Bật' : 'Tắt'}
@@ -239,8 +239,6 @@
         </div>
       </AccordionSection>
 
-      <div class="acc-divider"></div>
-
       <AccordionSection
         title="Thông báo"
         summary={settingsStore.values['notification.enabled'] ? 'Bật' : 'Tắt'}
@@ -304,8 +302,6 @@
         </div>
       </AccordionSection>
 
-      <div class="acc-divider"></div>
-
       <AccordionSection
         title="Phím tắt"
         summary="Quản lý"
@@ -344,8 +340,6 @@
           </div>
         </div>
       </AccordionSection>
-
-      <div class="acc-divider"></div>
 
       <AccordionSection
         title="Tùy chọn nâng cao"
@@ -521,9 +515,10 @@
     color: var(--text-secondary);
   }
 
-  .acc-divider {
-    height: 1px;
-    background: var(--border);
+  .set-accordions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .acc-body {

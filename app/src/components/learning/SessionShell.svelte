@@ -148,7 +148,7 @@
                 onclick={() => toggleChapter(chapter.id)}
               >
                 <Icon name={isExpanded ? 'chevron-down' : 'chevron-right'} size={14} />
-                <span>Chương {chapter.order}. {chapter.title.split(' ').slice(0, 2).join(' ')}</span>
+                <span class="toc-ch__title">{chapter.title}</span>
               </button>
 
               {#if isExpanded}
@@ -362,6 +362,12 @@
 
   .toc-ch__toggle:hover {
     background: var(--surface-hover);
+  }
+
+  .toc-ch__title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .toc-ch__items {

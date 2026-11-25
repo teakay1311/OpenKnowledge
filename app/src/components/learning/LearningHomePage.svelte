@@ -79,11 +79,11 @@
     <div class="k-card learn-home__continue-card">
       <span class="k-overline">TIẾP TỤC HỌC</span>
       <h2 class="learn-home__continue-title">
-        {activeChapter ? `Chương ${activeChapter.order}. ${activeChapter.title}` : topic.currentChapterLabel}
+        {activeChapter ? activeChapter.title : topic.currentChapterLabel}
       </h2>
       <p class="k-body-sm k-text-secondary">
         {activeLesson
-          ? `Bài ${activeLesson.order} · ${activeLesson.title} · Slide ${activeLesson.currentSlideIndex ?? 2}/${activeLesson.slideCount}`
+          ? `${activeLesson.title} · Slide ${activeLesson.currentSlideIndex ?? 2}/${activeLesson.slideCount}`
           : 'Bắt đầu bài học đầu tiên'}
       </p>
       <div class="learn-home__card-actions">
@@ -121,7 +121,7 @@
         >
           <span class="learn-home__chapter-num k-tabular">{String(chapter.order).padStart(2, '0')}</span>
           <span class="learn-home__chapter-info">
-            <span class="learn-home__chapter-title">Chương {chapter.order}. {chapter.title}</span>
+            <span class="learn-home__chapter-title">{chapter.title}</span>
             <span class="k-caption k-text-muted">{chapterMeta(chapter)}</span>
           </span>
           <span

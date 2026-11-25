@@ -241,6 +241,11 @@
     overflow: hidden;
   }
 
+  .data-card :global(.k-accordion) {
+    border: none;
+    border-radius: 0;
+  }
+
   .storage-summary {
     padding: 14px 16px;
     display: flex;
