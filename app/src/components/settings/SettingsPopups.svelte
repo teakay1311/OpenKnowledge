@@ -62,6 +62,18 @@
       conflictMessage = '';
     }
   }
+  const pop43Confirmed = $derived(spec === 'POP-43-confirmed');
+  const pop43Description = $derived(
+    pop43Confirmed
+      ? 'Xóa vĩnh viễn kiến thức, nguồn lưu trong app và tiến độ. Giữ model, bản sao lưu và file ngoài.'
+      : 'Xóa vĩnh viễn dữ liệu học trong ứng dụng. Hãy sao lưu trước nếu cần giữ lại. Không xóa model, backup hoặc tài liệu gốc bên ngoài.',
+  );
+  const pop43Impacts = $derived(
+    pop43Confirmed
+      ? []
+      : ['Chủ đề, chương, bài và tài liệu nguồn', 'Flashcard, Q&A, Mini Game và lịch ôn'],
+  );
+  const pop43InitialText = $derived(pop43Confirmed ? 'XÓA' : '');
 </script>
 
 {#if spec === 'POP-31' || spec === 'POP-31-valid'}
@@ -199,18 +211,11 @@
 {:else if spec === 'POP-43' || spec === 'POP-43-confirmed'}
   <ConfirmDialog
     title="Xóa toàn bộ kiến thức?"
-    description={spec === 'POP-43-confirmed'
-      ? 'Xóa vĩnh viễn kiến thức, nguồn lưu trong app và tiến độ. Giữ model, bản sao lưu và file ngoài.'
-      : 'Xóa vĩnh viễn dữ liệu học trong ứng dụng. Hãy sao lưu trước nếu cần giữ lại. Không xóa model, backup hoặc tài liệu gốc bên ngoài.'}
-    impactItems={spec === 'POP-43-confirmed'
-      ? []
-      : [
-          'Chủ đề, chương, bài và tài liệu nguồn',
-          'Flashcard, Q&A, Mini Game và lịch ôn',
-        ]}
+    description={pop43Description}
+    impactItems={pop43Impacts}
     requireTextMatch="XÓA"
     requireTextLabel="Nhập XÓA để xác nhận"
-    initialTypedText={spec === 'POP-43-confirmed' ? 'XÓA' : ''}
+    initialTypedText={pop43InitialText}
     confirmLabel="Xóa dữ liệu"
     destructive={true}
     width={520}

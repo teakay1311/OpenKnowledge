@@ -72,14 +72,14 @@
 
   .k-textarea {
     width: 100%;
-    min-height: 88px;
-    padding: 10px 12px;
+    min-height: 54px;
+    padding: 8px 12px;
     background: var(--surface);
     border: 1px solid var(--control-border);
     border-radius: var(--radius-button);
     color: var(--text);
     font-size: var(--text-body);
-    line-height: 1.5;
+    line-height: 1.45;
     resize: vertical;
   }
 

@@ -23,11 +23,21 @@ test.describe('Real Production App E2E Interactive Flows', () => {
     await expect(page.getByRole('dialog', { name: 'Nhập tài liệu' })).toBeVisible();
     await page.keyboard.press('Escape');
 
-    // 4. Switch to Library tab -> Topic Detail -> Sub-tabs -> Lesson Editor
+    // 3b. Global shortcut Ctrl/Cmd+N -> opens Create Topic modal (POP-06)
+    await page.keyboard.press('Control+n');
+    await expect(page.getByRole('dialog', { name: 'Tạo chủ đề' })).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    // 4. Switch to Library tab -> Topic Detail -> SourceViewer -> Sub-tabs
     await page.getByRole('button', { name: 'Thư viện', exact: true }).click();
     await expect(page.getByText('Thư viện kiến thức')).toBeVisible();
     await page.getByText('AI & Prompt').first().click();
     await expect(page.getByText('Tài liệu nguồn')).toBeVisible();
+    await page.getByRole('button', { name: 'Xem' }).first().click();
+    await expect(page.getByLabel('Xem tài liệu nguồn')).toBeVisible();
+    await page.getByRole('button', { name: 'Mở ngoài' }).click();
+    await expect(page.getByText(/Mở tài liệu gốc ngoài ứng dụng/)).toBeVisible();
+    await page.getByRole('button', { name: 'Đóng xem nguồn' }).click();
     await page.getByRole('tab', { name: /Slide/ }).click();
     await page.getByRole('tab', { name: /Flashcard/ }).click();
     await page.getByRole('tab', { name: /Q&A/ }).click();

@@ -143,7 +143,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 12px;
+    padding: 8px 12px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-button);
@@ -164,17 +164,16 @@
   .imp-files {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    max-height: 180px;
-    overflow-y: auto;
+    gap: 6px;
+    max-height: none;
   }
 
   .imp-file-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 38px;
-    padding: 6px 12px;
+    min-height: 34px;
+    padding: 4px 10px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-button);
@@ -226,8 +225,8 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
-    padding-top: 2px;
+    gap: 4px;
+    padding-top: 0;
   }
 
   .imp-policy__text {

@@ -53,7 +53,8 @@
 
   let searchOpen = $state(false);
   let importOpen = $state(false);
-  let draggingOver = $state(false);
+  let dragDepth = $state(0);
+  const draggingOver = $derived(dragDepth > 0);
   let topicPickerOpen = $state(false);
   let libraryPopup = $state<LibraryPopupSpec | null>(null);
   let learningPopup = $state<LearningPopupSpec | null>(null);
@@ -146,6 +147,7 @@
       else if (k === '3') { e.preventDefault(); appStore.setTab('learning'); }
       else if (k === 'k') { e.preventDefault(); searchOpen = !searchOpen; }
       else if (k === 'o') { e.preventDefault(); importOpen = true; }
+      else if (k === 'n') { e.preventDefault(); appStore.setTab('library'); libraryPopup = 'POP-06'; }
       else if (k === 'b') { e.preventDefault(); appStore.toggleSidebar(); }
       else if (k === ',') { e.preventDefault(); void openSettings(); }
       else if (k === '=' || k === '+') { e.preventDefault(); settingsStore.stepUiScale(1); }
@@ -259,11 +261,19 @@
 <div
   class="app-root"
   role="application"
-  ondragover={(e) => { e.preventDefault(); draggingOver = true; }}
-  ondragleave={() => { draggingOver = false; }}
+  ondragenter={(e) => {
+    e.preventDefault();
+    dragDepth += 1;
+  }}
+  ondragover={(e) => {
+    e.preventDefault();
+  }}
+  ondragleave={() => {
+    dragDepth = Math.max(0, dragDepth - 1);
+  }}
   ondrop={(e) => {
     e.preventDefault();
-    draggingOver = false;
+    dragDepth = 0;
     importOpen = true;
   }}
 >
@@ -556,7 +566,16 @@
 
   {#if appStore.sourceViewerOpen}
     <div class="overlay-drawer">
-      <SourceViewer onClose={() => { appStore.sourceViewerOpen = false; }} />
+      <SourceViewer
+        onOpenExternal={() => {
+          toastStore.push({ title: 'Mở tài liệu gốc ngoài ứng dụng (UI preview)', variant: 'info' });
+        }}
+        onOpenLibrary={() => {
+          appStore.sourceViewerOpen = false;
+          appStore.setTab('library');
+        }}
+        onClose={() => { appStore.sourceViewerOpen = false; }}
+      />
     </div>
   {/if}
 
@@ -621,7 +640,10 @@
     />
   {/if}
 
-  <DropOverlay visible={draggingOver} />
+  <DropOverlay
+    visible={draggingOver}
+    contentInset={!appStore.layout.isCompact && !appStore.inLearningSession}
+  />
 
   <TopicPickerPanel
     open={topicPickerOpen}

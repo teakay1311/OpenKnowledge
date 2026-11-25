@@ -110,7 +110,7 @@
         <Textarea
           label="Ghi chú (không bắt buộc)"
           bind:value={reportNote}
-          rows={3}
+          rows={2}
           placeholder="Mô tả ngắn gọn vấn đề cần kiểm tra…"
         />
         <Checkbox bind:checked={reportSkipCurrent} label="Bỏ qua nội dung này trong phiên hiện tại" />
@@ -216,7 +216,7 @@
   .lp-stack {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
   }
 
   .lp-p {
@@ -269,7 +269,11 @@
   .lp-radios {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 2px;
+  }
+
+  .lp-radios :global(.k-radio-row) {
+    min-height: 26px;
   }
 
   .lp-warn {

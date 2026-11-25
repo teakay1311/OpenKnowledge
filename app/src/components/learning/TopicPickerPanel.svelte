@@ -76,7 +76,7 @@
   .topic-picker {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
   }
 
   .topic-picker__search {
@@ -103,7 +103,7 @@
   .topic-picker__list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
     max-height: 280px;
     overflow-y: auto;
   }
@@ -112,14 +112,14 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px 12px;
+    padding: 7px 12px;
     border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
+    border: 1px solid var(--border);
+    background: var(--bg);
     color: var(--text);
     text-align: left;
     cursor: pointer;
-    font-size: var(--text-body);
+    font-size: var(--text-body-sm);
   }
 
   .topic-picker__row:hover {

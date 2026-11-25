@@ -51,6 +51,7 @@ test('captures all unique Reference Pack V3.0 states (Light + Dark) with zero ru
     actualPng: string;
     overflowX: boolean;
     clippedButtons: number;
+    bodyOverflowY: number;
   }[] = [];
 
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -91,7 +92,15 @@ test('captures all unique Reference Pack V3.0 states (Light + Dark) with zero ru
           clippedButtons += 1;
         }
       }
-      return { overflowX, clippedButtons };
+      let bodyOverflowY = 0;
+      const dialogBodies = document.querySelectorAll('.k-dialog__body, .imp-files');
+      for (const el of dialogBodies) {
+        const delta = Math.ceil(el.scrollHeight - el.clientHeight);
+        if (delta > 2) {
+          bodyOverflowY = Math.max(bodyOverflowY, delta);
+        }
+      }
+      return { overflowX, clippedButtons, bodyOverflowY };
     });
 
     const slug = `${rec.id.toLowerCase()}-${rec.state}-${rec.theme}.png`;
@@ -110,12 +119,20 @@ test('captures all unique Reference Pack V3.0 states (Light + Dark) with zero ru
       actualPng: `shots/${slug}`,
       overflowX: geometry.overflowX,
       clippedButtons: geometry.clippedButtons,
+      bodyOverflowY: geometry.bodyOverflowY,
     });
   }
 
   writeFileSync(resolve(OUT_DIR, 'captured.json'), JSON.stringify(captured, null, 2));
   const clippedTotal = captured.reduce((acc, c) => acc + c.clippedButtons, 0);
+  const overflowingBodies = captured
+    .filter((c) => c.bodyOverflowY > 0)
+    .map((c) => `${c.id}/${c.state} (${c.theme}, ${c.width}x${c.height}): +${c.bodyOverflowY}px`);
   expect(errors, `Runtime page errors:\n${errors.join('\n')}`).toEqual([]);
   expect(clippedTotal, `Clipped modal footer buttons detected across captured screens`).toBe(0);
+  expect(
+    overflowingBodies,
+    `Modal body vertical overflow detected on ${overflowingBodies.length} screen(s):\n${overflowingBodies.join('\n')}`,
+  ).toEqual([]);
   expect(captured.length).toBe(targets.length);
 });

@@ -510,7 +510,7 @@
 
   {:else if id === 'UI-017' || id === 'POP-22'}
     <div class="harness-center harness-center--flush">
-      <TopicPickerPanel open={true} topics={FIXTURE_TOPICS} selectedTopicId={primaryTopic.id} inlinePreview={true} onClose={noop} />
+      <TopicPickerPanel open={true} topics={FIXTURE_TOPICS.slice(0, 3)} selectedTopicId={primaryTopic.id} inlinePreview={true} onClose={noop} />
     </div>
 
   {:else if id === 'UI-018' || id === 'UI-019' || id === 'UI-021' || id.startsWith('S-T')}

@@ -98,6 +98,20 @@
     return 'G-T01';
   }
 
+  const pop11IsFolder = $derived(spec === 'POP-11-folder');
+  const pop11Title = $derived(pop11IsFolder ? 'Xóa thư mục?' : 'Xóa chủ đề?');
+  const pop11Description = $derived(
+    pop11IsFolder
+      ? 'Thư mục Công nghệ sẽ bị xóa. 2 chủ đề bên trong sẽ được chuyển an toàn về Chưa phân loại.'
+      : 'Chủ đề AI & Prompt cùng toàn bộ nội dung học và lịch ôn liên quan sẽ bị xóa vĩnh viễn. File gốc ngoài ứng dụng không bị ảnh hưởng.',
+  );
+  const pop11Impacts = $derived(
+    pop11IsFolder
+      ? []
+      : ['3 chương · 9 bài học · 15 Slide', '12 Flashcard · 10 câu Q&A · 3 bộ Mini Game'],
+  );
+  const pop11ConfirmLabel = $derived(pop11IsFolder ? 'Xóa thư mục' : 'Xóa chủ đề');
+
   const SLIDE_TEMPLATES = [
     { id: 'S-T01', name: 'Tổng quan', desc: 'Mục tiêu & phạm vi bài học' },
     { id: 'S-T02', name: 'Khái niệm', desc: 'Định nghĩa, diễn giải & ví dụ' },
@@ -198,14 +212,10 @@
   </ModalDialog>
 {:else if spec === 'POP-11' || spec === 'POP-11-folder'}
   <ConfirmDialog
-    title={spec === 'POP-11-folder' ? 'Xóa thư mục?' : 'Xóa chủ đề?'}
-    description={spec === 'POP-11-folder'
-      ? 'Thư mục Công nghệ sẽ bị xóa. 2 chủ đề bên trong sẽ được chuyển an toàn về Chưa phân loại.'
-      : 'Chủ đề AI & Prompt cùng toàn bộ nội dung học và lịch ôn liên quan sẽ bị xóa vĩnh viễn. File gốc ngoài ứng dụng không bị ảnh hưởng.'}
-    impactItems={spec === 'POP-11-folder'
-      ? []
-      : ['3 chương · 9 bài học · 15 Slide', '12 Flashcard · 10 câu Q&A · 3 bộ Mini Game']}
-    confirmLabel={spec === 'POP-11-folder' ? 'Xóa thư mục' : 'Xóa chủ đề'}
+    title={pop11Title}
+    description={pop11Description}
+    impactItems={pop11Impacts}
+    confirmLabel={pop11ConfirmLabel}
     destructive
     width={480}
     popId="POP-11"
@@ -233,15 +243,20 @@
           type="button"
           class="lp-tpl-card"
           class:lp-tpl-card--active={selectedTemplate === t.id}
+          title={t.desc}
           onclick={() => (selectedTemplate = t.id)}
         >
-          <span class="lp-tpl-id">{t.id}</span>
-          <span class="lp-tpl-name">{t.name}</span>
-          <span class="t-caption">{t.desc}</span>
+          <span class="lp-tpl-head">
+            <span class="lp-tpl-name">{t.name}</span>
+            <span class="lp-tpl-id">{t.id}</span>
+          </span>
+          <span class="lp-tpl-line"></span>
+          <span class="lp-tpl-line lp-tpl-line--short"></span>
+          <span class="lp-tpl-bar"></span>
         </button>
       {/each}
     </div>
-    <p class="t-caption">Dữ liệu gốc luôn được giữ nguyên khi chuyển đổi giữa các template cố định.</p>
+    <p class="t-caption t-text-muted">Giữ dữ liệu gốc. Trường không tương thích được giữ để chỉnh lại.</p>
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
       <Button variant="primary" onclick={() => onConfirm?.({ templateId: selectedTemplate })}>Áp dụng</Button>
@@ -250,7 +265,7 @@
 {:else if spec.startsWith('POP-14')}
   <ModalDialog title="Chỉnh sửa Flashcard" width={480} popId="POP-14" {inlinePreview} onClose={onClose}>
     <Select
-      label="Loại thẻ"
+      label={spec === 'POP-14-invalid' ? 'Loại' : 'Loại thẻ'}
       value={fcTypeFor(spec)}
       options={[
         { value: 'F-T01', label: 'Hỏi đáp (F-T01)' },
@@ -259,68 +274,114 @@
       ]}
     />
     <Input
-      label={fcFrontLabelFor(spec)}
+      label={spec === 'POP-14-invalid' ? 'Mặt trước' : fcFrontLabelFor(spec)}
       value={fcFrontValueFor(spec)}
     />
     <Textarea
-      label={spec === 'POP-14-term' ? 'Định nghĩa' : 'Mặt sau (Đáp án)'}
+      label={spec === 'POP-14-term' ? 'Định nghĩa' : spec === 'POP-14-invalid' ? 'Mặt sau' : 'Mặt sau (Đáp án)'}
       value={spec === 'POP-14-invalid' ? '' : fcBack}
-      error={spec === 'POP-14-invalid' ? 'Bắt buộc nhập đáp án mặt sau hợp lệ.' : undefined}
-      rows={3}
+      error={spec === 'POP-14-invalid' ? 'Cần nhập đáp án hợp lệ.' : undefined}
+      rows={spec === 'POP-14-invalid' ? 2 : 3}
     />
-    <Input label="Nguồn tham chiếu" value="Prompt.pdf · Trang 7" />
+    {#if spec !== 'POP-14-invalid'}
+      <Input label="Nguồn tham chiếu" value="Prompt.pdf · Trang 7" />
+    {/if}
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
-      <Button variant="secondary" onclick={() => onConfirm?.({ draft: true })}>Lưu nháp</Button>
+      {#if spec !== 'POP-14-invalid'}
+        <Button variant="secondary" onclick={() => onConfirm?.({ draft: true })}>Lưu nháp</Button>
+      {/if}
       <Button variant="primary" disabled={spec === 'POP-14-invalid'} onclick={() => onConfirm?.()}>
-        Áp dụng
+        {spec === 'POP-14-invalid' ? 'Lưu' : 'Áp dụng'}
       </Button>
     {/snippet}
   </ModalDialog>
 {:else if spec.startsWith('POP-15')}
   <ModalDialog title="Chỉnh sửa Q&A" width={560} popId="POP-15" {inlinePreview} onClose={onClose}>
-    <Select label="Chương / bài" value="ch1-l2" options={[{ value: 'ch1-l2', label: 'Chương 1 · Bài 2' }]} />
-    <Select
-      label="Loại câu"
-      value={qaTypeFor(spec)}
-      options={[
-        { value: 'Q-T01', label: 'Trắc nghiệm' },
-        { value: 'Q-T02', label: 'Đúng / Sai' },
-        { value: 'Q-T03', label: 'Tự luận' },
-        { value: 'Q-T04', label: 'Điền từ' },
-      ]}
-    />
-    <Input label="Câu hỏi" bind:value={qaQuestion} />
-
-    {#if spec === 'POP-15-tf'}
-      <div class="lp-stack">
-        <Radio name="qa-tf" label="Đáp án đúng: Đúng" checked={false} />
-        <Radio name="qa-tf" label="Đáp án đúng: Sai" checked={true} />
+    {#if spec === 'POP-15-invalid'}
+      <Select
+        label="Loại"
+        value="Q-T01"
+        options={[
+          { value: 'Q-T01', label: 'Trắc nghiệm' },
+          { value: 'Q-T02', label: 'Đúng / Sai' },
+          { value: 'Q-T03', label: 'Tự luận' },
+          { value: 'Q-T04', label: 'Điền từ' },
+        ]}
+      />
+      <Input label="Câu hỏi" value="Context là gì?" />
+      <div class="lp-opts">
+        <div class="lp-opt-row">○ A. Thông tin ngữ cảnh</div>
+        <p class="lp-err">Cần ít nhất hai phương án và đúng một đáp án chuẩn.</p>
       </div>
     {:else if spec === 'POP-15-free'}
-      <Textarea label="Đáp án tham khảo" value="Nêu đủ mục tiêu, ngữ cảnh và định dạng đầu ra." rows={3} />
-      <Input label="Tiêu chí tự đối chiếu" value="Rõ mục tiêu; có Context; có Output" />
+      <Select label="Chương / bài" value="ch1-l2" options={[{ value: 'ch1-l2', label: 'Chương 1 · Bài 2' }]} />
+      <Select
+        label="Loại câu"
+        value="Q-T03"
+        options={[
+          { value: 'Q-T01', label: 'Trắc nghiệm' },
+          { value: 'Q-T02', label: 'Đúng / Sai' },
+          { value: 'Q-T03', label: 'Tự luận' },
+          { value: 'Q-T04', label: 'Điền từ' },
+        ]}
+      />
+      <Textarea label="Câu hỏi" value="Giải thích vai trò của Context." rows={2} />
+      <Textarea label="Đáp án tham khảo / rubric" value="Thông tin nền; yêu cầu; phạm vi." rows={2} />
+      <Input label="Nguồn" value="Prompt.pdf · Trang 7" />
+      <p class="t-caption t-text-muted">Tự đối chiếu, không chấm bằng AI</p>
     {:else if spec === 'POP-15-cloze'}
-      <Input label="Câu điền từ" value={'Thành phần chỉ dẫn gọi là {{blank:b1}}.'} />
-      <Input label="Biến thể đáp án chấp nhận" value="Instruction, chỉ dẫn" />
+      <Select label="Chương / bài" value="ch1-l1" options={[{ value: 'ch1-l1', label: 'Chương 1 · Bài 1' }]} />
+      <Select
+        label="Loại câu"
+        value="Q-T04"
+        options={[
+          { value: 'Q-T01', label: 'Trắc nghiệm' },
+          { value: 'Q-T02', label: 'Đúng / Sai' },
+          { value: 'Q-T03', label: 'Tự luận' },
+          { value: 'Q-T04', label: 'Điền từ' },
+        ]}
+      />
+      <Textarea label="Câu hỏi" value="____ là chỉ dẫn cung cấp cho AI." rows={2} />
+      <Input label="Đáp án hợp lệ" value="Prompt" />
+      <Input label="Nguồn" value="Prompt.pdf · Trang 3" />
     {:else}
-      <div class="lp-opts">
-        <div class="lp-opt-row">○ A. Lưu dữ liệu</div>
-        <div class="lp-opt-row lp-opt-row--active">● B. Cung cấp ngữ cảnh</div>
-        {#if spec === 'POP-15-invalid'}
-          <p class="lp-err">Cần tối thiểu 2 phương án phân biệt và đúng 1 đáp án chính xác.</p>
-        {/if}
-      </div>
-    {/if}
+      <Select label="Chương / bài" value="ch1-l2" options={[{ value: 'ch1-l2', label: 'Chương 1 · Bài 2' }]} />
+      <Select
+        label="Loại câu"
+        value={qaTypeFor(spec)}
+        options={[
+          { value: 'Q-T01', label: 'Trắc nghiệm' },
+          { value: 'Q-T02', label: 'Đúng / Sai' },
+          { value: 'Q-T03', label: 'Tự luận' },
+          { value: 'Q-T04', label: 'Điền từ' },
+        ]}
+      />
+      <Input label="Câu hỏi" bind:value={qaQuestion} />
 
-    <Textarea label="Giải thích" bind:value={qaExplain} rows={2} />
-    <Input label="Nguồn" value="Prompt.pdf · Trang 7" />
+      {#if spec === 'POP-15-tf'}
+        <div class="lp-stack">
+          <Radio name="qa-tf" label="Đáp án đúng: Đúng" checked={false} />
+          <Radio name="qa-tf" label="Đáp án đúng: Sai" checked={true} />
+        </div>
+      {:else}
+        <div class="lp-opts">
+          <div class="lp-opt-row">○ A. Lưu dữ liệu</div>
+          <div class="lp-opt-row lp-opt-row--active">● B. Cung cấp ngữ cảnh</div>
+        </div>
+      {/if}
+
+      <Textarea label="Giải thích" bind:value={qaExplain} rows={2} />
+      <Input label="Nguồn" value="Prompt.pdf · Trang 7" />
+    {/if}
 
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
-      <Button variant="secondary" onclick={() => onConfirm?.({ draft: true })}>Lưu nháp</Button>
+      {#if spec !== 'POP-15-invalid'}
+        <Button variant="secondary" onclick={() => onConfirm?.({ draft: true })}>Lưu nháp</Button>
+      {/if}
       <Button variant="primary" disabled={spec === 'POP-15-invalid'} onclick={() => onConfirm?.()}>
-        Áp dụng
+        {spec === 'POP-15-invalid' ? 'Lưu' : 'Áp dụng'}
       </Button>
     {/snippet}
   </ModalDialog>
@@ -428,20 +489,45 @@
 
   .lp-tpl-grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
   }
 
   .lp-tpl-card {
-    padding: 12px;
+    padding: 9px 10px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-button);
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
     text-align: left;
-    gap: 3px;
+    gap: 5px;
+  }
+
+  .lp-tpl-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .lp-tpl-line {
+    height: 2px;
+    border-radius: 1px;
+    background: var(--muted);
+    opacity: 0.45;
+  }
+
+  .lp-tpl-line--short {
+    width: 78%;
+  }
+
+  .lp-tpl-bar {
+    height: 8px;
+    border-radius: 3px;
+    background: var(--warm);
+    margin-top: 2px;
   }
 
   .lp-tpl-card--active {

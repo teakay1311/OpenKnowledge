@@ -57,7 +57,9 @@
         onchange={() => (dupChoice = 'independent')}
       />
     </div>
-    <Checkbox bind:checked={applyRemaining} label="Áp dụng cho các file trùng còn lại trong đợt nhập này" />
+    <div class="idlg-check">
+      <Checkbox bind:checked={applyRemaining} label="Áp dụng cho các file trùng còn lại trong đợt nhập này" />
+    </div>
 
     {#snippet footer()}
       <Button variant="ghost" actionId="POP-03.cancel-remaining" onclick={() => onAction('cancel_remaining')}>
@@ -128,9 +130,9 @@
 
 <style>
   .idlg-desc {
-    font-size: var(--text-body);
+    font-size: var(--text-body-sm);
     color: var(--muted);
-    line-height: 1.5;
+    line-height: 1.4;
   }
 
   .idlg-desc strong {
@@ -140,6 +142,11 @@
   .idlg-radios {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 2px;
+  }
+
+  .idlg-radios :global(.k-radio-row),
+  .idlg-check :global(.k-check-row) {
+    min-height: 26px;
   }
 </style>
