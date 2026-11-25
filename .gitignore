@@ -2,6 +2,7 @@
 app/node_modules/
 app/dist/
 app/src-tauri/target/
+app/src-tauri/gen/
 app/test-results/
 app/playwright-report/
 app/.visual-output/
