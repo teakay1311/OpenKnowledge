@@ -1,0 +1,206 @@
+import type { Locale } from '../stores/settings.svelte';
+
+const VI = {
+  appName: 'Knowledge',
+  nav: {
+    search: 'Tìm kiếm',
+    dashboard: 'Tổng quan',
+    library: 'Thư viện',
+    learning: 'Học tập',
+    settings: 'Cài đặt',
+    toggleSidebar: 'Ẩn/hiện thanh bên',
+  },
+  common: {
+    importDocs: '+ Nhập tài liệu',
+    createNew: '+ Tạo mới',
+    cancel: 'Hủy',
+    close: 'Đóng',
+    save: 'Lưu',
+    apply: 'Áp dụng',
+    retry: 'Thử lại',
+    delete: 'Xóa',
+    confirmDeleteWord: 'XÓA',
+    savedProgress: 'Đã lưu tiến độ',
+    savedSettings: 'Đã lưu cài đặt',
+    saving: 'Đang lưu…',
+    saveError: 'Chưa thể lưu',
+    back: 'Quay lại',
+    viewSource: 'Xem nguồn',
+    openExternal: 'Mở ngoài',
+    focusMode: 'Tập trung',
+    outline: 'Mục lục',
+    fullScreen: 'Toàn màn hình',
+    more: 'Thao tác khác',
+  },
+  dashboard: {
+    heading: 'Không gian học tập',
+    subtitle: 'Tiếp tục học và củng cố kiến thức.',
+    studyToday: 'Học tập hôm nay',
+    continueEyebrow: 'HỌC TIẾP',
+    reviewTodayEyebrow: 'ÔN TẬP HÔM NAY',
+    recentTopics: 'Chủ đề gần đây',
+    viewLibrary: 'Xem thư viện ›',
+    overallProgress: 'Tiến độ tổng thể',
+    continueBtn: 'Học tiếp →',
+    startReviewBtn: 'Bắt đầu ôn tập',
+    resumeReviewBtn: 'Tiếp tục ôn tập',
+    newCardsBtn: 'Học thẻ mới',
+  },
+  library: {
+    heading: 'Thư viện kiến thức',
+    subtitle: 'Kiến thức của bạn, sẵn sàng để học.',
+    searchPlaceholder: 'Tìm chủ đề/tài liệu…',
+    allFolders: 'Tất cả thư mục',
+    allStatuses: 'Trạng thái',
+    sortLabel: 'Sắp xếp',
+    manageFolders: 'Quản lý thư mục ›',
+    unclassified: 'Chưa phân loại',
+    advancedEdit: 'Chỉnh sửa nâng cao ›',
+    reviewIssues: 'Phần cần kiểm tra',
+    tabs: {
+      content: 'Nội dung',
+      slides: 'Slide',
+      flashcards: 'Flashcard',
+      qa: 'Q&A',
+      games: 'Mini Game',
+    },
+  },
+  learning: {
+    heading: 'Không gian học tập',
+    subtitle: 'Học từng bước, ghi nhớ và củng cố kiến thức.',
+    currentTopicLabel: 'CHỦ ĐỀ ĐANG HỌC',
+    changeTopic: 'Đổi chủ đề',
+    roadmapTitle: 'Lộ trình học tập',
+    totalReview: 'Tổng ôn kiến thức đã học ›',
+    viewProgress: 'Xem tiến độ',
+    showAnswer: 'Hiện đáp án',
+    checkAnswer: 'Kiểm tra đáp án',
+    skip: 'Bỏ qua',
+    undo: 'Hoàn tác',
+    pause: 'Tạm dừng',
+    finish: 'Kết thúc',
+    prev: '← Trước',
+    next: 'Tiếp theo →',
+    completeLesson: 'Hoàn thành bài',
+    completeSummary: 'Hoàn thành nội dung chương',
+  },
+  settings: {
+    title: 'Cài đặt',
+    groups: {
+      general: 'Chung',
+      ai: 'AI Offline',
+      data: 'Dữ liệu',
+    },
+  },
+};
+
+type Messages = typeof VI;
+
+const EN: Messages = {
+  appName: 'Knowledge',
+  nav: {
+    search: 'Search',
+    dashboard: 'Overview',
+    library: 'Library',
+    learning: 'Learning',
+    settings: 'Settings',
+    toggleSidebar: 'Toggle sidebar',
+  },
+  common: {
+    importDocs: '+ Import documents',
+    createNew: '+ Create new',
+    cancel: 'Cancel',
+    close: 'Close',
+    save: 'Save',
+    apply: 'Apply',
+    retry: 'Retry',
+    delete: 'Delete',
+    confirmDeleteWord: 'DELETE',
+    savedProgress: 'Progress saved',
+    savedSettings: 'Settings saved',
+    saving: 'Saving…',
+    saveError: 'Unable to save',
+    back: 'Back',
+    viewSource: 'View source',
+    openExternal: 'Open externally',
+    focusMode: 'Focus',
+    outline: 'Outline',
+    fullScreen: 'Full Screen',
+    more: 'More actions',
+  },
+  dashboard: {
+    heading: 'Learning space',
+    subtitle: 'Continue learning and reinforce your knowledge.',
+    studyToday: 'Study today',
+    continueEyebrow: 'CONTINUE',
+    reviewTodayEyebrow: 'REVIEW TODAY',
+    recentTopics: 'Recent topics',
+    viewLibrary: 'View library ›',
+    overallProgress: 'Overall progress',
+    continueBtn: 'Continue →',
+    startReviewBtn: 'Start review',
+    resumeReviewBtn: 'Resume review',
+    newCardsBtn: 'Study new cards',
+  },
+  library: {
+    heading: 'Knowledge library',
+    subtitle: 'Your knowledge, ready to learn.',
+    searchPlaceholder: 'Search topics or files…',
+    allFolders: 'All folders',
+    allStatuses: 'Status',
+    sortLabel: 'Sort',
+    manageFolders: 'Manage folders ›',
+    unclassified: 'Unclassified',
+    advancedEdit: 'Advanced editing ›',
+    reviewIssues: 'Items to review',
+    tabs: {
+      content: 'Content',
+      slides: 'Slides',
+      flashcards: 'Flashcards',
+      qa: 'Q&A',
+      games: 'Mini Games',
+    },
+  },
+  learning: {
+    heading: 'Learning space',
+    subtitle: 'Learn step by step, remember and reinforce.',
+    currentTopicLabel: 'CURRENT TOPIC',
+    changeTopic: 'Change topic',
+    roadmapTitle: 'Learning roadmap',
+    totalReview: 'Total topic review ›',
+    viewProgress: 'View progress',
+    showAnswer: 'Show answer',
+    checkAnswer: 'Check answer',
+    skip: 'Skip',
+    undo: 'Undo',
+    pause: 'Pause',
+    finish: 'Finish',
+    prev: '← Previous',
+    next: 'Next →',
+    completeLesson: 'Complete lesson',
+    completeSummary: 'Complete chapter content',
+  },
+  settings: {
+    title: 'Settings',
+    groups: {
+      general: 'General',
+      ai: 'Offline AI',
+      data: 'Data',
+    },
+  },
+};
+
+export function getMessages(locale: Locale) {
+  return locale === 'en' ? EN : VI;
+}
+
+/** Accent-insensitive Vietnamese search normalizer (§5.4: đ -> d) */
+export function normalizeSearchText(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .trim();
+}

@@ -1,0 +1,216 @@
+/* Knowledge Design System Tokens — Authoritative source: Master Spec V2.0 §3, §4, §11 & design-tokens.json */
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Core 29 tokens (Light) */
+  --bg: #FAF9F6;
+  --sidebar: #EFEEE9;
+  --surface: #FFFFFF;
+  --text: #292925;
+  --muted: #6E6C65;
+  --accent: #A6533D;
+  --on-accent: #FFFFFF;
+  --border: #E4E2DC;
+  --active: #EADDD3;
+  --warm: #F3EAE2;
+  --track: #E8E5DE;
+  --success: #287A50;
+  --warning: #926018;
+  --error: #B93838;
+  --info: #3665A8;
+  --hover: #F3F1EC;
+  --pressed: #E8E5DE;
+  --accent-hover: #914631;
+  --accent-pressed: #813E2B;
+  --focus: #A6533D;
+  --control-border: #85837B;
+  --disabled-bg: #EFEEE9;
+  --disabled-text: #77746D;
+  --overlay: rgba(0, 0, 0, 0.32);
+  --success-soft: #E3F0E6;
+  --error-soft: #F6E5E2;
+  --warning-soft: #F4E9D7;
+  --info-soft: #E5EDF8;
+  --on-error: #FFFFFF;
+
+  /* Auxiliary semantic tokens from SVG reference pack */
+  --storage-model: #C9A18A;
+  --storage-db: #879AA8;
+  --source-highlight: #F1E3BC;
+  --shadow-popover: 0 6px 20px rgba(41, 41, 37, 0.08);
+  --shadow-modal: 0 12px 32px rgba(41, 41, 37, 0.14);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Core 29 tokens (Dark) */
+  --bg: #212121;
+  --sidebar: #191919;
+  --surface: #2B2B2B;
+  --text: #ECECE7;
+  --muted: #B3B3AD;
+  --accent: #E3A58D;
+  --on-accent: #33241F;
+  --border: #3B3B3B;
+  --active: #3D302A;
+  --warm: #342A26;
+  --track: #444444;
+  --success: #80C7A0;
+  --warning: #E6BB72;
+  --error: #F09A9A;
+  --info: #9CB8EF;
+  --hover: #343434;
+  --pressed: #404040;
+  --accent-hover: #EDB49E;
+  --accent-pressed: #D6947A;
+  --focus: #E3A58D;
+  --control-border: #858580;
+  --disabled-bg: #343434;
+  --disabled-text: #92928C;
+  --overlay: rgba(0, 0, 0, 0.48);
+  --success-soft: #243D30;
+  --error-soft: #462C2C;
+  --warning-soft: #443722;
+  --info-soft: #28364D;
+  --on-error: #332020;
+
+  /* Auxiliary semantic tokens (Dark) */
+  --storage-model: #B38A76;
+  --storage-db: #6E8296;
+  --source-highlight: #544625;
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-modal: 0 16px 40px rgba(0, 0, 0, 0.48);
+}
+
+:root {
+  /* Dual independent scale multipliers (§9.2: never multiply ui-scale * reading-scale) */
+  --ui-scale: 1;
+  --reading-scale: 1;
+
+  /* Font stacks (§3.3 — 100% local system fonts, zero web fonts) */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  --font-code: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Spacing scale (logical px) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-button: 8px;
+  --radius-card: 12px;
+  --radius-dialog: 16px;
+
+  /* Structural dimensions */
+  --border-width: 1px;
+  --focus-width: 2px;
+  --focus-offset: 2px;
+  --sidebar-width: 220px;
+  --sidebar-collapsed-width: 60px;
+  --header-height: 56px;
+  --learning-footer-height: 64px;
+  --control-height: 36px;
+  --learning-btn-min-height: 40px;
+  --outline-width: 260px;
+  --source-viewer-width: 420px;
+  --settings-sidebar-width: 190px;
+  --settings-footer-height: 44px;
+
+  /* Native macOS traffic light inset (0 in browser harness, 38px in macOS Overlay titlebar) */
+  --macos-titlebar-inset: 0px;
+
+  /* Motion (§3.4) */
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-hover: 100ms;
+  --dur-card-hover: 140ms;
+  --dur-press: 80ms;
+  --dur-tab: 120ms;
+  --dur-slide: 140ms;
+  --dur-sidebar: 200ms;
+  --dur-dropdown: 120ms;
+  --dur-toggle: 140ms;
+  --dur-expand: 180ms;
+  --dur-unlock: 160ms;
+  --dur-flip: 220ms;
+  --dur-answer: 100ms;
+  --dur-feedback: 120ms;
+  --dur-explanation: 160ms;
+  --dur-match: 140ms;
+  --dur-reorder: 150ms;
+  --dur-cloze: 100ms;
+  --dur-progress: 240ms;
+  --dur-dialog-open: 180ms;
+  --dur-dialog-close: 120ms;
+  --dur-toast: 160ms;
+  --dur-tooltip: 100ms;
+  --dur-theme: 150ms;
+}
+
+/* macOS desktop shell safe top padding for native traffic lights */
+[data-platform='macos'] {
+  --macos-titlebar-inset: 38px;
+}
+
+/* Respect macOS Reduce Motion or user setting ADV-02 */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-hover: 0ms;
+    --dur-card-hover: 0ms;
+    --dur-press: 0ms;
+    --dur-tab: 0ms;
+    --dur-slide: 0ms;
+    --dur-sidebar: 0ms;
+    --dur-dropdown: 0ms;
+    --dur-toggle: 0ms;
+    --dur-expand: 0ms;
+    --dur-unlock: 0ms;
+    --dur-flip: 0ms;
+    --dur-answer: 0ms;
+    --dur-feedback: 0ms;
+    --dur-explanation: 0ms;
+    --dur-match: 0ms;
+    --dur-reorder: 0ms;
+    --dur-cloze: 0ms;
+    --dur-progress: 0ms;
+    --dur-dialog-open: 0ms;
+    --dur-dialog-close: 0ms;
+    --dur-toast: 0ms;
+    --dur-tooltip: 0ms;
+    --dur-theme: 0ms;
+  }
+}
+
+[data-reduce-motion='true'] {
+  --dur-hover: 0ms;
+  --dur-card-hover: 0ms;
+  --dur-press: 0ms;
+  --dur-tab: 0ms;
+  --dur-slide: 0ms;
+  --dur-sidebar: 0ms;
+  --dur-dropdown: 0ms;
+  --dur-toggle: 0ms;
+  --dur-expand: 0ms;
+  --dur-unlock: 0ms;
+  --dur-flip: 0ms;
+  --dur-answer: 0ms;
+  --dur-feedback: 0ms;
+  --dur-explanation: 0ms;
+  --dur-match: 0ms;
+  --dur-reorder: 0ms;
+  --dur-cloze: 0ms;
+  --dur-progress: 0ms;
+  --dur-dialog-open: 0ms;
+  --dur-dialog-close: 0ms;
+  --dur-toast: 0ms;
+  --dur-tooltip: 0ms;
+  --dur-theme: 0ms;
+}

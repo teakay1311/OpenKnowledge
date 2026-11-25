@@ -1,0 +1,138 @@
+/* Typography scale — UI chrome uses --ui-scale; Learning canvas uses --reading-scale independently (§3.3, §9.2) */
+
+:root {
+  --text-page-title: calc(28px * var(--ui-scale));
+  --text-settings-title: calc(24px * var(--ui-scale));
+  --text-section-title: calc(18px * var(--ui-scale));
+  --text-card-title: calc(16px * var(--ui-scale));
+  --text-body: calc(14px * var(--ui-scale));
+  --text-body-sm: calc(13px * var(--ui-scale));
+  --text-caption: calc(12px * var(--ui-scale));
+  --text-micro: calc(11px * var(--ui-scale));
+
+  /* Independent reading typography — never multiplied by --ui-scale */
+  --reading-slide-title: calc(32px * var(--reading-scale));
+  --reading-body: calc(18px * var(--reading-scale));
+  --reading-question: calc(24px * var(--reading-scale));
+  --reading-flashcard: calc(26px * var(--reading-scale));
+  --reading-answer: calc(16px * var(--reading-scale));
+  --reading-source: calc(12px * var(--reading-scale));
+}
+
+.t-page-title {
+  font-size: var(--text-page-title);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.t-settings-title {
+  font-size: var(--text-settings-title);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.t-section-title {
+  font-size: var(--text-section-title);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.t-card-title {
+  font-size: var(--text-card-title);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.t-body {
+  font-size: var(--text-body);
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.t-muted {
+  font-size: var(--text-body);
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.t-caption {
+  font-size: var(--text-caption);
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.t-eyebrow {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+/* Learning canvas classes — strictly driven by --reading-scale */
+.learning-canvas .r-eyebrow {
+  font-size: calc(12px * var(--reading-scale));
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.learning-canvas .r-slide-title {
+  font-size: var(--reading-slide-title);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.learning-canvas .r-body {
+  font-size: var(--reading-body);
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.learning-canvas .r-question {
+  font-size: var(--reading-question);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.learning-canvas .r-flashcard {
+  font-size: var(--reading-flashcard);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.learning-canvas .r-answer {
+  font-size: var(--reading-answer);
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.learning-canvas .r-source {
+  font-size: var(--reading-source);
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+code,
+pre {
+  font-family: var(--font-code);
+}

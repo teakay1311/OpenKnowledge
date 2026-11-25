@@ -1,0 +1,77 @@
+/* Shared primitive utility classes matching Master Spec §4.1 & ui-001-component-states.svg */
+
+.k-card {
+  background: var(--surface);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-card);
+  padding: var(--space-5);
+}
+
+.k-card--warm {
+  background: var(--warm);
+  border-color: var(--border);
+}
+
+.k-card--compact {
+  padding: var(--space-4);
+}
+
+.k-card--interactive {
+  transition: background-color var(--dur-card-hover) var(--ease-standard),
+    border-color var(--dur-card-hover) var(--ease-standard);
+}
+
+.k-card--interactive:hover {
+  background: var(--hover);
+  border-color: var(--control-border);
+}
+
+.k-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--border);
+  border: none;
+  margin: 0;
+}
+
+.k-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 2px 6px;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--track);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+
+.k-spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: k-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes k-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+[data-reduce-motion='true'] .k-spinner {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .k-spinner {
+    animation: none;
+  }
+}
