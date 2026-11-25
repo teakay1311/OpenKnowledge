@@ -15,15 +15,18 @@
     noData?: boolean;
     compact?: boolean;
     navOpen?: boolean;
+    navStatuses?: QaNavCellStatus[];
     selectedOptionId?: string | null;
     selectedBoolean?: boolean | null;
     freeText?: string;
     clozeAnswer?: string;
+    selfRating?: 'correct' | 'partial' | 'wrong' | null;
     onSelectOption?: (id: string) => void;
     onSelectBoolean?: (val: boolean) => void;
     onFreeTextChange?: (val: string) => void;
     onClozeChange?: (val: string) => void;
     onCheck?: () => void;
+    onSelfRate?: (level: 'correct' | 'partial' | 'wrong') => void;
     onPrev?: () => void;
     onSkip?: () => void;
     onNext?: () => void;
@@ -42,15 +45,18 @@
     noData = false,
     compact = false,
     navOpen = false,
+    navStatuses: propNavStatuses,
     selectedOptionId = 'a',
     selectedBoolean = null,
     freeText = '',
     clozeAnswer = '',
+    selfRating = null,
     onSelectOption,
     onSelectBoolean,
     onFreeTextChange,
     onClozeChange,
     onCheck,
+    onSelfRate,
     onPrev,
     onSkip,
     onNext,
@@ -62,7 +68,7 @@
 
   const activeQuestion = $derived(questions[currentIndex % Math.max(1, questions.length)] ?? questions[0]);
 
-  const navStatuses: QaNavCellStatus[] = [
+  const defaultNavStatuses: QaNavCellStatus[] = [
     'correct',
     'wrong',
     'correct',
@@ -74,6 +80,7 @@
     'todo',
     'todo',
   ];
+  const navStatuses = $derived(propNavStatuses && propNavStatuses.length > 0 ? propNavStatuses : defaultNavStatuses);
 
   function statusSymbol(status: QaNavCellStatus): string {
     if (status === 'correct') return '✓';
@@ -114,11 +121,13 @@
         {selectedBoolean}
         {freeText}
         {clozeAnswer}
+        {selfRating}
         {onSelectOption}
         {onSelectBoolean}
         {onFreeTextChange}
         {onClozeChange}
         {onCheck}
+        {onSelfRate}
         {onPrev}
         {onSkip}
         {onNext}

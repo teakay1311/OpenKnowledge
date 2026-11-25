@@ -18,6 +18,7 @@
     onStartStudy: () => void;
     onAddDocument: () => void;
     onOpenSourceViewer: (sourceId: string) => void;
+    onOpenExternalSource?: (sourceId: string) => void;
     onOpenReviewPanel: () => void;
     onOpenLessonEditor: (lessonId: string) => void;
     onOpenPopup: (popId: string) => void;
@@ -33,6 +34,7 @@
     onStartStudy,
     onAddDocument,
     onOpenSourceViewer,
+    onOpenExternalSource,
     onOpenReviewPanel,
     onOpenLessonEditor,
     onOpenPopup,
@@ -158,10 +160,40 @@
                     <ContextMenu
                       popId="POP-07"
                       items={[
-                        { id: 'open-ext', label: 'Mở ngoài ứng dụng', onSelect: () => {} },
-                        { id: 'reproc', label: 'Tổng hợp lại từ nguồn này', onSelect: () => onOpenPopup('POP-18') },
-                        { id: 'export-orig', label: 'Xuất bản gốc', onSelect: () => onOpenPopup('POP-21') },
-                        { id: 'detach', label: 'Gỡ liên kết nguồn', destructive: true, separatorBefore: true, onSelect: () => onOpenPopup('POP-12') },
+                        {
+                          id: 'open-ext',
+                          label: 'Mở ngoài ứng dụng',
+                          onSelect: () => {
+                            openSourceMenuId = null;
+                            onOpenExternalSource?.(src.id);
+                          },
+                        },
+                        {
+                          id: 'reproc',
+                          label: 'Tổng hợp lại từ nguồn này',
+                          onSelect: () => {
+                            openSourceMenuId = null;
+                            onOpenPopup('POP-18');
+                          },
+                        },
+                        {
+                          id: 'export-orig',
+                          label: 'Xuất bản gốc',
+                          onSelect: () => {
+                            openSourceMenuId = null;
+                            onOpenPopup('POP-21');
+                          },
+                        },
+                        {
+                          id: 'detach',
+                          label: 'Gỡ liên kết nguồn',
+                          destructive: true,
+                          separatorBefore: true,
+                          onSelect: () => {
+                            openSourceMenuId = null;
+                            onOpenPopup('POP-12');
+                          },
+                        },
                       ]}
                       onClose={() => (openSourceMenuId = null)}
                     />
@@ -255,7 +287,7 @@
       advanced={advancedMode}
       {onStartStudy}
       {onOpenPopup}
-      onOpenEditor={() => onOpenLessonEditor('les-3')}
+      onOpenEditor={() => onOpenLessonEditor(topic.chapters[0]?.lessons[0]?.id ?? 'les-3')}
     />
   {/if}
 </div>

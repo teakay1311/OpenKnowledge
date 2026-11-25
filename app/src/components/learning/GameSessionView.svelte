@@ -10,7 +10,13 @@
     roundData?: GameRoundData;
     visualMode?: GameVisualMode;
     compact?: boolean;
+    gameCounts?: Partial<Record<GameTemplateId, number>>;
+    roundIndex?: number;
+    totalRounds?: number;
     onSelectGame?: (templateId: GameTemplateId) => void;
+    onSubmitAction?: (action: Record<string, unknown>) => void | Promise<void>;
+    onAssist?: () => void;
+    onSkip?: () => void;
     onPause?: () => void;
     onFinish?: () => void;
     onNextRound?: () => void;
@@ -23,23 +29,49 @@
     roundData,
     visualMode = 'before',
     compact = false,
+    gameCounts,
+    roundIndex,
+    totalRounds,
     onSelectGame,
+    onSubmitAction,
+    onAssist,
+    onSkip,
     onPause,
     onFinish,
     onNextRound,
   }: Props = $props();
 
-  const allGames: {
+  const allGames = $derived<{
     id: GameTemplateId;
     title: string;
     meta: string;
     badge: string;
-  }[] = [
-    { id: 'G-T01', title: 'Ghép cặp', meta: '12 cặp khả dụng', badge: '1 · 2' },
-    { id: 'G-T02', title: 'Sắp xếp', meta: '4 bộ trình tự khả dụng', badge: '1 2 3' },
-    { id: 'G-T03', title: 'Tìm đáp án', meta: '20 câu hỏi khả dụng', badge: 'A B C' },
-    { id: 'G-T04', title: 'Hoàn thiện kiến thức', meta: '8 câu hoàn thiện khả dụng', badge: 'Prompt' },
-  ];
+  }[]>([
+    {
+      id: 'G-T01',
+      title: 'Ghép cặp',
+      meta: gameCounts?.['G-T01'] !== undefined ? `${gameCounts['G-T01']} bộ ghép cặp` : '12 cặp khả dụng',
+      badge: '1 · 2',
+    },
+    {
+      id: 'G-T02',
+      title: 'Sắp xếp',
+      meta: gameCounts?.['G-T02'] !== undefined ? `${gameCounts['G-T02']} bộ trình tự` : '4 bộ trình tự khả dụng',
+      badge: '1 2 3',
+    },
+    {
+      id: 'G-T03',
+      title: 'Tìm đáp án',
+      meta: gameCounts?.['G-T03'] !== undefined ? `${gameCounts['G-T03']} câu hỏi` : '20 câu hỏi khả dụng',
+      badge: 'A B C',
+    },
+    {
+      id: 'G-T04',
+      title: 'Hoàn thiện kiến thức',
+      meta: gameCounts?.['G-T04'] !== undefined ? `${gameCounts['G-T04']} câu hoàn thiện` : '8 câu hoàn thiện khả dụng',
+      badge: 'Prompt',
+    },
+  ]);
 
   const visibleGames = $derived(showFourGames ? allGames : allGames.slice(0, 3));
 </script>
@@ -91,10 +123,18 @@
   </div>
 {:else if roundData}
   <div class="game-play" data-testid="game-play-view">
+    {#if totalRounds && totalRounds > 1}
+      <div class="t-caption t-text-muted" style="text-align: right; max-width: 880px; width: 100%; margin: 0 auto 8px;">
+        Vòng {Math.min(totalRounds, (roundIndex ?? 0) + 1)} / {totalRounds}
+      </div>
+    {/if}
     <GameTemplateRenderer
       data={roundData}
       mode={visualMode}
       {compact}
+      {onSubmitAction}
+      {onAssist}
+      {onSkip}
       {onPause}
       {onFinish}
       {onNextRound}

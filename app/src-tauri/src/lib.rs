@@ -5,17 +5,12 @@ pub mod ipc;
 mod menu;
 
 use app_services::bootstrap::AppBootstrap;
+use domain::types::IpcResult;
 use ipc::AppServices;
-use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct NativePermissionStatus {
-    pub status: String,
-    pub available: bool,
-}
+use uuid::Uuid;
 
 fn sanitize_deep_link(deep_link: Option<String>) -> Option<String> {
     match deep_link.as_deref() {
@@ -91,34 +86,35 @@ fn sync_settings_broadcast(app: AppHandle, payload: serde_json::Value) -> Result
 }
 
 #[tauri::command]
-fn get_notification_permission_status(app: AppHandle) -> NativePermissionStatus {
-    match app.notification().permission_state() {
-        Ok(state) => {
-            let status = format!("{state:?}").to_lowercase();
-            NativePermissionStatus {
-                available: true,
-                status,
-            }
-        }
-        Err(_) => NativePermissionStatus {
-            status: "not_determined".to_string(),
-            available: false,
-        },
-    }
+fn get_notification_permission_status(app: AppHandle, svc: State<'_, AppServices>) -> IpcResult<String> {
+    let status = match app.notification().permission_state() {
+        Ok(state) => format!("{state:?}").to_lowercase(),
+        Err(_) => "denied".to_string(),
+    };
+    let meta = svc.boot.db.current_meta().ok();
+    IpcResult::ok(
+        Uuid::new_v4().to_string(),
+        meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
+        meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
+        meta.as_ref().map(|m| m.event_sequence).unwrap_or(0),
+        status,
+    )
 }
 
 #[tauri::command]
-fn request_notification_permission(app: AppHandle) -> NativePermissionStatus {
-    match app.notification().request_permission() {
-        Ok(state) => NativePermissionStatus {
-            status: format!("{state:?}").to_lowercase(),
-            available: true,
-        },
-        Err(_) => NativePermissionStatus {
-            status: "denied".to_string(),
-            available: false,
-        },
-    }
+fn request_notification_permission(app: AppHandle, svc: State<'_, AppServices>) -> IpcResult<String> {
+    let status = match app.notification().request_permission() {
+        Ok(state) => format!("{state:?}").to_lowercase(),
+        Err(_) => "denied".to_string(),
+    };
+    let meta = svc.boot.db.current_meta().ok();
+    IpcResult::ok(
+        Uuid::new_v4().to_string(),
+        meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
+        meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
+        meta.as_ref().map(|m| m.event_sequence).unwrap_or(0),
+        status,
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -141,7 +137,21 @@ pub fn run() {
                     .map_err(|e| format!("bootstrap failed ({}): {}", e.code, e.message_key))?,
             );
             let services = AppServices::new(bootstrap);
+            let bg_settings = services.settings.clone();
+            let bg_handle = app.handle().clone();
             app.manage(services);
+
+            // Background scheduler for auto-backup retention & daily review reminders (60s cadence)
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.tick().await; // skip immediate boot tick
+                loop {
+                    interval.tick().await;
+                    if let Some((title, body)) = bg_settings.run_scheduled_tick() {
+                        let _ = bg_handle.notification().builder().title(&title).body(&body).show();
+                    }
+                }
+            });
 
             let app_menu = menu::build_app_menu(app.handle())?;
             app.set_menu(app_menu)?;
@@ -187,6 +197,8 @@ pub fn run() {
             ipc::resolve_review_issue,
             ipc::render_source_page,
             ipc::export_knowledge,
+            ipc::create_practice_entity,
+            ipc::open_source_external,
             ipc::complete_lesson,
             ipc::complete_chapter_summary,
             ipc::start_or_resume_session,
@@ -197,6 +209,7 @@ pub fn run() {
             ipc::submit_qa_answer,
             ipc::submit_self_assessment,
             ipc::submit_game_action,
+            ipc::skip_session_item,
             ipc::finish_or_pause_session,
             ipc::report_content_issue,
             ipc::get_settings_snapshot,

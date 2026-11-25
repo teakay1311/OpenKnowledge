@@ -256,6 +256,7 @@ export type GameRoundData =
 
 export interface ReviewIssueItem {
   id: string;
+  targetEntityId?: string;
   kind: 'lesson' | 'qa' | 'flashcard' | 'proposal';
   title: string;
   reason: string;
@@ -282,6 +283,7 @@ export interface TopicItem {
   chapters: ChapterItem[];
   flashcards: FlashcardItem[];
   questions: QaItem[];
+  games?: GameRoundData[];
   issues: ReviewIssueItem[];
 }
 

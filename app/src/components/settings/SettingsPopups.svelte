@@ -21,6 +21,8 @@
     spec: SettingsPopupSpec | null;
     shortcutActionLabel?: string;
     modelName?: string;
+    deleteConfirmWord?: 'XÓA' | 'DELETE';
+    deleteImpactItems?: readonly string[];
     inlinePreview?: boolean;
     onClose?: () => void;
     onConfirm?: (payload?: string) => void;
@@ -30,6 +32,8 @@
     spec,
     shortcutActionLabel = 'Tìm kiếm toàn ứng dụng',
     modelName = 'Qwen3 1.7B',
+    deleteConfirmWord = 'XÓA',
+    deleteImpactItems,
     inlinePreview = false,
     onClose,
     onConfirm,
@@ -71,9 +75,11 @@
   const pop43Impacts = $derived(
     pop43Confirmed
       ? []
-      : ['Chủ đề, chương, bài và tài liệu nguồn', 'Flashcard, Q&A, Mini Game và lịch ôn'],
+      : (deleteImpactItems && deleteImpactItems.length > 0
+          ? deleteImpactItems
+          : ['Chủ đề, chương, bài và tài liệu nguồn', 'Flashcard, Q&A, Mini Game và lịch ôn']),
   );
-  const pop43InitialText = $derived(pop43Confirmed ? 'XÓA' : '');
+  const pop43InitialText = $derived(pop43Confirmed ? deleteConfirmWord : '');
 </script>
 
 {#if spec === 'POP-31' || spec === 'POP-31-valid'}
@@ -213,8 +219,8 @@
     title="Xóa toàn bộ kiến thức?"
     description={pop43Description}
     impactItems={pop43Impacts}
-    requireTextMatch="XÓA"
-    requireTextLabel="Nhập XÓA để xác nhận"
+    requireTextMatch={deleteConfirmWord}
+    requireTextLabel="Nhập {deleteConfirmWord} để xác nhận"
     initialTypedText={pop43InitialText}
     confirmLabel="Xóa dữ liệu"
     destructive={true}

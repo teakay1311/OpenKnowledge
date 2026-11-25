@@ -14,11 +14,13 @@
     initialTitle?: string;
     initialMarkdown?: string;
     initialKeywords?: string;
+    sourceVersionId?: string | null;
+    sourceFilename?: string;
     layout: LayoutMetrics;
     initialCompactPane?: EditorCompactPane;
-    onBack: () => void;
-    onSaveDraft: () => void;
-    onApply: () => void;
+    onBack: (dirty?: boolean) => void;
+    onSaveDraft: (draft: { title: string; markdown: string; keywords: string }) => void;
+    onApply: (draft: { title: string; markdown: string; keywords: string }) => void;
     onOpenSourceRef: () => void;
     onCompareVersion: () => void;
   }
@@ -28,6 +30,8 @@
     initialTitle = 'Nguyên tắc viết Prompt',
     initialMarkdown = '## Nguyên tắc viết Prompt\n- Xác định mục tiêu cụ thể\n- Cung cấp đủ thông tin ngữ cảnh\n- Mô tả rõ kết quả mong muốn',
     initialKeywords = 'Prompt, Context, Output',
+    sourceVersionId = null,
+    sourceFilename = 'Prompt.pdf',
     layout,
     initialCompactPane = 'soan',
     onBack,
@@ -50,23 +54,48 @@
     compactPane = initialCompactPane;
   });
 
-  const liveSlide = $derived({
-    ...TEMPLATE_SLIDE_SAMPLES['S-T03'],
-    title: title || 'Nguyên tắc viết Prompt',
+  const isDirty = $derived(
+    title !== initialTitle || markdown !== initialMarkdown || keywords !== initialKeywords,
+  );
+
+  const liveSlide = $derived.by(() => {
+    const bullets = markdown
+      .split('\n')
+      .map((l) => l.trim().replace(/^[-*•]\s+/, ''))
+      .filter((l) => l.length > 0 && !l.startsWith('#'));
+    if (bullets.length > 0) {
+      return {
+        ...TEMPLATE_SLIDE_SAMPLES['S-T03'],
+        title: title || 'Nguyên tắc viết Prompt',
+        points: bullets.map((text, idx) => ({ id: `pt-${idx}`, heading: `Ý ${idx + 1}`, body: text })),
+      };
+    }
+    return {
+      ...TEMPLATE_SLIDE_SAMPLES['S-T03'],
+      title: title || 'Nguyên tắc viết Prompt',
+    };
   });
 </script>
 
 <div class="ed" data-ui-id="UI-010">
   <header class="ed__header">
     <div class="ed__left">
-      <button type="button" class="ed__back" data-action-id="UI-010.back" onclick={onBack}>
+      <button type="button" class="ed__back" data-action-id="UI-010.back" onclick={() => onBack(isDirty)}>
         ← Quay lại
       </button>
       <span class="ed__heading">Chỉnh sửa bài · {chapterLabel}</span>
     </div>
     <div class="ed__right">
-      <Button variant="secondary" actionId="UI-010.save-draft" onclick={onSaveDraft}>Lưu nháp</Button>
-      <Button variant="primary" actionId="UI-010.apply" onclick={onApply}>Lưu áp dụng</Button>
+      <Button
+        variant="secondary"
+        actionId="UI-010.save-draft"
+        onclick={() => onSaveDraft({ title, markdown, keywords })}
+      >
+        Lưu nháp
+      </Button>
+      <Button variant="primary" actionId="UI-010.apply" onclick={() => onApply({ title, markdown, keywords })}>
+        Lưu áp dụng
+      </Button>
     </div>
   </header>
 
@@ -132,7 +161,7 @@
             <SlideTemplateRenderer payload={liveSlide} compact />
           {:else}
             <div class="ed__src-embed">
-              <SourceViewer onClose={() => (rightPane = 'preview')} />
+              <SourceViewer {sourceVersionId} filename={sourceFilename} onClose={() => (rightPane = 'preview')} />
             </div>
           {/if}
         </section>
@@ -142,7 +171,7 @@
         </section>
       {:else if compactPane === 'source'}
         <section class="k-card ed__pane ed__pane--flush">
-          <SourceViewer onClose={() => (compactPane = 'soan')} />
+          <SourceViewer {sourceVersionId} filename={sourceFilename} onClose={() => (compactPane = 'soan')} />
         </section>
       {/if}
     </div>

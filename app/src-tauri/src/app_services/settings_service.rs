@@ -6,8 +6,8 @@ use crate::domain::types::{DomainError, EventEnvelope, Id};
 use crate::infra::ai::manifest::{find_model_manifest, MODEL_CATALOG};
 use crate::infra::ai::runtime::{AiIntent, LocalAiRuntime, ModelTestResult, RuntimeState};
 use crate::infra::backup::{
-    create_backup_archive, execute_atomic_restore, validate_restore_archive, BackupCreatedReceipt,
-    RestorePreflightReport,
+    create_backup_archive, execute_atomic_restore, prune_auto_backups, validate_restore_archive,
+    BackupCreatedReceipt, RestorePreflightReport,
 };
 use crate::infra::db::{default_settings_map, WriteContext};
 use rusqlite::{params, OptionalExtension};
@@ -284,6 +284,90 @@ impl SettingsService {
             ],
         );
         Ok(receipt)
+    }
+
+    /// Periodic scheduler tick (Spec F §11 & §5):
+    /// 1) Executes scheduled auto-backup + retention pruning when due.
+    /// 2) Reserves at most 1 daily-review notification per local day when due cards > 0 & time reached.
+    pub fn run_scheduled_tick(&self) -> Option<(String, String)> {
+        let Ok(settings) = self.get_settings_snapshot(None) else {
+            return None;
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // 1. Auto-backup scheduler
+        let backup_enabled = settings.get("backup.enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let backup_folder = settings.get("backup.folder").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if backup_enabled {
+            if let Some(folder_str) = backup_folder {
+                let folder_path = Path::new(&folder_str);
+                if folder_path.is_dir() && !folder_path.starts_with(&self.boot.data_dir) {
+                    let freq = settings.get("backup.frequency").and_then(|v| v.as_str()).unwrap_or("weekly");
+                    let retention = settings.get("backup.retention").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                    let interval_ms: i64 = if freq == "daily" { 86_400_000 } else { 7 * 86_400_000 };
+                    let last_auto_ms: Option<i64> = self
+                        .boot
+                        .db
+                        .with_read(None, |c, _| {
+                            Ok(c.query_row("SELECT MAX(created_at) FROM backup_receipts WHERE kind = 'auto'", [], |r| r.get(0)).ok().flatten())
+                        })
+                        .ok()
+                        .and_then(|x| x.1);
+                    let due_backup = last_auto_ms.map(|t| now_ms - t >= interval_ms).unwrap_or(true);
+                    if due_backup {
+                        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                        let dst = folder_path.join(format!("Knowledge-Auto-{stamp}.knowledgebackup"));
+                        if self.start_backup(&dst, "auto", false).is_ok() {
+                            prune_auto_backups(folder_path, retention);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Daily review notification reservation
+        let notif_enabled = settings.get("notification.enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let daily_enabled = settings.get("notification.daily_review").and_then(|v| v.as_bool()).unwrap_or(false);
+        if notif_enabled && daily_enabled {
+            let quiet = settings.get("notification.quiet_while_learning").and_then(|v| v.as_bool()).unwrap_or(true);
+            let rem_time = settings.get("notification.reminder_local_time").and_then(|v| v.as_str()).unwrap_or("20:00");
+            let local_now = chrono::Local::now();
+            let now_hhmm = local_now.format("%H:%M").to_string();
+            let local_day = local_now.format("%Y-%m-%d").to_string();
+            if now_hhmm.as_str() >= rem_time {
+                if let Ok(conn) = self.boot.db.lock_writer() {
+                    let already_sent: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM notification_outbox WHERE kind = 'daily_review' AND local_day = ?1)",
+                            [&local_day],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 1;
+                    let active_session: bool = quiet
+                        && conn
+                            .query_row("SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE status = 'active')", [], |r| r.get::<_, i64>(0))
+                            .unwrap_or(0)
+                            == 1;
+                    let due_cards: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM flashcard_schedules WHERE due_at <= ?1", [now_ms], |r| r.get(0))
+                        .unwrap_or(0);
+                    if !already_sent && !active_session && due_cards > 0 {
+                        let nid = Uuid::new_v4().to_string();
+                        let _ = conn.execute(
+                            "INSERT INTO notification_outbox (id, kind, local_day, state, created_at, delivered_at)
+                             VALUES (?1, 'daily_review', ?2, 'delivered', ?3, ?3)",
+                            params![&nid, &local_day, now_ms],
+                        );
+                        return Some((
+                            "Đến giờ ôn tập Knowledge".into(),
+                            format!("Bạn có {due_cards} thẻ Flashcard đến hạn hôm nay."),
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn validate_restore_package(&self, archive_path: &Path) -> Result<RestorePreflightReport, DomainError> {

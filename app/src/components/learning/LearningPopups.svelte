@@ -19,11 +19,30 @@
   interface Props {
     spec: LearningPopupSpec | null;
     inlinePreview?: boolean;
+    chapterLabel?: string;
+    lessonChecklist?: { title: string; done: boolean }[];
+    processedCount?: number;
+    totalCount?: number;
+    contextLabel?: string;
     onClose?: () => void;
     onConfirm?: (action?: string) => void;
+    onReport?: (payload: { reason: string; note: string; skipCurrent: boolean }) => void;
+    onStartOptions?: (opts: { scope: string; count: string; type: string; shuffle: boolean }) => void;
   }
 
-  let { spec, inlinePreview = false, onClose, onConfirm }: Props = $props();
+  let {
+    spec,
+    inlinePreview = false,
+    chapterLabel = 'Chương 1',
+    lessonChecklist,
+    processedCount = 6,
+    totalCount = 10,
+    contextLabel = 'Chương 1 · Flashcard',
+    onClose,
+    onConfirm,
+    onReport,
+    onStartOptions,
+  }: Props = $props();
 
   let reportReason = $state('incorrect');
   let reportNote = $state('');
@@ -66,19 +85,27 @@
     {#if spec === 'POP-23'}
       <div class="lp-stack" data-testid="popup-pop-23">
         <p class="t-body-sm t-text-muted lp-p">
-          Bạn cần hoàn thành nội dung chương 1 trước khi kiểm tra kiến thức.
+          Bạn cần hoàn thành nội dung {chapterLabel.toLowerCase()} trước khi kiểm tra kiến thức.
         </p>
         <div class="lp-checklist">
-          <div class="lp-check lp-check--done">✓ Bài 1. Prompt là gì?</div>
-          <div class="lp-check lp-check--done">✓ Bài 2. Các thành phần</div>
-          <div class="lp-check">○ Bài 3. Nguyên tắc cơ bản</div>
-          <div class="lp-check">○ Tổng kết chương</div>
+          {#if lessonChecklist && lessonChecklist.length > 0}
+            {#each lessonChecklist as row}
+              <div class="lp-check" class:lp-check--done={row.done}>
+                {row.done ? '✓' : '○'} {row.title}
+              </div>
+            {/each}
+          {:else}
+            <div class="lp-check lp-check--done">✓ Bài 1. Prompt là gì?</div>
+            <div class="lp-check lp-check--done">✓ Bài 2. Các thành phần</div>
+            <div class="lp-check">○ Bài 3. Nguyên tắc cơ bản</div>
+            <div class="lp-check">○ Tổng kết chương</div>
+          {/if}
         </div>
       </div>
     {:else if spec === 'POP-24'}
       <div class="lp-stack" data-testid="popup-pop-24">
         <p class="t-body-sm t-text-muted lp-p">
-          Bạn đã xử lý 6/10 câu hỏi. Kết quả đã lưu được giữ nguyên.
+          Bạn đã xử lý {processedCount}/{totalCount} mục. Kết quả đã lưu được giữ nguyên.
         </p>
         <button type="button" class="lp-choice" onclick={() => onConfirm?.('save-resume')}>
           <span class="lp-choice__title">Lưu và học tiếp sau</span>
@@ -95,7 +122,7 @@
       </p>
     {:else if spec === 'POP-26'}
       <div class="lp-stack" data-testid="popup-pop-26">
-        <div class="t-caption t-text-muted">Chương 1 · Flashcard</div>
+        <div class="t-caption t-text-muted">{contextLabel}</div>
         <div class="lp-radios">
           {#each reportReasons as r}
             <Radio
@@ -181,7 +208,15 @@
         <Button variant="primary" onclick={() => onConfirm?.('restart')}>Bắt đầu lại</Button>
       {:else if spec === 'POP-26'}
         <Button variant="secondary" onclick={onClose}>Hủy</Button>
-        <Button variant="primary" onclick={() => onConfirm?.('save-flag')}>Lưu đánh dấu</Button>
+        <Button
+          variant="primary"
+          onclick={() => {
+            onReport?.({ reason: reportReason, note: reportNote, skipCurrent: reportSkipCurrent });
+            onConfirm?.(reportSkipCurrent ? 'skip-and-report' : 'save-flag');
+          }}
+        >
+          Lưu đánh dấu
+        </Button>
       {:else if spec === 'POP-27'}
         <Button variant="ghost" onclick={onClose}>Về</Button>
         <Button variant="secondary" onclick={() => onConfirm?.('continue-valid')}>Tiếp tục hợp lệ</Button>
@@ -199,7 +234,15 @@
         >
           Mặc định
         </Button>
-        <Button variant="primary" onclick={() => onConfirm?.('start-new')}>Bắt đầu mới</Button>
+        <Button
+          variant="primary"
+          onclick={() => {
+            onStartOptions?.({ scope: optScope, count: optCount, type: optType, shuffle: optShuffle });
+            onConfirm?.('start-new');
+          }}
+        >
+          Bắt đầu mới
+        </Button>
       {:else if spec === 'POP-29'}
         <Button variant="secondary" onclick={onClose}>Đóng</Button>
         <Button variant="primary" onclick={() => onConfirm?.('roadmap')}>Về lộ trình</Button>

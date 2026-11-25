@@ -5,7 +5,7 @@
   import StatusBadge from '../primitives/StatusBadge.svelte';
   import SlideTemplateRenderer from '../templates/SlideTemplateRenderer.svelte';
   import { TEMPLATE_SLIDE_SAMPLES } from '../../lib/fixtures/app.fixture';
-  import type { TopicItem } from '../../lib/types/domain';
+  import type { SlidePayload, SlideTemplateId, TopicItem } from '../../lib/types/domain';
 
   export type ContentTabKey = 'slides' | 'flashcards' | 'qa' | 'games';
 
@@ -31,23 +31,83 @@
     ...topic.chapters.map((c) => ({ value: c.id, label: c.title })),
   ]);
 
-  const sampleSlides = $derived([
-    { id: 'sl-1', order: 1, title: 'Tổng quan Prompt', templateId: 'S-T01' as const },
-    { id: 'sl-2', order: 2, title: 'Context là gì?', templateId: 'S-T02' as const },
-    { id: 'sl-3', order: 3, title: 'Nguyên tắc viết Prompt', templateId: 'S-T03' as const },
-    { id: 'sl-4', order: 4, title: 'Zero-shot và Few-shot', templateId: 'S-T04' as const },
-  ]);
+  const realSlides = $derived.by(() => {
+    const list: { id: string; order: number; title: string; templateId: SlideTemplateId; payload: SlidePayload }[] = [];
+    let ord = 1;
+    for (const ch of topic.chapters) {
+      if (chapterFilter !== 'all' && ch.id !== chapterFilter) continue;
+      for (const les of ch.lessons) {
+        for (const sl of les.slides) {
+          list.push({
+            id: sl.id,
+            order: ord++,
+            title: sl.title,
+            templateId: sl.templateId,
+            payload: sl.payload,
+          });
+        }
+      }
+    }
+    return list;
+  });
 
-  const activeSlidePayload = $derived(
-    TEMPLATE_SLIDE_SAMPLES[sampleSlides[selectedSlideIdx]?.templateId ?? 'S-T03'],
+  const sampleSlides = $derived(
+    realSlides.length > 0
+      ? realSlides
+      : [
+          { id: 'sl-1', order: 1, title: 'Tổng quan Prompt', templateId: 'S-T01' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T01'] },
+          { id: 'sl-2', order: 2, title: 'Context là gì?', templateId: 'S-T02' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T02'] },
+          { id: 'sl-3', order: 3, title: 'Nguyên tắc viết Prompt', templateId: 'S-T03' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T03'] },
+          { id: 'sl-4', order: 4, title: 'Zero-shot và Few-shot', templateId: 'S-T04' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T04'] },
+        ],
   );
 
-  const gameRows = [
-    { id: 'G-T01', name: 'Ghép cặp', count: '3 bộ · 12 cặp', status: 'Khả dụng', playable: true },
-    { id: 'G-T02', name: 'Sắp xếp quy trình', count: '2 bộ · 6 bước', status: 'Khả dụng', playable: true },
-    { id: 'G-T03', name: 'Tìm đáp án', count: '10 câu liên kết Q&A', status: 'Khả dụng', playable: true },
-    { id: 'G-T04', name: 'Hoàn thiện kiến thức', count: 'Chưa đủ dữ liệu điền từ', status: 'Thiếu dữ liệu', playable: false },
-  ];
+  const activeSlidePayload = $derived(
+    sampleSlides[selectedSlideIdx]?.payload ?? TEMPLATE_SLIDE_SAMPLES['S-T03'],
+  );
+
+  const filteredFlashcards = $derived(
+    topic.flashcards.filter((fc) => {
+      if (typeFilter !== 'all' && fc.templateId !== typeFilter) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        return fc.frontPrompt.toLowerCase().includes(q) || fc.backAnswer.toLowerCase().includes(q);
+      }
+      return true;
+    }),
+  );
+
+  const filteredQuestions = $derived(
+    topic.questions.filter((qItem) => {
+      if (typeFilter !== 'all' && qItem.templateId !== typeFilter) return false;
+      if (search.trim()) {
+        return qItem.question.toLowerCase().includes(search.trim().toLowerCase());
+      }
+      return true;
+    }),
+  );
+
+  const gameRows = $derived.by(() => {
+    const games = topic.games ?? [];
+    if (games.length > 0) {
+      const c1 = games.filter((g) => g.templateId === 'G-T01').length;
+      const c2 = games.filter((g) => g.templateId === 'G-T02').length;
+      const c3 = games.filter((g) => g.templateId === 'G-T03').length;
+      const c4 = games.filter((g) => g.templateId === 'G-T04').length;
+      return [
+        { id: 'G-T01', name: 'Ghép cặp', count: c1 > 0 ? `${c1} bộ khả dụng` : 'Chưa có bộ ghép cặp', status: c1 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c1 > 0 },
+        { id: 'G-T02', name: 'Sắp xếp quy trình', count: c2 > 0 ? `${c2} bộ trình tự` : 'Chưa có bộ sắp xếp', status: c2 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c2 > 0 },
+        { id: 'G-T03', name: 'Tìm đáp án', count: c3 > 0 ? `${c3} câu hỏi` : 'Chưa có câu tìm đáp án', status: c3 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c3 > 0 },
+        { id: 'G-T04', name: 'Hoàn thiện kiến thức', count: c4 > 0 ? `${c4} câu hoàn thiện` : 'Chưa đủ dữ liệu điền từ', status: c4 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c4 > 0 },
+      ];
+    }
+    return [
+      { id: 'G-T01', name: 'Ghép cặp', count: '3 bộ · 12 cặp', status: 'Khả dụng', playable: true },
+      { id: 'G-T02', name: 'Sắp xếp quy trình', count: '2 bộ · 6 bước', status: 'Khả dụng', playable: true },
+      { id: 'G-T03', name: 'Tìm đáp án', count: '10 câu liên kết Q&A', status: 'Khả dụng', playable: true },
+      { id: 'G-T04', name: 'Hoàn thiện kiến thức', count: 'Chưa đủ dữ liệu điền từ', status: 'Thiếu dữ liệu', playable: false },
+    ];
+  });
 </script>
 
 {#if tab === 'slides'}
@@ -123,7 +183,7 @@
     </div>
 
     <div class="ct-list">
-      {#each topic.flashcards as fc (fc.id)}
+      {#each filteredFlashcards as fc (fc.id)}
         <div class="ct-row">
           <div class="ct-row__main">
             <span class="ct-row__title">{fc.frontPrompt}</span>
@@ -190,7 +250,7 @@
     </div>
 
     <div class="ct-list">
-      {#each topic.questions as q (q.id)}
+      {#each filteredQuestions as q (q.id)}
         <div class="ct-row">
           <div class="ct-row__main">
             <span class="ct-row__title">{q.question}</span>

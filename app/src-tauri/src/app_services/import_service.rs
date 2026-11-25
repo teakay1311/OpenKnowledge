@@ -5,6 +5,8 @@ use crate::domain::types::{
     Id, SYSTEM_UNCLASSIFIED_FOLDER_ID,
 };
 use crate::domain::validator::compute_semantic_hash;
+use crate::infra::ai::manifest::find_model_manifest;
+use crate::infra::ai::runtime::{AiIntent, LocalAiRuntime};
 use crate::infra::db::WriteContext;
 use crate::infra::extractors::json_pkg::{parse_knowledge_package_file, remap_package_ids};
 use crate::infra::extractors::{extract_file, DocumentFormat};
@@ -67,6 +69,7 @@ pub struct StartImportResult {
 
 pub struct ImportService {
     boot: Arc<AppBootstrap>,
+    ai_runtime: Option<Arc<LocalAiRuntime>>,
     handles: Mutex<HashMap<Id, StagedFileHandle>>,
     cancelled_jobs: Mutex<std::collections::HashSet<Id>>,
     /// Ephemeral RAM-only PDF passwords keyed by job_id; cleared immediately after 1 attempt (Spec B §7.1)
@@ -76,8 +79,13 @@ pub struct ImportService {
 
 impl ImportService {
     pub fn new(boot: Arc<AppBootstrap>) -> Self {
+        Self::new_with_ai(boot, None)
+    }
+
+    pub fn new_with_ai(boot: Arc<AppBootstrap>, ai_runtime: Option<Arc<LocalAiRuntime>>) -> Self {
         Self {
             boot,
+            ai_runtime,
             handles: Mutex::new(HashMap::new()),
             cancelled_jobs: Mutex::new(std::collections::HashSet::new()),
             ephemeral_passwords: Mutex::new(HashMap::new()),
@@ -320,7 +328,7 @@ impl ImportService {
                 .query_row(
                     "SELECT j.id, j.batch_id, j.source_display_name, j.source_format, j.staged_blob_sha256,
                             j.state, j.job_version, b.target_mode, b.target_folder_id, b.target_topic_id,
-                            b.duplicate_batch_decision
+                            b.group_title, b.duplicate_batch_decision
                      FROM import_jobs j
                      JOIN import_batches b ON b.id = j.batch_id
                      WHERE j.id = ?1",
@@ -338,6 +346,7 @@ impl ImportService {
                             r.get::<_, Option<String>>(8)?,
                             r.get::<_, Option<String>>(9)?,
                             r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
                         ))
                     },
                 )
@@ -346,7 +355,7 @@ impl ImportService {
             row.ok_or_else(|| DomainError::not_found("JOB_NOT_FOUND", "import job not found"))
         })?;
 
-        let (_, batch_id, display_name, fmt_str, blob_sha_opt, cur_state, _, target_mode, target_folder, target_topic, batch_dup_dec) =
+        let (_, batch_id, display_name, fmt_str, blob_sha_opt, cur_state, _, target_mode, target_folder, target_topic, group_title, batch_dup_dec) =
             job_info;
 
         let Some(blob_sha) = blob_sha_opt else {
@@ -456,8 +465,60 @@ impl ImportService {
         let _ = self.write_checkpoint_file(job_id, 3, &blob_sha, &extracted);
         let _ = self.transition_job_state(job_id, "analyzing", "analyzing", None, None);
 
-        // Rule-first synthesis (CP4-CP6)
-        let synthesized = synthesize_rule_first(&extracted);
+        // Rule-first synthesis (CP4-CP6) + optional local AI summary enrichment when user enabled AI & installed model
+        let mut synthesized = synthesize_rule_first(&extracted);
+        if let Some(ref ai_rt) = self.ai_runtime {
+            if let Ok((_, Some((model_path, ctx_size)))) = self.boot.db.with_read(None, |conn, _| {
+                let enabled: bool = conn
+                    .query_row("SELECT value_json FROM settings WHERE key = 'ai.enabled'", [], |r| r.get::<_, String>(0))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+                    .unwrap_or(false);
+                if !enabled {
+                    return Ok(None);
+                }
+                let sel: Option<String> = conn
+                    .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get::<_, String>(0))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Option<String>>(&s).ok())
+                    .flatten();
+                let Some(mid) = sel else {
+                    return Ok(None);
+                };
+                let Some(entry) = find_model_manifest(&mid) else {
+                    return Ok(None);
+                };
+                let mpath = self.boot.data_dir.join("models").join(entry.id).join(entry.filename);
+                if mpath.is_file() {
+                    Ok(Some((mpath, entry.context_size)))
+                } else {
+                    Ok(None)
+                }
+            }) {
+                ai_rt.set_intent(AiIntent::On);
+                let excerpt: String = extracted
+                    .blocks
+                    .iter()
+                    .take(6)
+                    .map(|b| b.normalized_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let prompt = format!(
+                    "Return JSON {{\"description\": \"...\"}} summarizing in Vietnamese within 25 words based ONLY on:\n{}",
+                    excerpt.chars().take(1200).collect::<String>()
+                );
+                if let Ok(raw_json) = ai_rt.run_stage_json(job_id, &model_path, &prompt, ctx_size.min(2048), 96) {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw_json.trim()) {
+                        if let Some(desc) = v.get("description").and_then(|s| s.as_str()) {
+                            let clean = desc.trim();
+                            if !clean.is_empty() && clean.chars().count() <= 240 {
+                                synthesized.description = clean.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _ = self.write_checkpoint_file(job_id, 6, &blob_sha, &synthesized);
 
         if self.is_cancelled(job_id) {
@@ -500,6 +561,58 @@ impl ImportService {
                     target_topic
                         .clone()
                         .ok_or_else(|| DomainError::not_found("TOPIC_NOT_FOUND", "missing target topic"))?
+                } else if target_mode == "group" {
+                    // Check if an earlier job in the same batch already created the grouped topic
+                    let batch_topic_opt: Option<String> = ctx
+                        .tx
+                        .query_row("SELECT target_topic_id FROM import_batches WHERE id = ?1", [&batch_id], |r| r.get(0))
+                        .optional()
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                        .flatten();
+                    if let Some(existing_tid) = batch_topic_opt {
+                        existing_tid
+                    } else {
+                        let tid = Uuid::new_v4().to_string();
+                        let desired = group_title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&synthesized.title);
+                        let unique_title = resolve_unique_topic_title(&ctx.tx, &folder_id, desired)?;
+                        ctx.tx
+                            .execute(
+                                "INSERT INTO topics
+                                 (id, folder_id, title, normalized_name, description, kind, metadata_rev, created_at, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                                params![
+                                    &tid,
+                                    &folder_id,
+                                    &unique_title,
+                                    normalize_entity_name(&unique_title),
+                                    &synthesized.description,
+                                    synthesized.kind.as_str(),
+                                    now
+                                ],
+                            )
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        ctx.tx
+                            .execute(
+                                "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                                 VALUES (?1, ?1, 'topic', ?2, ?3, ?4, ?5)",
+                                params![
+                                    &tid,
+                                    &unique_title,
+                                    normalize_search_key(&unique_title),
+                                    &synthesized.description,
+                                    normalize_search_key(&synthesized.description)
+                                ],
+                            )
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        ctx.tx
+                            .execute("UPDATE import_batches SET target_topic_id = ?1 WHERE id = ?2", params![&tid, &batch_id])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        tid
+                    }
                 } else {
                     let tid = Uuid::new_v4().to_string();
                     let unique_title = resolve_unique_topic_title(&ctx.tx, &folder_id, &synthesized.title)?;
@@ -792,23 +905,49 @@ impl ImportService {
             "reprocess_document",
             &json!({ "topic_id": topic_id, "source_version_id": source_version_id }),
             |ctx| {
+                // Create non-destructive proposals in review_issues linked to matching existing entities when found
+                let existing_slides: Vec<(String, String)> = {
+                    let mut st = ctx
+                        .tx
+                        .prepare(
+                            "SELECT e.id, COALESCE(cr.payload_json, '{}')
+                             FROM entities e
+                             LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
+                             WHERE e.topic_id = ?1 AND e.kind = 'slide' AND e.deleted_at IS NULL
+                             ORDER BY e.sort_order ASC",
+                        )
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let rows = st
+                        .query_map([topic_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    rows
+                };
+
                 let now = WriteContext::now_ms();
                 let mut pids = Vec::new();
-                // Create non-destructive proposals in review_issues so user edits are NEVER overwritten
+                let mut slide_idx = 0usize;
                 for ch in &synth.chapters {
                     for les in &ch.lessons {
                         for sl in &les.slides {
                             let pid = Uuid::new_v4().to_string();
+                            let matched = existing_slides.get(slide_idx);
+                            let target_eid = matched.map(|m| m.0.clone());
+                            let old_payload = matched.map(|m| m.1.clone());
+                            slide_idx += 1;
                             ctx.tx
                                 .execute(
                                     "INSERT INTO review_issues
-                                     (id, topic_id, kind, reason_code, title, detail, state, proposed_payload_json, source_label, created_at, updated_at)
-                                     VALUES (?1, ?2, 'proposal', 'reprocess_proposal', ?3, ?4, 'open', ?5, ?6, ?7, ?7)",
+                                     (id, topic_id, target_entity_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at)
+                                     VALUES (?1, ?2, ?3, 'proposal', 'reprocess_proposal', ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?9)",
                                     params![
                                         &pid,
                                         topic_id,
+                                        target_eid,
                                         format!("Đề xuất cập nhật: {}", sl.title),
                                         "Đề xuất tổng hợp lại từ tài liệu nguồn. Nội dung bạn đã sửa vẫn được bảo vệ cho tới khi áp dụng.",
+                                        old_payload,
                                         serde_json::to_string(&sl.payload).unwrap(),
                                         &filename,
                                         now
@@ -1448,5 +1587,43 @@ mod tests {
             .reprocess_document("req-reproc-1", Some(&gen), &done.published_topic_ids[0], None)
             .unwrap();
         assert!(!props.is_empty());
+    }
+
+    #[test]
+    fn group_import_merges_multiple_files_into_single_topic() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let svc = ImportService::new(boot.clone());
+
+        let f1 = dir.path().join("Part1.md");
+        let f2 = dir.path().join("Part2.md");
+        fs::write(&f1, "# Chương 1\n## Bài A\nKhái niệm A rất quan trọng.\n").unwrap();
+        fs::write(&f2, "# Chương 2\n## Bài B\nKhái niệm B bổ sung phần A.\n").unwrap();
+
+        let handles = svc.register_native_paths(&[f1, f2]);
+        assert_eq!(handles.len(), 2);
+
+        let gen = boot.db.current_meta().unwrap().generation_id;
+        let (started, _) = svc
+            .start_import(
+                "req-grp-1",
+                Some(&gen),
+                &StartImportPayload {
+                    handle_ids: handles.iter().map(|h| h.handle_id.clone()).collect(),
+                    target_mode: "group".into(),
+                    target_folder_id: None,
+                    target_topic_id: None,
+                    group_title: Some("Bộ Tài Liệu Gộp".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(started.job_ids.len(), 2);
+
+        let (j1, _) = svc.process_job(&started.job_ids[0]).unwrap();
+        let (j2, _) = svc.process_job(&started.job_ids[1]).unwrap();
+        assert_eq!(j1.state, "completed");
+        assert_eq!(j2.state, "completed");
+        assert_eq!(j1.published_topic_ids.len(), 1);
+        assert_eq!(j1.published_topic_ids, j2.published_topic_ids);
     }
 }

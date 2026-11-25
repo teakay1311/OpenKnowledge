@@ -496,3 +496,30 @@ fn write_file_into_zip<W: Write + std::io::Seek>(
         .map_err(|e| DomainError::new("BACKUP_FAILED", e.to_string(), true))?;
     Ok(())
 }
+
+/// Keep strictly the newest `retention` auto-backup archives in `folder`.
+pub fn prune_auto_backups(folder: &Path, retention: usize) {
+    if retention == 0 || !folder.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path();
+            let name = p.file_name()?.to_str()?;
+            if name.starts_with("Knowledge-Auto-") && name.ends_with(".knowledgebackup") {
+                let mtime = ent.metadata().ok()?.modified().ok()?;
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(retention) {
+        let _ = fs::remove_file(old_path);
+    }
+}

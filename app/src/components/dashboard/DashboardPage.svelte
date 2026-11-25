@@ -5,6 +5,8 @@
   import type { LayoutMetrics } from '../../lib/stores/layout';
   import type { TopicItem } from '../../lib/types/domain';
 
+  import type { DashboardSnapshot } from '../../lib/ipc/commands';
+
   export type DashboardVariant =
     | 'default'
     | 'resume-practice'
@@ -17,6 +19,7 @@
   interface Props {
     topics: readonly TopicItem[];
     layout: LayoutMetrics;
+    snapshot?: DashboardSnapshot | null;
     variant?: DashboardVariant;
     dueCount?: number;
     dueTopicCount?: number;
@@ -31,6 +34,7 @@
   let {
     topics,
     layout,
+    snapshot = null,
     variant = 'default',
     dueCount = 24,
     dueTopicCount = 3,
@@ -46,9 +50,16 @@
   const totalValid = $derived(topics.reduce((acc, t) => acc + t.validLessons, 0));
   const totalCompleted = $derived(topics.reduce((acc, t) => acc + t.completedLessons, 0));
   const overallPercent = $derived.by(() => {
+    if (snapshot) return snapshot.progress_percent;
     if (totalValid === 0) return null;
     if (totalCompleted >= totalValid) return 100;
     return Math.min(99, Math.round((100 * totalCompleted) / totalValid));
+  });
+
+  const targetStudyTopic = $derived.by(() => {
+    const tid = snapshot?.resume?.topic_id;
+    if (tid) return topics.find((t) => t.id === tid) ?? topics[0];
+    return topics[0];
   });
 
   const studyCardData = $derived.by(() => {
@@ -72,11 +83,56 @@
         actionId: 'DSH-02',
       };
     }
+    if (snapshot) {
+      const r = snapshot.resume;
+      const t = targetStudyTopic;
+      const pct =
+        t && t.validLessons > 0 ? Math.round((100 * t.completedLessons) / t.validLessons) : 0;
+      if (r.kind === 'TotalReview') {
+        return {
+          eyebrow: 'ĐÃ HOÀN TẤT PHẦN ĐỌC',
+          title: t?.title ?? 'Tổng ôn kiến thức',
+          subtitle: `${t?.completedLessons ?? 0}/${t?.validLessons ?? 0} bài hoàn thành · Sẵn sàng tổng ôn`,
+          progress: 100,
+          ctaLabel: 'Tổng ôn kiến thức →',
+          actionId: 'DSH-02',
+        };
+      }
+      if (r.kind === 'ResumeSession' || r.kind === 'StartPractice') {
+        return {
+          eyebrow: 'TIẾP TỤC ÔN LUYỆN',
+          title: t?.title ?? 'Ôn luyện kiến thức',
+          subtitle: `${t?.currentChapterLabel ?? 'Chương 1'} · ${(r.mode ?? 'flashcard').toUpperCase()}`,
+          progress: pct,
+          ctaLabel: 'Tiếp tục ôn →',
+          actionId: 'DSH-02',
+        };
+      }
+      if (r.kind === 'FinishSummary') {
+        return {
+          eyebrow: 'HOÀN THÀNH CHƯƠNG',
+          title: t?.title ?? 'Tổng kết chương',
+          subtitle: `${t?.currentChapterLabel ?? 'Chương 1'} · Đọc tổng kết để mở khóa ôn luyện`,
+          progress: pct,
+          ctaLabel: 'Xem tổng kết →',
+          actionId: 'DSH-02',
+        };
+      }
+      return {
+        eyebrow: 'HỌC TIẾP',
+        title: t?.title ?? 'Bắt đầu học',
+        subtitle: t ? `${t.currentChapterLabel} · ${t.completedLessons}/${t.validLessons} bài` : 'Bắt đầu bài học',
+        progress: pct,
+        ctaLabel: 'Học tiếp →',
+        actionId: 'DSH-02',
+      };
+    }
+    const t0 = topics[0];
     return {
       eyebrow: 'HỌC TIẾP',
-      title: 'AI & Prompt',
-      subtitle: 'Chương 1 · Bài 3 · Slide 2/5',
-      progress: 22,
+      title: t0?.title ?? 'AI & Prompt',
+      subtitle: t0 ? `${t0.currentChapterLabel} · ${t0.completedLessons}/${t0.validLessons} bài` : 'Chương 1 · Bài 3 · Slide 2/5',
+      progress: t0 && t0.validLessons > 0 ? Math.round((100 * t0.completedLessons) / t0.validLessons) : 22,
       ctaLabel: 'Học tiếp →',
       actionId: 'DSH-02',
     };
@@ -99,6 +155,23 @@
         subtitle: 'Đã hết thẻ đến hạn hôm nay',
         ctaLabel: 'Học thẻ mới',
         actionId: 'DSH-08',
+      };
+    }
+    if (snapshot) {
+      const dr = snapshot.daily_review;
+      const due = snapshot.due_count;
+      const isResume = dr.kind === 'ResumeDue' || dr.kind === 'ResumeNew' || dr.kind === 'ResumeWaiting';
+      const isLearnNew = dr.kind === 'StartNew' || dr.kind === 'ResumeNew';
+      return {
+        eyebrow: 'ÔN TẬP HÔM NAY',
+        bigNumber: `${due} thẻ`,
+        subtitle: isResume
+          ? `Đang dở · còn ${dr.remaining ?? due} thẻ trong phiên`
+          : due === 0
+            ? 'Đã hết thẻ đến hạn hôm nay'
+            : `${snapshot.due_topic_count ?? dueTopicCount} chủ đề đã học`,
+        ctaLabel: isResume ? 'Tiếp tục ôn tập' : isLearnNew ? 'Học thẻ mới' : 'Bắt đầu ôn tập',
+        actionId: isResume ? 'DSH-05' : isLearnNew ? 'DSH-08' : 'DSH-04',
       };
     }
     return {
@@ -138,7 +211,7 @@
             <Button
               variant="primary"
               actionId={studyCardData.actionId}
-              onclick={() => onContinueStudy('topic-ai-prompt')}
+              onclick={() => onContinueStudy(targetStudyTopic?.id ?? 'topic-ai-prompt')}
             >
               {studyCardData.ctaLabel}
             </Button>

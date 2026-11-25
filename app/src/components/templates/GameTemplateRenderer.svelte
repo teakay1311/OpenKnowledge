@@ -10,12 +10,25 @@
     data: GameRoundData;
     mode?: GameVisualMode;
     compact?: boolean;
+    onSubmitAction?: (action: Record<string, unknown>) => void | Promise<void>;
+    onAssist?: () => void;
+    onSkip?: () => void;
     onPause?: () => void;
     onFinish?: () => void;
     onNextRound?: () => void;
   }
 
-  let { data, mode = 'before', compact = false, onPause, onFinish, onNextRound }: Props = $props();
+  let {
+    data,
+    mode = 'before',
+    compact = false,
+    onSubmitAction,
+    onAssist,
+    onSkip,
+    onPause,
+    onFinish,
+    onNextRound,
+  }: Props = $props();
 
   // G-T01 Matching local interactive state
   let selectedLeftId = $state<string | null>(null);
@@ -89,12 +102,19 @@
   function handleMatchRight(pairId: string) {
     if (!selectedLeftId || matchedIds.includes(pairId)) return;
     if (selectedLeftId === pairId) {
-      matchedIds = [...matchedIds, pairId];
+      const nextMatched = [...matchedIds, pairId];
+      matchedIds = nextMatched;
       selectedLeftId = null;
       wrongRightId = null;
+      if (data.templateId === 'G-T01' && nextMatched.length === data.pairs.length) {
+        const pairsObj: Record<string, string> = {};
+        for (const p of data.pairs) pairsObj[p.id] = p.id;
+        void onSubmitAction?.({ pairs: pairsObj });
+      }
     } else {
       wrongRightId = pairId;
       missCount += 1;
+      void onSubmitAction?.({ pairs: {} });
     }
   }
 
@@ -113,12 +133,18 @@
   function checkOrder() {
     const ok = orderSteps.every((s, i) => s.correctIndex === i);
     orderChecked = ok ? 'correct' : 'wrong';
+    void onSubmitAction?.({ step_ids: orderSteps.map((s) => s.id) });
   }
 
   function checkComplete() {
     if (data.templateId !== 'G-T04') return;
     const ok = assignedTokenId === data.blanks[0]?.expectedTokenId;
     completeChecked = ok ? 'correct' : 'wrong';
+    if (assignedTokenId) {
+      void onSubmitAction?.({
+        assignments: { [data.blanks[0]?.id ?? 'b1']: assignedTokenId },
+      });
+    }
   }
 
   const allMatched = $derived(data.templateId === 'G-T01' && matchedIds.length === data.pairs.length);
@@ -195,6 +221,7 @@
         variant="secondary"
         actionId="GM-03"
         onclick={() => {
+          onAssist?.();
           matchedIds = data.pairs.map((p) => p.id);
           selectedLeftId = null;
           wrongRightId = null;
@@ -267,6 +294,7 @@
           variant="secondary"
           actionId="GO-07"
           onclick={() => {
+            onAssist?.();
             orderSteps = [...data.steps].sort((a, b) => a.correctIndex - b.correctIndex);
             orderChecked = 'correct';
           }}
@@ -295,7 +323,10 @@
           disabled={answered}
           data-action-id="GF-01"
           data-entity-id={opt.id}
-          onclick={() => (findSelectedId = opt.id)}
+          onclick={() => {
+            findSelectedId = opt.id;
+            void onSubmitAction?.({ option_id: opt.id });
+          }}
         >
           <span class="r-answer">{opt.text}</span>
         </button>
@@ -311,7 +342,7 @@
       </div>
     {/if}
     <div class="gm-controls">
-      <Button variant="secondary" actionId="GF-02" onclick={onNextRound}>Bỏ qua</Button>
+      <Button variant="secondary" actionId="GF-02" onclick={onSkip ?? onNextRound}>Bỏ qua</Button>
       <Button variant="primary" disabled={findSelectedId === null} actionId="GF-05" onclick={onNextRound}>
         Câu tiếp theo
       </Button>
@@ -372,6 +403,7 @@
           variant="secondary"
           actionId="GC-07"
           onclick={() => {
+            onAssist?.();
             assignedTokenId = data.blanks[0]?.expectedTokenId ?? null;
             completeChecked = 'correct';
           }}

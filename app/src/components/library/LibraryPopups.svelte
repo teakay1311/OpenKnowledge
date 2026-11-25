@@ -8,7 +8,7 @@
   import Select from '../primitives/Select.svelte';
   import Checkbox from '../primitives/Checkbox.svelte';
   import Radio from '../primitives/Radio.svelte';
-  import type { FolderItem } from '../../lib/types/domain';
+  import type { FolderItem, TopicItem } from '../../lib/types/domain';
 
   export type LibraryPopupSpec =
     | 'POP-06'
@@ -46,12 +46,24 @@
   interface Props {
     spec: LibraryPopupSpec;
     folders: readonly FolderItem[];
+    targetTopic?: TopicItem | null;
+    targetFolder?: FolderItem | null;
+    bulkCount?: number;
     inlinePreview?: boolean;
     onConfirm?: (payload?: Record<string, unknown>) => void;
     onClose: () => void;
   }
 
-  let { spec, folders, inlinePreview = false, onConfirm, onClose }: Props = $props();
+  let {
+    spec,
+    folders,
+    targetTopic = null,
+    targetFolder = null,
+    bulkCount = 0,
+    inlinePreview = false,
+    onConfirm,
+    onClose,
+  }: Props = $props();
 
   let createName = $state('');
   let createDesc = $state('');
@@ -64,12 +76,28 @@
   let fcBack = $state('Chỉ dẫn đầu vào giúp định hướng mô hình AI tạo kết quả.');
   let qaQuestion = $state('Context có vai trò gì?');
   let qaExplain = $state('Context cung cấp thông tin nền.');
+  let qaTfTrue = $state(false);
+  let qaFreeRef = $state('Thông tin nền; yêu cầu; phạm vi.');
+  let qaClozeAns = $state('Prompt');
+  let gameInput = $state('Prompt | Chỉ dẫn cho AI\nContext | Thông tin ngữ cảnh\nOutput | Kết quả đầu ra');
   let reprocSlides = $state(true);
   let reprocPractice = $state(true);
 
   $effect(() => {
     if (folders.length > 0 && !folders.some((f) => f.id === folderId)) {
       folderId = folders[0].id;
+    }
+    if (targetTopic) {
+      if (spec === 'POP-08') {
+        nameInput = targetTopic.title;
+        descInput = targetTopic.description || '';
+      } else if (spec === 'POP-10') {
+        copyTitleInput = `${targetTopic.title} (Bản sao)`;
+        folderId = targetTopic.folderId;
+      }
+    }
+    if (spec === 'POP-08-folder' && targetFolder) {
+      nameInput = targetFolder.name;
     }
   });
 
@@ -108,17 +136,35 @@
   }
 
   const pop11IsFolder = $derived(spec === 'POP-11-folder');
-  const pop11Title = $derived(pop11IsFolder ? 'Xóa thư mục?' : 'Xóa chủ đề?');
-  const pop11Description = $derived(
-    pop11IsFolder
-      ? 'Thư mục Công nghệ sẽ bị xóa. 2 chủ đề bên trong sẽ được chuyển an toàn về Chưa phân loại.'
-      : 'Chủ đề AI & Prompt cùng toàn bộ nội dung học và lịch ôn liên quan sẽ bị xóa vĩnh viễn. File gốc ngoài ứng dụng không bị ảnh hưởng.',
+  const pop11Title = $derived(
+    pop11IsFolder ? 'Xóa thư mục?' : bulkCount > 1 ? `Xóa ${bulkCount} chủ đề?` : 'Xóa chủ đề?',
   );
-  const pop11Impacts = $derived(
-    pop11IsFolder
-      ? []
-      : ['3 chương · 9 bài học · 15 Slide', '12 Flashcard · 10 câu Q&A · 3 bộ Mini Game'],
-  );
+  const pop11Description = $derived.by(() => {
+    if (pop11IsFolder) {
+      const fName = targetFolder?.name ?? 'Công nghệ';
+      const cnt = targetFolder?.topicCount ?? 2;
+      return `Thư mục ${fName} sẽ bị xóa. ${cnt} chủ đề bên trong sẽ được chuyển an toàn về Chưa phân loại.`;
+    }
+    if (bulkCount > 1) {
+      return `${bulkCount} chủ đề đã chọn cùng toàn bộ nội dung học và lịch ôn liên quan sẽ bị xóa vĩnh viễn. File gốc ngoài ứng dụng không bị ảnh hưởng.`;
+    }
+    const tName = targetTopic?.title ?? 'AI & Prompt';
+    return `Chủ đề ${tName} cùng toàn bộ nội dung học và lịch ôn liên quan sẽ bị xóa vĩnh viễn. File gốc ngoài ứng dụng không bị ảnh hưởng.`;
+  });
+  const pop11Impacts = $derived.by(() => {
+    if (pop11IsFolder) return [];
+    if (targetTopic && bulkCount <= 1) {
+      const slideTotal = targetTopic.chapters.reduce(
+        (s, c) => s + c.lessons.reduce((ls, l) => ls + l.slideCount, 0),
+        0,
+      );
+      return [
+        `${targetTopic.chapters.length} chương · ${targetTopic.validLessons} bài học · ${slideTotal} Slide`,
+        `${targetTopic.flashcards.length} Flashcard · ${targetTopic.questions.length} câu Q&A · ${(targetTopic.games ?? []).length} bộ Mini Game`,
+      ];
+    }
+    return ['3 chương · 9 bài học · 15 Slide', '12 Flashcard · 10 câu Q&A · 3 bộ Mini Game'];
+  });
   const pop11ConfirmLabel = $derived(pop11IsFolder ? 'Xóa thư mục' : 'Xóa chủ đề');
 
   const SLIDE_TEMPLATES = [
@@ -206,7 +252,9 @@
   </ModalDialog>
 {:else if spec === 'POP-09'}
   <ModalDialog title="Di chuyển chủ đề" width={420} popId="POP-09" {inlinePreview} onClose={onClose}>
-    <p class="lp-desc">Chọn thư mục đích cho <strong>AI & Prompt</strong>.</p>
+    <p class="lp-desc">
+      Chọn thư mục đích cho <strong>{bulkCount > 1 ? `${bulkCount} chủ đề đã chọn` : (targetTopic?.title ?? 'AI & Prompt')}</strong>.
+    </p>
     <Select label="Thư mục đích" bind:value={folderId} options={folderOpts} />
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
@@ -239,7 +287,7 @@
 {:else if spec === 'POP-12'}
   <ConfirmDialog
     title="Gỡ liên kết nguồn?"
-    description="Gỡ liên kết Prompt.pdf khỏi chủ đề này. Bản lưu nguồn vẫn được giữ nếu còn tham chiếu từ kiến thức hoặc lịch sử."
+    description="Gỡ liên kết {targetTopic?.sources[0]?.filename ?? 'Prompt.pdf'} khỏi chủ đề này. Bản lưu nguồn vẫn được giữ nếu còn tham chiếu từ kiến thức hoặc lịch sử."
     confirmLabel="Gỡ liên kết"
     destructive
     width={420}
@@ -304,7 +352,7 @@
       {#if spec !== 'POP-14-invalid'}
         <Button variant="secondary" onclick={() => onConfirm?.({ draft: true })}>Lưu nháp</Button>
       {/if}
-      <Button variant="primary" disabled={spec === 'POP-14-invalid'} onclick={() => onConfirm?.()}>
+      <Button variant="primary" disabled={spec === 'POP-14-invalid'} onclick={() => onConfirm?.({ templateId: fcTypeFor(spec), front: fcFront, back: fcBack })}>
         {spec === 'POP-14-invalid' ? 'Lưu' : 'Áp dụng'}
       </Button>
     {/snippet}
@@ -393,7 +441,7 @@
       {#if spec !== 'POP-15-invalid'}
         <Button variant="secondary" onclick={() => onConfirm?.({ draft: true })}>Lưu nháp</Button>
       {/if}
-      <Button variant="primary" disabled={spec === 'POP-15-invalid'} onclick={() => onConfirm?.()}>
+      <Button variant="primary" disabled={spec === 'POP-15-invalid'} onclick={() => onConfirm?.({ templateId: qaTypeFor(spec), question: qaQuestion, explanation: qaExplain, correctBoolean: qaTfTrue, refAnswer: qaFreeRef, clozeAnswer: qaClozeAns })}>
         {spec === 'POP-15-invalid' ? 'Lưu' : 'Áp dụng'}
       </Button>
     {/snippet}
@@ -421,11 +469,11 @@
       <Input label="Câu hoàn thiện" value={'Kết quả đầu ra được gọi là {{blank:gb1}}.'} />
       <Input label="Nhóm từ lựa chọn" value="Prompt, Context, Output" />
     {:else}
-      <Textarea label="Danh sách cặp (Thuật ngữ | Định nghĩa)" value="Prompt | Chỉ dẫn cho AI\nContext | Thông tin ngữ cảnh\nOutput | Kết quả đầu ra" rows={4} />
+      <Textarea label="Danh sách cặp (Thuật ngữ | Định nghĩa)" bind:value={gameInput} rows={4} />
     {/if}
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
-      <Button variant="primary" disabled={spec === 'POP-16-invalid'} onclick={() => onConfirm?.()}>
+      <Button variant="primary" disabled={spec === 'POP-16-invalid'} onclick={() => onConfirm?.({ templateId: gameTypeFor(spec), raw: gameInput })}>
         Lưu
       </Button>
     {/snippet}
@@ -445,7 +493,7 @@
 {:else if spec === 'POP-18'}
   <ModalDialog title="Tổng hợp lại kiến thức" width={520} popId="POP-18" {inlinePreview} onClose={onClose}>
     <p class="lp-desc">
-      Tạo đề xuất cập nhật cho <strong>AI & Prompt</strong> từ tài liệu nguồn hiện có. Nội dung người dùng đã chỉnh sửa và tiến độ học vẫn được bảo vệ.
+      Tạo đề xuất cập nhật cho <strong>{targetTopic?.title ?? 'AI & Prompt'}</strong> từ tài liệu nguồn hiện có. Nội dung người dùng đã chỉnh sửa và tiến độ học vẫn được bảo vệ.
     </p>
     <div class="lp-stack">
       <Checkbox bind:checked={reprocSlides} label="Bài học & Slide" />

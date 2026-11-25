@@ -178,24 +178,24 @@ function createSettingsStore() {
     undoScaleContext = null;
   }
 
-  function resetAll(persist = true) {
+  async function resetAll(persist = true): Promise<void> {
+    if (persist && isTauriRuntime()) {
+      saveStatus = 'saving';
+      try {
+        const full = await ipcCommands.resetSettings();
+        undoScaleContext = null;
+        applyRemoteSnapshot(full);
+        saveStatus = 'saved';
+        return;
+      } catch (err) {
+        saveStatus = 'error';
+        throw err;
+      }
+    }
     state = { ...DEFAULT_SETTINGS, 'shortcuts.overrides': {} };
     undoScaleContext = null;
     applyDocumentAttributes();
-    if (persist && isTauriRuntime()) {
-      saveStatus = 'saving';
-      void ipcCommands
-        .resetSettings()
-        .then((full) => {
-          applyRemoteSnapshot(full);
-          saveStatus = 'saved';
-        })
-        .catch(() => {
-          saveStatus = 'error';
-        });
-    } else {
-      saveStatus = 'saved';
-    }
+    saveStatus = 'saved';
   }
 
   function stepUiScale(delta: -1 | 1) {

@@ -1215,6 +1215,14 @@ impl LearningService {
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
+                let _ = ctx.tx.execute(
+                    "UPDATE learning_sessions
+                     SET cursor_index = COALESCE((SELECT ordinal FROM session_items WHERE id = ?1), cursor_index),
+                         last_interaction_at = ?2, session_version = session_version + 1
+                     WHERE id = ?3",
+                    params![item_id, now, session_id],
+                );
+
                 ctx.emit_event("learning.session_changed", json!({ "session_id": session_id, "item_id": item_id, "phase": next_phase }));
                 load_session_snapshot(&ctx.tx, session_id, &self.active_quotes.lock().unwrap())
             },
@@ -1372,7 +1380,53 @@ impl LearningService {
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
+                if is_correct {
+                    let (scope_kind, topic_id, chapter_id): (String, Option<String>, Option<String>) = ctx
+                        .tx
+                        .query_row("SELECT scope_kind, topic_id, chapter_id FROM learning_sessions WHERE id = ?1", [session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    advance_or_finalize_session(ctx, session_id, &scope_kind, topic_id.as_deref(), chapter_id.as_deref(), "game", now)?;
+                }
+
                 ctx.emit_event("learning.session_changed", json!({ "session_id": session_id, "item_id": item_id, "outcome": outcome }));
+                load_session_snapshot(&ctx.tx, session_id, &self.active_quotes.lock().unwrap())
+            },
+        )?;
+        Ok((snap, events))
+    }
+
+    /// Skip an unresolved item cleanly without counting as answered, moving cursor to the next item.
+    pub fn skip_session_item(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<(SessionSnapshot, Vec<EventEnvelope<Value>>), DomainError> {
+        self.boot.require_ready_for_mutation()?;
+        let now = Utc::now().timestamp_millis();
+        let (_, snap, events) = self.boot.db.with_write(
+            request_id,
+            generation,
+            "skip_session_item",
+            &json!({ "session_id": session_id, "item_id": item_id }),
+            |ctx| {
+                ctx.tx
+                    .execute(
+                        "UPDATE session_items SET phase = 'skipped', skip_count = skip_count + 1, updated_at = ?1 WHERE id = ?2 AND session_id = ?3",
+                        params![now, item_id, session_id],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                let (scope_kind, topic_id, chapter_id, mode): (String, Option<String>, Option<String>, String) = ctx
+                    .tx
+                    .query_row(
+                        "SELECT scope_kind, topic_id, chapter_id, mode FROM learning_sessions WHERE id = ?1",
+                        [session_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                advance_or_finalize_session(ctx, session_id, &scope_kind, topic_id.as_deref(), chapter_id.as_deref(), &mode, now)?;
+                ctx.emit_event("learning.session_changed", json!({ "session_id": session_id, "item_id": item_id, "phase": "skipped" }));
                 load_session_snapshot(&ctx.tx, session_id, &self.active_quotes.lock().unwrap())
             },
         )?;
@@ -2131,11 +2185,7 @@ fn load_session_snapshot(
         .filter_map(Result::ok)
         .collect();
 
-    let result_summary = if row.8.starts_with("completed_") {
-        Some(compute_session_result_summary(conn, session_id)?)
-    } else {
-        None
-    };
+    let result_summary = Some(compute_session_result_summary(conn, session_id)?);
 
     Ok(SessionSnapshot {
         id: row.0,
@@ -2228,5 +2278,9 @@ mod tests {
         let dash = lrn.get_dashboard_snapshot(Some(&gen)).unwrap();
         assert_eq!(dash.progress_percent, Some(100));
         assert_eq!(dash.reviewed_today_unique, 0);
+
+        // 7. Skip session item updates phase to skipped & advances/finalizes cleanly
+        let (skipped_snap, _) = lrn.skip_session_item("rskip1", Some(&gen), &sess.id, &first_item.id).unwrap();
+        assert!(skipped_snap.items.iter().any(|i| i.id == first_item.id && i.phase == "skipped"));
     }
 }

@@ -86,6 +86,8 @@ pub struct ReviewIssueProjection {
     pub state: String,
     pub old_payload: Option<Value>,
     pub proposed_payload: Option<Value>,
+    pub old_text: Option<String>,
+    pub proposed_text: Option<String>,
     pub source_label: Option<String>,
 }
 
@@ -979,14 +981,54 @@ impl LibraryService {
             "resolve_review_issue",
             &json!({ "issue_id": issue_id, "action": action }),
             |ctx| {
-                let (topic_id, target_eid): (String, Option<String>) = ctx
+                let (topic_id, target_eid, issue_kind, prop_json): (String, Option<String>, String, Option<String>) = ctx
                     .tx
-                    .query_row("SELECT topic_id, target_entity_id FROM review_issues WHERE id = ?1", [issue_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_row(
+                        "SELECT topic_id, target_entity_id, kind, proposed_payload_json FROM review_issues WHERE id = ?1",
+                        [issue_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                     .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy mục cần kiểm tra."))?;
 
                 let now = WriteContext::now_ms();
+                if action == "apply" && issue_kind == "proposal" {
+                    if let (Some(eid), Some(raw_prop)) = (&target_eid, &prop_json) {
+                        if let Ok(tpl) = serde_json::from_str::<TemplatePayload>(raw_prop) {
+                            validate_template_payload(&tpl).into_domain_error()?;
+                            let cur_rev: Option<String> = ctx
+                                .tx
+                                .query_row("SELECT current_revision_id FROM entities WHERE id = ?1 AND deleted_at IS NULL", [eid], |r| r.get(0))
+                                .optional()
+                                .ok()
+                                .flatten();
+                            let new_rev = Uuid::new_v4().to_string();
+                            let p_json = serde_json::to_string(&tpl).unwrap();
+                            let s_hash = compute_semantic_hash(&tpl);
+                            let title = serde_json::to_value(&tpl)
+                                .ok()
+                                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                                .unwrap_or_else(|| "Nội dung cập nhật".into());
+                            ctx.tx
+                                .execute(
+                                    "INSERT INTO content_revisions
+                                     (id, entity_id, base_revision_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, created_at)
+                                     VALUES (?1, ?2, ?3, 'source', 'semantic', ?4, ?5, ?6, ?6, ?7)",
+                                    params![&new_rev, eid, cur_rev, &title, &p_json, &s_hash, now],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            ctx.tx
+                                .execute(
+                                    "UPDATE entities SET template_id = ?1, current_revision_id = ?2, recall_revision_id = ?2, status = 'valid', updated_at = ?3 WHERE id = ?4",
+                                    params![tpl.template_id(), &new_rev, now, eid],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            ctx.emit_event("knowledge.changed", json!({ "topic_ids": [&topic_id], "entity_ids": [eid], "subtype": "proposal_applied" }));
+                        }
+                    }
+                }
+
                 ctx.tx
                     .execute("UPDATE review_issues SET state = ?1, updated_at = ?2 WHERE id = ?3", params![next_state, now, issue_id])
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
@@ -1001,6 +1043,125 @@ impl LibraryService {
             },
         )?;
         Ok((done, events))
+    }
+
+    pub fn create_practice_entity(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        topic_id: &str,
+        parent_id: Option<&str>,
+        title: &str,
+        payload: &TemplatePayload,
+    ) -> Result<(EntityNodeProjection, Vec<EventEnvelope<Value>>), DomainError> {
+        self.boot.require_ready_for_mutation()?;
+        validate_template_payload(payload).into_domain_error()?;
+        let kind = payload.expected_entity_kind().as_str().to_string();
+        let clean_title = if title.trim().is_empty() {
+            "Mục mới".to_string()
+        } else {
+            title.trim().to_string()
+        };
+
+        let (_, proj, events) = self.boot.db.with_write(
+            request_id,
+            generation,
+            "create_practice_entity",
+            &json!({ "topic_id": topic_id, "parent_id": parent_id, "kind": &kind, "title": &clean_title, "payload": payload }),
+            |ctx| {
+                let target_parent: Option<String> = if let Some(pid) = parent_id {
+                    Some(pid.to_string())
+                } else {
+                    ctx.tx
+                        .query_row(
+                            "SELECT id FROM entities WHERE topic_id = ?1 AND kind = 'chapter' AND deleted_at IS NULL ORDER BY sort_order ASC LIMIT 1",
+                            [topic_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                };
+                let max_ord: i64 = ctx
+                    .tx
+                    .query_row("SELECT COALESCE(MAX(sort_order), 0) FROM entities WHERE topic_id = ?1 AND kind = ?2", params![topic_id, &kind], |r| r.get(0))
+                    .unwrap_or(0);
+                let eid = Uuid::new_v4().to_string();
+                let rev_id = Uuid::new_v4().to_string();
+                let now = WriteContext::now_ms();
+                let p_json = serde_json::to_string(payload).unwrap();
+                let s_hash = compute_semantic_hash(payload);
+                ctx.tx
+                    .execute(
+                        "INSERT INTO entities
+                         (id, topic_id, parent_id, kind, template_id, sort_order, current_revision_id, recall_revision_id, status, origin, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'valid', 'user', ?8, ?8)",
+                        params![&eid, topic_id, target_parent, &kind, payload.template_id(), max_ord + 1, &rev_id, now],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                ctx.tx
+                    .execute(
+                        "INSERT INTO content_revisions
+                         (id, entity_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, created_at)
+                         VALUES (?1, ?2, 'user', 'semantic', ?3, ?4, ?5, ?5, ?6)",
+                        params![&rev_id, &eid, &clean_title, &p_json, &s_hash, now],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                ctx.tx
+                    .execute(
+                        "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                         VALUES (?1, ?2, 'practice', ?3, ?4, ?5, '')",
+                        params![&eid, topic_id, &clean_title, normalize_search_key(&clean_title), payload.template_id()],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                ctx.emit_event("knowledge.changed", json!({ "topic_ids": [topic_id], "entity_ids": [&eid], "subtype": "entity_created" }));
+                Ok(EntityNodeProjection {
+                    id: eid,
+                    parent_id: target_parent,
+                    kind: kind.clone(),
+                    template_id: Some(payload.template_id().to_string()),
+                    sort_order: max_ord + 1,
+                    current_revision_id: Some(rev_id),
+                    status: "valid".into(),
+                    title: clean_title.clone(),
+                    payload: serde_json::to_value(payload).unwrap(),
+                    completed: false,
+                })
+            },
+        )?;
+        Ok((proj, events))
+    }
+
+    /// Stage a read-only copy of an imported source blob under `cache_dir/open_external/` with its safe filename for macOS Preview.
+    pub fn prepare_external_source_file(
+        &self,
+        generation: Option<&str>,
+        source_version_id: &str,
+    ) -> Result<String, DomainError> {
+        let (_, (filename, sha_opt)) = self.boot.db.with_read(generation, |conn, _| {
+            conn.query_row(
+                "SELECT filename, blob_sha256 FROM document_versions WHERE id = ?1",
+                [source_version_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+            .ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Không tìm thấy tài liệu nguồn."))
+        })?;
+        let sha = sha_opt.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Bản lưu nguồn không còn tồn tại."))?;
+        let blob_path = self.boot.blobs.read().unwrap().resolve_blob_path(&sha)?;
+        let safe_name: String = Path::new(&filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("source_document")
+            .chars()
+            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+            .collect();
+        let ext_dir = self.boot.cache_dir.join("open_external");
+        fs::create_dir_all(&ext_dir).map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), true))?;
+        let dst = ext_dir.join(format!("{}-{}", &sha[..8], safe_name));
+        fs::copy(&blob_path, &dst).map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), true))?;
+        Ok(dst.to_string_lossy().to_string())
     }
 
     /// Global / Library FTS5 search with Vietnamese accent folding (`đ→d`) and literal quoting.
@@ -1332,6 +1493,8 @@ pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicP
         .query_map([topic_id], |r| {
             let old_s: Option<String> = r.get(8)?;
             let new_s: Option<String> = r.get(9)?;
+            let old_val = old_s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let new_val = new_s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
             Ok(ReviewIssueProjection {
                 id: r.get(0)?,
                 topic_id: r.get(1)?,
@@ -1341,8 +1504,10 @@ pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicP
                 title: r.get(5)?,
                 detail: r.get(6)?,
                 state: r.get(7)?,
-                old_payload: old_s.and_then(|s| serde_json::from_str(&s).ok()),
-                proposed_payload: new_s.and_then(|s| serde_json::from_str(&s).ok()),
+                old_text: old_val.as_ref().and_then(summarize_payload_preview),
+                proposed_text: new_val.as_ref().and_then(summarize_payload_preview),
+                old_payload: old_val,
+                proposed_payload: new_val,
                 source_label: r.get(10)?,
             })
         })
@@ -1384,6 +1549,23 @@ pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicP
         entities,
         issues,
     })
+}
+
+fn summarize_payload_preview(v: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for key in ["title", "definition", "explanation", "question", "statement", "text", "situation"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" — "))
+    }
 }
 
 #[cfg(test)]
@@ -1439,5 +1621,57 @@ mod tests {
         let impact = lib.get_delete_topics_impact(Some(&gen), &[dup.id.clone()]).unwrap();
         let (deleted, _) = lib.delete_topics("rdel1", Some(&gen), &[dup.id.clone()], Some(&impact.token)).unwrap();
         assert_eq!(deleted.len(), 1);
+    }
+
+    #[test]
+    fn reprocess_proposal_apply_updates_target_entity_and_create_practice_works() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let imp = ImportService::new(boot.clone());
+        let lib = LibraryService::new(boot.clone());
+
+        let md = dir.path().join("Notes.md");
+        fs::write(&md, "# Chương 1\n## Bài 1\nPrompt là chỉ dẫn đầu vào cho AI.\n").unwrap();
+        let handles = imp.register_native_paths(&[md]);
+        let gen = boot.db.current_meta().unwrap().generation_id;
+        let (st, _) = imp.start_import("ri", Some(&gen), &StartImportPayload {
+            handle_ids: vec![handles[0].handle_id.clone()],
+            target_mode: "separate".into(),
+            target_folder_id: None,
+            target_topic_id: None,
+            group_title: None,
+        }).unwrap();
+        let (job, _) = imp.process_job(&st.job_ids[0]).unwrap();
+        let tid = job.published_topic_ids[0].clone();
+
+        // Create practice flashcard entity via UI-016 editor endpoint
+        let (created_fc, _) = lib.create_practice_entity(
+            "rcp1",
+            Some(&gen),
+            &tid,
+            None,
+            "Thẻ mới",
+            &TemplatePayload::FT01 {
+                question: "Token là gì?".into(),
+                answer: "Đơn vị văn bản nhỏ nhất.".into(),
+                explanation: Some("Mô hình xử lý theo token.".into()),
+            },
+        ).unwrap();
+        assert_eq!(created_fc.kind, "flashcard");
+        assert_eq!(created_fc.template_id.as_deref(), Some("F-T01"));
+
+        // Reprocess creates linked proposal with target_entity_id + preview strings
+        let (prop_ids, _) = imp.reprocess_document("rrep", Some(&gen), &tid, None).unwrap();
+        assert!(!prop_ids.is_empty());
+        let detail = lib.get_topic_detail(Some(&gen), &tid).unwrap();
+        let prop = detail.issues.iter().find(|i| i.kind == "proposal").unwrap();
+        assert!(prop.target_entity_id.is_some());
+        assert!(prop.proposed_text.is_some());
+
+        // Apply updates target entity revision & resolves issue
+        let (applied, _) = lib.resolve_or_dismiss_issue("rapply", Some(&gen), &prop.id, "apply").unwrap();
+        assert!(applied);
+        let detail_after = lib.get_topic_detail(Some(&gen), &tid).unwrap();
+        assert!(detail_after.issues.iter().all(|i| i.id != prop.id));
     }
 }

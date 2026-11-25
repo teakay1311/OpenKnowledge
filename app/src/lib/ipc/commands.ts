@@ -4,6 +4,8 @@ import type {
   FlashcardItem,
   FlashcardTemplateId,
   FolderItem,
+  GameRoundData,
+  GameTemplateId,
   LessonItem,
   QaItem,
   QaTemplateId,
@@ -20,7 +22,7 @@ import type {
 } from '../types/domain';
 
 // =========================================================================
-// Backend Projection DTOs (1:1 with Rust serde types)
+// Backend Projection DTOs (Strict 1:1 mirror with Rust serde structs)
 // =========================================================================
 
 export interface FolderProjection {
@@ -64,6 +66,8 @@ export interface ReviewIssueProjection {
   state: string;
   old_payload?: Record<string, unknown> | null;
   proposed_payload?: Record<string, unknown> | null;
+  old_text?: string | null;
+  proposed_text?: string | null;
   source_label?: string | null;
 }
 
@@ -154,6 +158,28 @@ export interface TaskJobView {
   duplicate_existing_topic?: string | null;
 }
 
+export interface DailyReviewDecision {
+  kind: 'ResumeDue' | 'ResumeWaiting' | 'StartDue' | 'ResumeNew' | 'StartNew' | 'ExtraPractice' | 'AllDone' | 'Locked' | 'Empty';
+  session_id?: string | null;
+  ready_count?: number;
+  waiting_count?: number;
+  earliest_wait_ms?: number | null;
+  due_count?: number;
+  topic_count?: number;
+  remaining?: number;
+  eligible_count?: number;
+  locked_count?: number;
+}
+
+export interface ResumeDecision {
+  kind: 'ResumeSession' | 'ResumeLesson' | 'FinishSummary' | 'StartPractice' | 'TotalReview' | 'Empty';
+  session_id?: string | null;
+  topic_id?: string | null;
+  lesson_id?: string | null;
+  chapter_id?: string | null;
+  mode?: string | null;
+}
+
 export interface DashboardSnapshot {
   active_topic_count: number;
   valid_lessons: number;
@@ -162,8 +188,8 @@ export interface DashboardSnapshot {
   due_count: number;
   due_topic_count: number;
   reviewed_today_unique: number;
-  daily_review: Record<string, unknown>;
-  resume: Record<string, unknown>;
+  daily_review: DailyReviewDecision;
+  resume: ResumeDecision;
   recent_topics: TopicProjection[];
 }
 
@@ -268,29 +294,47 @@ export interface ModelRowSnapshot {
 }
 
 export interface ModelTestResult {
-  compatible: boolean;
-  runtime: string;
-  reason?: string | null;
+  passed: boolean;
   latency_ms: number;
+  sample_output: string;
+  backend_label: string;
+}
+
+export interface BackupCounts {
+  topics: number;
+  chapters: number;
+  lessons: number;
+  flashcards: number;
+}
+
+export interface BackupManifest {
+  format: string;
+  format_version: number;
+  schema_version: number;
+  backup_id: string;
+  created_at: string;
+  app_build: string;
+  snapshot_revision: number;
+  kind: string;
+  includes_models: boolean;
+  counts: BackupCounts;
 }
 
 export interface BackupCreatedReceipt {
+  backup_id: string;
   archive_path: string;
-  byte_length: number;
+  archive_sha256: string;
+  size_bytes: number;
+  counts: BackupCounts;
   includes_models: boolean;
-  topic_count: number;
-  created_at_ms: number;
+  created_at: string;
 }
 
 export interface RestorePreflightReport {
   valid: boolean;
-  schema_version: number;
-  topic_count: number;
-  chapter_count: number;
-  lesson_count: number;
-  includes_models: boolean;
-  archive_bytes: number;
-  warnings: string[];
+  manifest: BackupManifest;
+  archive_sha256: string;
+  size_bytes: number;
 }
 
 export interface DeleteAllImpact {
@@ -303,7 +347,7 @@ export interface DeleteAllImpact {
 }
 
 // =========================================================================
-// Projection -> Frontend UI Domain Mappers
+// Projection -> Frontend UI Domain Mappers (Strict 19-template schema)
 // =========================================================================
 
 export function formatBytesLabel(bytes: number): string {
@@ -337,7 +381,7 @@ export function mapFolderProjectionToFolderItem(f: FolderProjection): FolderItem
   };
 }
 
-function mapSlidePayload(node: EntityNodeProjection): SlidePayload {
+export function mapSlidePayload(node: EntityNodeProjection): SlidePayload {
   const p = node.payload ?? {};
   const tpl = ((node.template_id ?? (p.template_id as string)) || 'S-T02') as SlideTemplateId;
   const eyebrow = (p.eyebrow as string) || 'Kiến thức';
@@ -368,36 +412,56 @@ function mapSlidePayload(node: EntityNodeProjection): SlidePayload {
           : [],
         example: (p.example as string) || undefined,
       };
-    case 'S-T04':
+    case 'S-T04': {
+      const criteria = Array.isArray(p.criteria)
+        ? (p.criteria as Array<Record<string, unknown>>).map((c, i) => ({
+            id: String(c.id ?? `crit-${i}`),
+            label: String(c.label ?? ''),
+            values: Array.isArray(c.values) ? (c.values as string[]) : [],
+          }))
+        : undefined;
+      const labels = Array.isArray(p.labels) ? (p.labels as string[]) : [];
+      // Synthesize blocks from labels+criteria when backend uses canonical S-T04 `criteria` schema
+      const blocks = Array.isArray(p.blocks)
+        ? (p.blocks as Array<Record<string, unknown>>).map((b) => ({
+            title: String(b.title ?? ''),
+            body: String(b.body ?? ''),
+            highlight: Boolean(b.highlight),
+          }))
+        : labels.map((lbl, idx) => ({
+            title: lbl,
+            body: (criteria ?? []).map((c) => `${c.label}: ${c.values[idx] ?? ''}`).join(' · '),
+            highlight: idx === 0,
+          }));
       return {
         templateId: 'S-T04',
         eyebrow,
         title,
-        labels: Array.isArray(p.labels) ? (p.labels as string[]) : [],
-        blocks: Array.isArray(p.blocks)
-          ? (p.blocks as Array<Record<string, unknown>>).map((b) => ({
-              title: String(b.title ?? ''),
-              body: String(b.body ?? ''),
-              highlight: Boolean(b.highlight),
-            }))
-          : [],
+        labels,
+        blocks,
+        criteria,
         takeaway: (p.takeaway as string) || undefined,
       };
-    case 'S-T05':
+    }
+    case 'S-T05': {
+      const rawSteps = Array.isArray(p.ordered_steps)
+        ? (p.ordered_steps as Array<Record<string, unknown>>)
+        : Array.isArray(p.steps)
+          ? (p.steps as Array<Record<string, unknown>>)
+          : [];
       return {
         templateId: 'S-T05',
         eyebrow,
         title,
         intro: (p.intro as string) || undefined,
-        steps: Array.isArray(p.steps)
-          ? (p.steps as Array<Record<string, unknown>>).map((s, i) => ({
-              id: String(s.id ?? `step-${i}`),
-              title: String(s.title ?? `Bước ${i + 1}`),
-              text: String(s.text ?? ''),
-            }))
-          : [],
+        steps: rawSteps.map((s, i) => ({
+          id: String(s.id ?? `step-${i}`),
+          title: String(s.title ?? `Bước ${i + 1}`),
+          text: String(s.text ?? ''),
+        })),
         note: (p.note as string) || undefined,
       };
+    }
     case 'S-T06':
       return {
         templateId: 'S-T06',
@@ -443,6 +507,166 @@ function mapSlidePayload(node: EntityNodeProjection): SlidePayload {
   }
 }
 
+export function mapSessionFlashcardItem(item: SessionItemView, chapterLabel = 'Chương 1'): FlashcardItem {
+  const p = item.public_payload ?? {};
+  const tpl = ((item.item_kind || (p.template_id as string)) || 'F-T01') as FlashcardTemplateId;
+  const frontPrompt =
+    tpl === 'F-T02'
+      ? String(p.term ?? p.front_prompt ?? '')
+      : tpl === 'F-T03'
+        ? String(p.text ?? p.cloze_text ?? p.front_prompt ?? '')
+        : String(p.question ?? p.front_prompt ?? '');
+
+  let backAnswer = '';
+  let fullSentence: string | undefined;
+  if (tpl === 'F-T01') {
+    backAnswer = String(p.answer ?? p.back_answer ?? '');
+  } else if (tpl === 'F-T02') {
+    backAnswer = String(p.definition ?? p.back_answer ?? '');
+  } else {
+    const blanks = Array.isArray(p.blanks) ? (p.blanks as Array<Record<string, unknown>>) : [];
+    backAnswer = blanks.map((b) => String(b.answer ?? '')).filter(Boolean).join(', ');
+    if (backAnswer && typeof p.text === 'string') {
+      let sent = p.text;
+      for (const b of blanks) {
+        if (b.id && b.answer) {
+          sent = sent.replace(`{{blank:${String(b.id)}}}`, String(b.answer));
+        }
+      }
+      fullSentence = sent;
+    }
+  }
+
+  return {
+    id: item.entity_id,
+    chapterId: chapterLabel,
+    lessonTitle: chapterLabel,
+    templateId: tpl,
+    frontPrompt,
+    term: (p.term as string) || undefined,
+    clozeText: (p.text as string) || (p.cloze_text as string) || undefined,
+    backAnswer,
+    explanation: (p.explanation as string) || (p.example as string) || undefined,
+    distinction: (p.distinction as string) || undefined,
+    fullSentence,
+    locked: !item.first_revealed && item.phase === 'front',
+    sampleIntervals: item.quote
+      ? {
+          again: item.quote.again_label,
+          hard: item.quote.hard_label,
+          good: item.quote.good_label,
+          easy: item.quote.easy_label,
+        }
+      : undefined,
+  };
+}
+
+export function mapSessionQaItem(item: SessionItemView, chapterLabel = 'Chương 1'): QaItem {
+  const p = item.public_payload ?? {};
+  const tpl = ((item.item_kind || (p.template_id as string)) || 'Q-T01') as QaTemplateId;
+  const options = Array.isArray(p.options)
+    ? (p.options as Array<Record<string, unknown>>).map((opt, idx) => ({
+        id: String(opt.id ?? `opt-${idx}`),
+        letter: String(opt.letter ?? String.fromCharCode(65 + idx)),
+        text: String(opt.text ?? ''),
+      }))
+    : undefined;
+  const clozeBlanks = Array.isArray(p.blanks)
+    ? (p.blanks as Array<Record<string, unknown>>).map((b) => ({
+        id: String(b.id ?? 'b1'),
+        accepted: Array.isArray(b.accepted_answers) ? (b.accepted_answers as string[]) : [],
+      }))
+    : undefined;
+
+  return {
+    id: item.entity_id,
+    chapterId: chapterLabel,
+    lessonTitle: chapterLabel,
+    templateId: tpl,
+    question: String(p.question ?? p.statement ?? p.text ?? ''),
+    options,
+    correctOptionId: (p.correct_id as string) || (p.correct_option_id as string) || undefined,
+    correctBoolean: typeof p.correct === 'boolean' ? p.correct : undefined,
+    referenceAnswer: (p.reference_answer as string) || undefined,
+    rubricCriteria: Array.isArray(p.criteria) ? (p.criteria as string[]) : undefined,
+    clozeSentence: (p.text as string) || (p.sentence as string) || undefined,
+    clozeBlanks,
+    explanation: (p.explanation as string) || undefined,
+  };
+}
+
+export function mapSessionGameRound(item: SessionItemView): GameRoundData {
+  const p = item.public_payload ?? {};
+  const tpl = ((item.item_kind || (p.template_id as string)) || 'G-T01') as GameTemplateId;
+  const roundLabel = `Vòng ${item.ordinal + 1}`;
+  if (tpl === 'G-T02') {
+    const rawSteps = Array.isArray(p.ordered_steps) ? (p.ordered_steps as Array<Record<string, unknown>>) : [];
+    const steps = rawSteps.map((s, idx) => ({
+      id: String(s.id ?? `s-${idx}`),
+      text: String(s.text ?? s.title ?? ''),
+      correctIndex: idx,
+    }));
+    // Ensure displayed initial list is rotated if > 1 step so it never starts pre-solved
+    const shuffled = steps.length > 1 ? [...steps.slice(1), steps[0]] : steps;
+    return {
+      templateId: 'G-T02',
+      roundLabel,
+      instruction: String(p.note ?? 'Sắp xếp các bước theo đúng trình tự.'),
+      steps: shuffled,
+    };
+  }
+  if (tpl === 'G-T03') {
+    return {
+      templateId: 'G-T03',
+      roundLabel,
+      question: String(p.question ?? 'Chọn đáp án đúng nhất.'),
+      options: Array.isArray(p.options)
+        ? (p.options as Array<Record<string, unknown>>).map((o, i) => ({
+            id: String(o.id ?? `o-${i}`),
+            text: String(o.text ?? ''),
+          }))
+        : [],
+      correctId: String(p.correct_id ?? ''),
+      explanation: String(p.explanation ?? ''),
+    };
+  }
+  if (tpl === 'G-T04') {
+    const sent = String(p.sentence ?? '');
+    const blankIds = Array.isArray(p.blanks) ? (p.blanks as string[]) : [];
+    const parts = blankIds.length > 0 ? sent.split(/\{\{blank:[^}]+\}\}/g) : [sent, ''];
+    const mapping = (p.mapping as Record<string, string>) ?? {};
+    return {
+      templateId: 'G-T04',
+      roundLabel,
+      sentenceParts: parts.length >= blankIds.length + 1 ? parts : [sent, ''],
+      blanks: blankIds.map((bid) => ({
+        id: bid,
+        expectedTokenId: String(mapping[bid] ?? ''),
+      })),
+      wordBank: Array.isArray(p.word_bank)
+        ? (p.word_bank as Array<Record<string, unknown>>).map((w, i) => ({
+            id: String(w.id ?? `w-${i}`),
+            text: String(w.text ?? ''),
+          }))
+        : [],
+      explanation: String(p.explanation ?? ''),
+    };
+  }
+  // Default G-T01 Matching
+  const pairs = Array.isArray(p.pairs)
+    ? (p.pairs as Array<Record<string, unknown>>).map((pair, i) => ({
+        id: String(pair.id ?? `p-${i}`),
+        left: String(pair.left ?? ''),
+        right: String(pair.right ?? ''),
+      }))
+    : [];
+  return {
+    templateId: 'G-T01',
+    roundLabel,
+    pairs,
+  };
+}
+
 export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem {
   const entities = proj.entities ?? [];
   const chapterNodes = entities
@@ -452,53 +676,74 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
   const lessonsByChapter = new Map<string, EntityNodeProjection[]>();
   const slidesByLesson = new Map<string, EntityNodeProjection[]>();
   const summaryByChapter = new Map<string, EntityNodeProjection>();
+  const lessonToChapter = new Map<string, string>();
+  const lessonTitleById = new Map<string, string>();
 
   const flashcards: FlashcardItem[] = [];
   const questions: QaItem[] = [];
   const fcCountByChapter = new Map<string, number>();
   const qaCountByChapter = new Map<string, number>();
   const gameCountByChapter = new Map<string, number>();
+  const games: GameRoundData[] = [];
 
   for (const e of entities) {
     if (e.kind === 'lesson' && e.parent_id) {
       const list = lessonsByChapter.get(e.parent_id) ?? [];
       list.push(e);
       lessonsByChapter.set(e.parent_id, list);
+      lessonToChapter.set(e.id, e.parent_id);
+      lessonTitleById.set(e.id, e.title);
     } else if (e.kind === 'slide' && e.parent_id) {
       const list = slidesByLesson.get(e.parent_id) ?? [];
       list.push(e);
       slidesByLesson.set(e.parent_id, list);
-    } else if (e.kind === 'chapter_summary' && e.parent_id) {
+    } else if ((e.kind === 'summary' || e.kind === 'chapter_summary') && e.parent_id) {
       summaryByChapter.set(e.parent_id, e);
-    } else if (e.kind === 'flashcard') {
-      const chId = e.parent_id ?? chapterNodes[0]?.id ?? '';
+    }
+  }
+
+  for (const e of entities) {
+    if (e.kind === 'flashcard') {
+      const chId = (e.parent_id && lessonToChapter.get(e.parent_id)) || e.parent_id || chapterNodes[0]?.id || '';
       fcCountByChapter.set(chId, (fcCountByChapter.get(chId) ?? 0) + 1);
       const p = e.payload ?? {};
       const tpl = ((e.template_id ?? (p.template_id as string)) || 'F-T01') as FlashcardTemplateId;
+      const frontPrompt =
+        tpl === 'F-T02'
+          ? String(p.term ?? p.front_prompt ?? e.title)
+          : tpl === 'F-T03'
+            ? String(p.text ?? p.cloze_text ?? p.front_prompt ?? e.title)
+            : String(p.question ?? p.front_prompt ?? e.title);
+      let backAnswer = '';
+      if (tpl === 'F-T01') backAnswer = String(p.answer ?? p.back_answer ?? '');
+      else if (tpl === 'F-T02') backAnswer = String(p.definition ?? p.back_answer ?? '');
+      else {
+        const blanks = Array.isArray(p.blanks) ? (p.blanks as Array<Record<string, unknown>>) : [];
+        backAnswer = blanks.map((b) => String(b.answer ?? '')).filter(Boolean).join(', ');
+      }
       flashcards.push({
         id: e.id,
         chapterId: chId,
-        lessonTitle: e.title || 'Flashcard',
+        lessonTitle: (e.parent_id && lessonTitleById.get(e.parent_id)) || e.title || 'Flashcard',
         templateId: tpl,
-        frontPrompt: String(p.front_prompt ?? p.term ?? p.cloze_text ?? e.title),
+        frontPrompt,
         term: (p.term as string) || undefined,
-        clozeText: (p.cloze_text as string) || undefined,
-        backAnswer: String(p.back_answer ?? p.definition ?? p.full_sentence ?? ''),
-        explanation: (p.explanation as string) || undefined,
+        clozeText: (p.text as string) || (p.cloze_text as string) || undefined,
+        backAnswer,
+        explanation: (p.explanation as string) || (p.example as string) || undefined,
         distinction: (p.distinction as string) || undefined,
-        fullSentence: (p.full_sentence as string) || undefined,
       });
-    } else if (e.kind === 'qa') {
-      const chId = e.parent_id ?? chapterNodes[0]?.id ?? '';
+    } else if (e.kind === 'question' || e.kind === 'qa') {
+      const chId = (e.parent_id && lessonToChapter.get(e.parent_id)) || e.parent_id || chapterNodes[0]?.id || '';
       qaCountByChapter.set(chId, (qaCountByChapter.get(chId) ?? 0) + 1);
       const p = e.payload ?? {};
       const tpl = ((e.template_id ?? (p.template_id as string)) || 'Q-T01') as QaTemplateId;
       questions.push({
         id: e.id,
         chapterId: chId,
-        lessonTitle: e.title || 'Q&A',
+        lessonTitle: (e.parent_id && lessonTitleById.get(e.parent_id)) || e.title || 'Q&A',
         templateId: tpl,
-        question: String(p.question ?? p.statement ?? p.sentence ?? e.title),
+        question: String(p.question ?? p.statement ?? p.text ?? p.sentence ?? e.title),
         options: Array.isArray(p.options)
           ? (p.options as Array<Record<string, unknown>>).map((opt, idx) => ({
               id: String(opt.id ?? `opt-${idx}`),
@@ -506,16 +751,46 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
               text: String(opt.text ?? ''),
             }))
           : undefined,
-        correctOptionId: (p.correct_option_id as string) || undefined,
-        correctBoolean: typeof p.correct_boolean === 'boolean' ? p.correct_boolean : undefined,
+        correctOptionId: (p.correct_id as string) || (p.correct_option_id as string) || undefined,
+        correctBoolean:
+          typeof p.correct === 'boolean'
+            ? p.correct
+            : typeof p.correct_boolean === 'boolean'
+              ? p.correct_boolean
+              : undefined,
         referenceAnswer: (p.reference_answer as string) || undefined,
-        rubricCriteria: Array.isArray(p.rubric_criteria) ? (p.rubric_criteria as string[]) : undefined,
-        clozeSentence: (p.sentence as string) || undefined,
+        rubricCriteria: Array.isArray(p.criteria)
+          ? (p.criteria as string[])
+          : Array.isArray(p.rubric_criteria)
+            ? (p.rubric_criteria as string[])
+            : undefined,
+        clozeSentence: (p.text as string) || (p.sentence as string) || undefined,
+        clozeBlanks: Array.isArray(p.blanks)
+          ? (p.blanks as Array<Record<string, unknown>>).map((b) => ({
+              id: String(b.id ?? 'b1'),
+              accepted: Array.isArray(b.accepted_answers) ? (b.accepted_answers as string[]) : [],
+            }))
+          : undefined,
         explanation: (p.explanation as string) || undefined,
       });
-    } else if (e.kind === 'game') {
-      const chId = e.parent_id ?? chapterNodes[0]?.id ?? '';
+    } else if (e.kind === 'game_content' || e.kind === 'game') {
+      const chId = (e.parent_id && lessonToChapter.get(e.parent_id)) || e.parent_id || chapterNodes[0]?.id || '';
       gameCountByChapter.set(chId, (gameCountByChapter.get(chId) ?? 0) + 1);
+      games.push(
+        mapSessionGameRound({
+          id: e.id,
+          ordinal: games.length,
+          entity_id: e.id,
+          revision_id: e.current_revision_id ?? '',
+          item_kind: e.template_id ?? 'G-T01',
+          phase: 'ready',
+          assisted: false,
+          skip_count: 0,
+          first_revealed: false,
+          public_payload: e.payload ?? {},
+          quote: null,
+        }),
+      );
     }
   }
 
@@ -597,7 +872,11 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
       : 'proposal') as ReviewIssueItem['kind'],
     title: iss.title,
     reason: iss.detail || iss.reason_code,
+    oldText: iss.old_text ?? undefined,
+    newText: iss.proposed_text ?? undefined,
     sourceLabel: iss.source_label ?? undefined,
+    // Keep linked entity id accessible via ReviewIssueItem extended prop or lookup
+    ...(iss.target_entity_id ? { targetEntityId: iss.target_entity_id } : {}),
   }));
 
   const readiness = (['ready', 'processing', 'needs_review', 'no_lessons'].includes(proj.readiness)
@@ -630,6 +909,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
     chapters,
     flashcards,
     questions,
+    games,
     issues,
   };
 }
@@ -637,24 +917,33 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
 export function mapTaskJobViewToTaskJobItem(job: TaskJobView): TaskJobItem {
   const statusMap: Record<string, TaskJobItem['status']> = {
     queued: 'queued',
+    preparing: 'running',
+    extracting: 'running',
+    ocr: 'running',
+    analyzing: 'running',
+    validating: 'running',
+    committing: 'running',
     running: 'running',
     completed: 'success',
     partial: 'partial',
+    skipped: 'success',
     failed: 'error',
     cancelled: 'error',
+    interrupted: 'error',
     waiting_duplicate: 'waiting_duplicate',
     waiting_password: 'waiting_password',
   };
   const stageLabels: Record<string, string> = {
-    cp0_queued: 'Đang chờ trong hàng đợi',
-    cp1_validate: 'Đang kiểm tra tệp nguồn',
-    cp2_dedup: 'Đang kiểm tra trùng lặp',
-    cp3_extract: 'Đang trích xuất nội dung',
-    cp4_ocr: 'Đang nhận dạng văn bản (OCR)',
-    cp5_synthesize: 'Đang tách cấu trúc chương/bài',
-    cp6_practice: 'Đang tạo Flashcard, Q&A & Game',
-    cp7_validate: 'Đang kiểm duyệt 19 mẫu chuẩn',
-    cp8_publish: 'Hoàn tất xuất bản kiến thức',
+    queued: 'Đang chờ trong hàng đợi',
+    preparing: 'Đang chuẩn bị tệp',
+    extracting: 'Đang trích xuất nội dung',
+    ocr: 'Đang nhận dạng văn bản (OCR)',
+    analyzing: 'Đang tách cấu trúc chương/bài',
+    committing: 'Đang lưu kiến thức',
+    completed: 'Hoàn thành',
+    partial: 'Hoàn tất (có mục cần rà soát)',
+    skipped: 'Đã bỏ qua',
+    cancelled: 'Đã hủy',
   };
   const pct =
     job.total_units && job.total_units > 0
@@ -676,7 +965,7 @@ export function mapTaskJobViewToTaskJobItem(job: TaskJobView): TaskJobItem {
 }
 
 // =========================================================================
-// Typed Command Wrappers (All 61 Tauri Commands, camelCase arg keys!)
+// Typed Command Wrappers (All Tauri Commands, camelCase arg keys!)
 // =========================================================================
 
 export const ipcCommands = {
@@ -695,7 +984,7 @@ export const ipcCommands = {
   startImport: (payload: StartImportPayload) =>
     invokeUnwrap<StartImportResult>('start_import', { payload }),
   getTaskSnapshot: () => invokeUnwrap<TaskJobView[]>('get_task_snapshot'),
-  resolveDuplicate: (jobId: string, decision: 'skip' | 'update' | 'independent_copy', applyRemaining = false) =>
+  resolveDuplicate: (jobId: string, decision: 'skip' | 'independent', applyRemaining = false) =>
     invokeUnwrap<TaskJobView>('resolve_duplicate', { jobId, decision, applyRemaining }),
   submitPdfPassword: (jobId: string, password: string | null, skip = false) =>
     invokeUnwrap<TaskJobView>('submit_pdf_password', { jobId, password, skip }, { includeGeneration: false }),
@@ -742,12 +1031,26 @@ export const ipcCommands = {
     invokeUnwrap<string>('save_content_draft', { entityId, payload }),
   publishContentRevision: (entityId: string, title: string, payload: Record<string, unknown>) =>
     invokeUnwrap<EntityNodeProjection>('publish_content_revision', { entityId, title, payload }),
+  createPracticeEntity: (
+    topicId: string,
+    parentId: string | null,
+    title: string,
+    payload: Record<string, unknown>,
+  ) =>
+    invokeUnwrap<EntityNodeProjection>('create_practice_entity', {
+      topicId,
+      parentId,
+      title,
+      payload,
+    }),
   detachSource: (topicId: string, sourceVersionId: string) =>
     invokeUnwrap<boolean>('detach_source', { topicId, sourceVersionId }),
   resolveReviewIssue: (issueId: string, action: 'apply' | 'dismiss') =>
     invokeUnwrap<boolean>('resolve_review_issue', { issueId, action }),
   renderSourcePage: (sourceVersionId: string, page: number, scalePercent = 100) =>
     invokeUnwrap<SourcePageRender>('render_source_page', { sourceVersionId, page, scalePercent }),
+  openSourceExternal: (sourceVersionId: string) =>
+    invokeUnwrap<boolean>('open_source_external', { sourceVersionId }),
   exportKnowledge: (topicIds: string[], destPath: string) =>
     invokeUnwrap<number>('export_knowledge', { topicIds, destPath }),
 
@@ -784,10 +1087,15 @@ export const ipcCommands = {
     invokeUnwrap<SessionSnapshot>('undo_flashcard_grade', { sessionId }),
   submitQaAnswer: (sessionId: string, itemId: string, answer: Record<string, unknown>) =>
     invokeUnwrap<SessionSnapshot>('submit_qa_answer', { sessionId, itemId, answer }),
-  submitSelfAssessment: (sessionId: string, itemId: string, level: string) =>
-    invokeUnwrap<SessionSnapshot>('submit_self_assessment', { sessionId, itemId, level }),
+  submitSelfAssessment: (
+    sessionId: string,
+    itemId: string,
+    level: 'self_correct' | 'self_partial' | 'self_wrong',
+  ) => invokeUnwrap<SessionSnapshot>('submit_self_assessment', { sessionId, itemId, level }),
   submitGameAction: (sessionId: string, itemId: string, action: Record<string, unknown>) =>
     invokeUnwrap<SessionSnapshot>('submit_game_action', { sessionId, itemId, action }),
+  skipSessionItem: (sessionId: string, itemId: string) =>
+    invokeUnwrap<SessionSnapshot>('skip_session_item', { sessionId, itemId }),
   finishOrPauseSession: (sessionId: string, finish: boolean, activeSegmentMs: number) =>
     invokeUnwrap<SessionSnapshot>('finish_or_pause_session', { sessionId, finish, activeSegmentMs }),
   reportContentIssue: (params: {

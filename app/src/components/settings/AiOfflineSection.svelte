@@ -3,6 +3,8 @@
   import Icon from '../primitives/Icon.svelte';
   import ProgressBar from '../primitives/ProgressBar.svelte';
   import Toggle from '../primitives/Toggle.svelte';
+  import { formatBytesLabel, type ModelRowSnapshot } from '../../lib/ipc/commands';
+  import type { ModelDownloadProgress } from '../../lib/stores/ai.svelte';
 
   export type AiPanelScenario =
     | 'default'
@@ -21,6 +23,9 @@
   interface Props {
     scenario?: AiPanelScenario;
     compact?: boolean;
+    models?: readonly ModelRowSnapshot[];
+    activeDownload?: ModelDownloadProgress | null;
+    freeDiskLabel?: string;
     onStartDownload?: (modelId: 'qwen3-0.6b' | 'qwen3-1.7b') => void;
     onPauseDownload?: () => void;
     onToggleAi?: (enabled: boolean) => void;
@@ -28,6 +33,7 @@
     onCancelDownload?: () => void;
     onDisableWhileWorking?: () => void;
     onDeleteModel?: (modelName: string) => void;
+    onTestModel?: (modelId: 'qwen3-0.6b' | 'qwen3-1.7b') => void;
     onOpenModelFolder?: () => void;
     onCopyChecksum?: () => void;
   }
@@ -35,6 +41,9 @@
   let {
     scenario = 'default',
     compact = false,
+    models = [],
+    activeDownload = null,
+    freeDiskLabel,
     onStartDownload,
     onPauseDownload,
     onToggleAi,
@@ -42,6 +51,7 @@
     onCancelDownload,
     onDisableWhileWorking,
     onDeleteModel,
+    onTestModel,
     onOpenModelFolder,
     onCopyChecksum,
   }: Props = $props();
@@ -62,6 +72,8 @@
   });
 
   const activeModelLabel = $derived.by(() => {
+    const selected = models.find((m) => m.is_selected && m.installation_state === 'present');
+    if (selected) return selected.name;
     if (
       localScenario === 'ready' ||
       localScenario === 'working' ||
@@ -73,6 +85,17 @@
     }
     return 'Chưa có model';
   });
+
+  const downloadPct = $derived(
+    activeDownload && activeDownload.expectedBytes > 0
+      ? Math.min(100, Math.round((100 * activeDownload.downloadedBytes) / activeDownload.expectedBytes))
+      : 48,
+  );
+  const downloadBytesLabel = $derived(
+    activeDownload && activeDownload.expectedBytes > 0
+      ? `${formatBytesLabel(activeDownload.downloadedBytes)} / ${formatBytesLabel(activeDownload.expectedBytes)}`
+      : '0,62 / 1,28 GB',
+  );
 
   const model06Installed = $derived(
     localScenario === 'ready' ||
@@ -173,6 +196,11 @@
               <Button variant="ghost" size="sm" onclick={onCopyChecksum}>Sao chép ›</Button>
             </div>
             <div class="model-expand__foot">
+              {#if onTestModel}
+                <Button variant="secondary" size="sm" actionId="AI-11" onclick={() => onTestModel('qwen3-0.6b')}>
+                  Kiểm tra model
+                </Button>
+              {/if}
               <Button variant="ghost" size="sm" onclick={() => onDeleteModel?.('Qwen3 0.6B')}>
                 Xóa model
               </Button>
@@ -193,7 +221,7 @@
             {#if localScenario === 'confirm'}
               <Button variant="ghost" size="sm" onclick={() => { localScenario = 'default'; }}>Hủy</Button>
             {:else if localScenario === 'download'}
-              <span class="t-body-sm t-tabular ai-pct">48%</span>
+              <span class="t-body-sm t-tabular ai-pct">{downloadPct}%</span>
             {:else if localScenario === 'paused'}
               <Button variant="secondary" size="sm" onclick={() => { localScenario = 'download'; }}>Tiếp tục</Button>
             {:else if localScenario === 'verify'}
@@ -225,7 +253,7 @@
           <!-- POP-34 inline confirm inside model row (§A.3) -->
           <div class="model-expand" data-testid="inline-pop-34">
             <div class="t-caption t-text-muted">Nguồn: Hugging Face · 1,28 GB</div>
-            <div class="t-caption t-text-muted">Dung lượng trống: 18 GB (mẫu)</div>
+            <div class="t-caption t-text-muted">Dung lượng trống: {freeDiskLabel ?? '18 GB (mẫu)'}</div>
             <div class="t-caption t-text-muted">Cần Internet để tải. Sau khi cài đặt, model hoạt động offline.</div>
             <div class="model-expand__foot">
               <Button variant="ghost" size="sm" onclick={() => { localScenario = 'default'; }}>Hủy</Button>
@@ -243,9 +271,9 @@
           </div>
         {:else if localScenario === 'download'}
           <div class="model-expand">
-            <ProgressBar value={48} ariaLabel="Tiến độ tải Qwen3 1.7B" />
+            <ProgressBar value={downloadPct} ariaLabel="Tiến độ tải {activeDownload?.modelId ?? 'Qwen3 1.7B'}" />
             <div class="model-subrow">
-              <span class="t-caption t-text-muted t-tabular">Đang tải · 0,62 / 1,28 GB</span>
+              <span class="t-caption t-text-muted t-tabular">Đang tải · {downloadBytesLabel}</span>
               <div class="model-subactions">
                 <Button variant="ghost" size="sm" onclick={onCancelDownload}>Hủy tải</Button>
                 <Button

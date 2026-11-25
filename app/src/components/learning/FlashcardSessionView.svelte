@@ -13,6 +13,10 @@
     flipped?: boolean;
     compact?: boolean;
     progressOpen?: boolean;
+    isRealSession?: boolean;
+    reviewedCount?: number;
+    againCount?: number;
+    skippedCount?: number;
     onFlip?: () => void;
     onRate?: (rating: 'again' | 'hard' | 'good' | 'easy') => void;
     onUndo?: () => void;
@@ -31,6 +35,10 @@
     flipped = false,
     compact = false,
     progressOpen = false,
+    isRealSession = false,
+    reviewedCount = 8,
+    againCount = 2,
+    skippedCount = 1,
     onFlip,
     onRate,
     onUndo,
@@ -42,7 +50,10 @@
   }: Props = $props();
 
   const activeCard = $derived(cards[currentIndex % Math.max(1, cards.length)] ?? cards[0]);
-  const displayPos = $derived(Math.min(totalCount, currentIndex + 8));
+  const displayPos = $derived(
+    isRealSession ? Math.min(totalCount, currentIndex + 1) : Math.min(totalCount, currentIndex + 8),
+  );
+  const unreviewedCount = $derived(Math.max(0, totalCount - reviewedCount));
 </script>
 
 <div class="fc-session" class:fc-session--compact={compact} data-testid="flashcard-session-view">
@@ -87,8 +98,8 @@
   <SidePanel title="Thông tin phiên ôn" width={360} onClose={() => onToggleProgress?.(false)}>
     <div class="fc-progress" data-testid="flashcard-progress-panel">
       <div class="fc-progress__summary">
-        <div class="fc-progress__headline t-tabular">8 đã đánh giá · 16 chưa đánh giá</div>
-        <div class="t-caption t-text-muted">2 lượt đánh giá lại</div>
+        <div class="fc-progress__headline t-tabular">{reviewedCount} đã đánh giá · {unreviewedCount} chưa đánh giá</div>
+        <div class="t-caption t-text-muted">{againCount} lượt đánh giá lại</div>
       </div>
 
       <dl class="fc-progress__meta">
@@ -102,7 +113,7 @@
         </div>
         <div class="fc-progress__row">
           <dt class="t-body-sm t-text-muted">Thẻ đã bỏ qua</dt>
-          <dd class="t-body-sm t-tabular">1</dd>
+          <dd class="t-body-sm t-tabular">{skippedCount}</dd>
         </div>
       </dl>
 

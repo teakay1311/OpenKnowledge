@@ -42,7 +42,7 @@ pub struct AppServices {
 impl AppServices {
     pub fn new(boot: Arc<AppBootstrap>) -> Self {
         let ai_runtime = Arc::new(LocalAiRuntime::new());
-        let import = Arc::new(ImportService::new(boot.clone()));
+        let import = Arc::new(ImportService::new_with_ai(boot.clone(), Some(ai_runtime.clone())));
         let library = Arc::new(LibraryService::new(boot.clone()));
         let learning = Arc::new(LearningService::new(boot.clone()));
         let settings = Arc::new(SettingsService::new(boot.clone(), ai_runtime.clone()));
@@ -659,6 +659,53 @@ pub fn export_knowledge(
     }
 }
 
+#[tauri::command]
+pub fn create_practice_entity(
+    app: AppHandle,
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    topic_id: String,
+    parent_id: Option<String>,
+    title: String,
+    payload: TemplatePayload,
+) -> IpcResult<EntityNodeProjection> {
+    match svc.library.create_practice_entity(
+        &request_id,
+        generation.as_deref(),
+        &topic_id,
+        parent_id.as_deref(),
+        &title,
+        &payload,
+    ) {
+        Ok((p, evs)) => {
+            emit_all(&app, evs);
+            ok_res(&svc, request_id, p)
+        }
+        Err(e) => err_res(&svc, request_id, e),
+    }
+}
+
+#[tauri::command]
+pub fn open_source_external(
+    app: AppHandle,
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    source_version_id: String,
+) -> IpcResult<bool> {
+    match svc
+        .library
+        .prepare_external_source_file(generation.as_deref(), &source_version_id)
+    {
+        Ok(path) => match app.opener().open_path(path, None::<&str>) {
+            Ok(()) => ok_res(&svc, request_id, true),
+            Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
+        },
+        Err(e) => err_res(&svc, request_id, e),
+    }
+}
+
 // =========================================================================
 // Learning & Sessions
 // =========================================================================
@@ -878,6 +925,27 @@ pub fn submit_game_action(
     match svc
         .learning
         .submit_game_action(&request_id, generation.as_deref(), &session_id, &item_id, &action)
+    {
+        Ok((s, evs)) => {
+            emit_all(&app, evs);
+            ok_res(&svc, request_id, s)
+        }
+        Err(e) => err_res(&svc, request_id, e),
+    }
+}
+
+#[tauri::command]
+pub fn skip_session_item(
+    app: AppHandle,
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    session_id: String,
+    item_id: String,
+) -> IpcResult<SessionSnapshot> {
+    match svc
+        .learning
+        .skip_session_item(&request_id, generation.as_deref(), &session_id, &item_id)
     {
         Ok((s, evs)) => {
             emit_all(&app, evs);

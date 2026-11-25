@@ -7,10 +7,22 @@
 
   export type ResultSessionVariant = 'slide' | 'flash' | 'qa' | 'game' | 'partial';
 
+  export interface RealSessionResultSummary {
+    total: number;
+    correct: number;
+    wrong: number;
+    skipped: number;
+    assisted: number;
+    durationMinutes?: number;
+    detailItems?: { id: string; text: string; correct: boolean }[];
+  }
+
   interface Props {
     view: 'result-session' | 'result-progress' | 'total-review';
     variant?: ResultSessionVariant;
     topic?: TopicItem;
+    chapterIndex?: number;
+    sessionSummary?: RealSessionResultSummary | null;
     detailOpen?: boolean;
     onPrimaryAction?: () => void;
     onSecondaryAction?: () => void;
@@ -24,6 +36,8 @@
     view,
     variant = 'qa',
     topic,
+    chapterIndex = 0,
+    sessionSummary = null,
     detailOpen = false,
     onPrimaryAction,
     onSecondaryAction,
@@ -35,78 +49,109 @@
 
   let detailFilter = $state<'all' | 'correct' | 'wrong'>('all');
 
+  const activeChapter = $derived(topic?.chapters[chapterIndex] ?? topic?.chapters[0]);
+  const chTitle = $derived(activeChapter?.title ?? 'Chương 1');
+  const chDoneLessons = $derived(activeChapter?.lessons.filter((l) => l.completed).length ?? 3);
+  const chTotalLessons = $derived(activeChapter?.lessons.length ?? 3);
+  const topicDoneChapters = $derived(
+    topic?.chapters.filter((c) => c.summaryCompleted && c.lessons.every((l) => l.completed)).length ?? 1,
+  );
+  const topicTotalChapters = $derived(topic?.chapters.length ?? 3);
+
   const sessionMeta = $derived.by(() => {
+    const sub = `${topic?.title ?? 'AI & Prompt'} · ${chTitle}`;
     if (variant === 'slide') {
+      const slideDone = activeChapter?.lessons.reduce((s, l) => s + l.slideCount, 0) ?? 8;
       return {
         title: 'Đã hoàn thành bài học',
-        subtitle: `${topic?.title ?? 'AI & Prompt'} · Chương 1`,
+        subtitle: sub,
         stats: [
-          { value: '8/8', label: 'Slide đã xem' },
-          { value: '6 phút', label: 'Thời gian học' },
-          { value: '3/9', label: 'Tiến độ chủ đề' },
+          { value: `${slideDone}/${slideDone}`, label: 'Slide đã xem' },
+          { value: `${sessionSummary?.durationMinutes ?? 6} phút`, label: 'Thời gian học' },
+          { value: `${topic?.completedLessons ?? 3}/${topic?.validLessons ?? 9}`, label: 'Tiến độ chủ đề' },
         ],
         primary: 'Học bài tiếp theo',
         secondary: 'Ôn lại kiến thức',
       };
     }
     if (variant === 'flash') {
+      const total = sessionSummary ? sessionSummary.total : 12;
+      const goodEasy = sessionSummary ? sessionSummary.correct : 9;
+      const againHard = sessionSummary ? sessionSummary.wrong : 3;
       return {
         title: 'Hoàn thành phiên ghi nhớ',
-        subtitle: `${topic?.title ?? 'AI & Prompt'} · Chương 1`,
+        subtitle: sub,
         stats: [
-          { value: '12', label: 'Thẻ đã đánh giá' },
-          { value: '9', label: 'Tốt hoặc dễ' },
-          { value: '3', label: 'Quên hoặc khó' },
+          { value: String(total), label: 'Thẻ đã đánh giá' },
+          { value: String(goodEasy), label: 'Tốt hoặc dễ' },
+          { value: String(againHard), label: 'Quên hoặc khó' },
         ],
         primary: 'Tiếp tục ôn tập',
         secondary: 'Xem thẻ cần luyện thêm',
       };
     }
     if (variant === 'game') {
+      const total = sessionSummary ? sessionSummary.total : 5;
+      const ok = sessionSummary ? sessionSummary.correct : 4;
+      const retry = sessionSummary ? sessionSummary.wrong : 1;
       return {
         title: 'Hoàn thành trò chơi',
-        subtitle: `${topic?.title ?? 'AI & Prompt'} · Chương 1`,
+        subtitle: sub,
         stats: [
-          { value: '5/5', label: 'Vòng đã chơi' },
-          { value: '4/5', label: 'Đúng lần đầu' },
-          { value: '1', label: 'Cần luyện lại' },
+          { value: `${total}/${total}`, label: 'Vòng đã chơi' },
+          { value: `${ok}/${total}`, label: 'Đúng lần đầu' },
+          { value: String(retry), label: 'Cần luyện lại' },
         ],
         primary: 'Chơi lại',
         secondary: 'Chọn trò chơi khác',
       };
     }
     if (variant === 'partial') {
+      const total = sessionSummary ? sessionSummary.total : 10;
+      const processed = sessionSummary ? sessionSummary.correct + sessionSummary.wrong : 6;
+      const ok = sessionSummary ? sessionSummary.correct : 4;
+      const rem = Math.max(0, total - processed);
       return {
         title: 'Kết quả phần đã học',
-        subtitle: `${topic?.title ?? 'AI & Prompt'} · Chương 1`,
+        subtitle: sub,
         stats: [
-          { value: '6/10', label: 'Đã xử lý' },
-          { value: '4/6', label: 'Đúng độc lập' },
-          { value: '4', label: 'Chưa xử lý' },
+          { value: `${processed}/${total}`, label: 'Đã xử lý' },
+          { value: `${ok}/${Math.max(1, processed)}`, label: 'Đúng độc lập' },
+          { value: String(rem), label: 'Chưa xử lý' },
         ],
         primary: 'Làm lại câu sai',
         secondary: 'Bắt đầu phiên mới',
       };
     }
+    const total = sessionSummary ? sessionSummary.total : 10;
+    const ok = sessionSummary ? sessionSummary.correct : 8;
+    const wrong = sessionSummary ? sessionSummary.wrong : 2;
+    const pct = total > 0 ? Math.round((ok / total) * 100) : 0;
     return {
       title: 'Hoàn thành kiểm tra kiến thức',
-      subtitle: `${topic?.title ?? 'AI & Prompt'} · Chương 1`,
+      subtitle: sub,
       stats: [
-        { value: '8/10', label: 'Trả lời đúng' },
-        { value: '80%', label: 'Độ chính xác' },
-        { value: '2', label: 'Câu cần luyện lại' },
+        { value: `${ok}/${total}`, label: 'Trả lời đúng' },
+        { value: `${pct}%`, label: 'Độ chính xác' },
+        { value: String(wrong), label: 'Câu cần luyện lại' },
       ],
       primary: 'Làm lại câu sai',
       secondary: 'Bắt đầu phiên mới',
     };
   });
 
-  const detailItems = [
+  const defaultDetailItems = [
     { id: 'q1', text: 'Prompt có chức năng gì?', correct: true },
     { id: 'q2', text: 'Few-shot Prompting là gì?', correct: false },
     { id: 'q3', text: 'Context là gì?', correct: true },
     { id: 'q4', text: 'Zero-shot sử dụng bao nhiêu ví dụ?', correct: false },
   ];
+
+  const detailItems = $derived(
+    sessionSummary?.detailItems && sessionSummary.detailItems.length > 0
+      ? sessionSummary.detailItems
+      : defaultDetailItems,
+  );
 
   const filteredDetails = $derived(
     detailItems.filter((item) => {
@@ -160,18 +205,22 @@
 {:else if view === 'result-progress'}
   <div class="res-progress" data-testid="result-progress-view">
     <header class="res-progress__head">
-      <h1 class="t-page-title">Kết quả chương 1</h1>
-      <p class="t-body-sm t-text-muted">{topic?.title ?? 'AI & Prompt'} · Kiến thức nền tảng</p>
+      <h1 class="t-page-title">Kết quả {chTitle.toLowerCase()}</h1>
+      <p class="t-body-sm t-text-muted">{topic?.title ?? 'AI & Prompt'} · {chTitle}</p>
     </header>
 
     <div class="res-progress__cards">
       <div class="k-card res-progress__kpi">
         <div class="t-caption t-text-muted">Tiếp nhận kiến thức</div>
-        <div class="res-progress__kpi-val t-tabular">3/9 bài · 1/3 chương</div>
+        <div class="res-progress__kpi-val t-tabular">
+          {topic?.completedLessons ?? 3}/{topic?.validLessons ?? 9} bài · {topicDoneChapters}/{topicTotalChapters} chương
+        </div>
       </div>
       <div class="k-card res-progress__kpi">
         <div class="t-caption t-text-muted">Ôn luyện chương đã học</div>
-        <div class="res-progress__kpi-val t-tabular">2/3 hình thức</div>
+        <div class="res-progress__kpi-val t-tabular">
+          {(topic?.flashcards.length ? 1 : 0) + (topic?.questions.length ? 1 : 0)}/3 hình thức
+        </div>
       </div>
     </div>
 
@@ -179,19 +228,25 @@
       <div class="res-progress__table-head">Kết quả</div>
       <div class="res-progress__row">
         <span>Bài học</span>
-        <span class="t-body-sm t-text-muted">3/3 bài hoàn thành</span>
+        <span class="t-body-sm t-text-muted">{chDoneLessons}/{chTotalLessons} bài hoàn thành</span>
       </div>
       <div class="res-progress__row">
         <span>Flashcard</span>
-        <span class="t-body-sm t-text-muted">12 thẻ đã đánh giá</span>
+        <span class="t-body-sm t-text-muted">
+          {topic ? `${topic.flashcards.length} thẻ khả dụng` : '12 thẻ đã đánh giá'}
+        </span>
       </div>
       <div class="res-progress__row">
         <span>Q&amp;A</span>
-        <span class="t-body-sm t-text-muted">8/10 câu đúng độc lập</span>
+        <span class="t-body-sm t-text-muted">
+          {topic ? `${topic.questions.length} câu hỏi khả dụng` : '8/10 câu đúng độc lập'}
+        </span>
       </div>
       <div class="res-progress__row">
         <span>Mini Game</span>
-        <span class="t-body-sm t-text-muted">Chưa luyện</span>
+        <span class="t-body-sm t-text-muted">
+          {topic && (topic.games ?? []).length > 0 ? `${(topic.games ?? []).length} vòng khả dụng` : 'Chưa luyện'}
+        </span>
       </div>
     </section>
 
@@ -210,33 +265,50 @@
   <div class="total-review" data-testid="total-review-view">
     <header class="total-review__head">
       <h1 class="t-page-title">Tổng ôn {topic?.title ?? 'AI & Prompt'}</h1>
-      <p class="t-body-sm t-text-muted">Phạm vi: 1/3 chương đã hoàn thành phần đọc</p>
+      <p class="t-body-sm t-text-muted">Phạm vi: {topicDoneChapters}/{topicTotalChapters} chương đã hoàn thành phần đọc</p>
     </header>
 
     <section class="total-review__section">
       <h2 class="t-section-title">Phạm vi kiến thức</h2>
       <div class="k-card total-review__list">
-        <div class="total-review__row">
-          <div class="total-review__ch">
-            <span class="total-review__mark total-review__mark--done">✓</span>
-            <span>Chương 1. Kiến thức nền tảng</span>
+        {#if topic && topic.chapters.length > 0}
+          {#each topic.chapters as ch, idx}
+            {@const eligible = ch.summaryCompleted && ch.lessons.every((l) => l.completed)}
+            <div class="total-review__row" class:total-review__row--bordered={idx > 0}>
+              <div class="total-review__ch" class:t-text-muted={!eligible}>
+                <span class="total-review__mark" class:total-review__mark--done={eligible}>{eligible ? '✓' : '○'}</span>
+                <span>{ch.title}</span>
+              </div>
+              {#if eligible}
+                <StatusBadge tone="success" label="Được ôn" />
+              {:else}
+                <span class="t-caption t-text-muted">Chưa học xong</span>
+              {/if}
+            </div>
+          {/each}
+        {:else}
+          <div class="total-review__row">
+            <div class="total-review__ch">
+              <span class="total-review__mark total-review__mark--done">✓</span>
+              <span>Chương 1. Kiến thức nền tảng</span>
+            </div>
+            <StatusBadge tone="success" label="Được ôn" />
           </div>
-          <StatusBadge tone="success" label="Được ôn" />
-        </div>
-        <div class="total-review__row total-review__row--bordered">
-          <div class="total-review__ch t-text-muted">
-            <span class="total-review__mark">○</span>
-            <span>Chương 2. Kỹ thuật Prompt</span>
+          <div class="total-review__row total-review__row--bordered">
+            <div class="total-review__ch t-text-muted">
+              <span class="total-review__mark">○</span>
+              <span>Chương 2. Kỹ thuật Prompt</span>
+            </div>
+            <span class="t-caption t-text-muted">Chưa học xong</span>
           </div>
-          <span class="t-caption t-text-muted">Chưa học xong</span>
-        </div>
-        <div class="total-review__row total-review__row--bordered">
-          <div class="total-review__ch t-text-muted">
-            <span class="total-review__mark">○</span>
-            <span>Chương 3. Ứng dụng thực tế</span>
+          <div class="total-review__row total-review__row--bordered">
+            <div class="total-review__ch t-text-muted">
+              <span class="total-review__mark">○</span>
+              <span>Chương 3. Ứng dụng thực tế</span>
+            </div>
+            <span class="t-caption t-text-muted">Chưa học xong</span>
           </div>
-          <span class="t-caption t-text-muted">Chưa học xong</span>
-        </div>
+        {/if}
       </div>
     </section>
 
@@ -245,15 +317,21 @@
       <div class="k-card total-review__list">
         <button type="button" class="total-review__action" onclick={() => onStartPractice?.('flashcard')}>
           <span>Ôn Flashcard</span>
-          <span class="total-review__action-meta">12 thẻ <Icon name="chevron-right" size={14} /></span>
+          <span class="total-review__action-meta">
+            {topic ? `${topic.flashcards.length} thẻ` : '12 thẻ'} <Icon name="chevron-right" size={14} />
+          </span>
         </button>
         <button type="button" class="total-review__action total-review__row--bordered" onclick={() => onStartPractice?.('qa')}>
           <span>Kiểm tra tổng hợp</span>
-          <span class="total-review__action-meta">10 câu <Icon name="chevron-right" size={14} /></span>
+          <span class="total-review__action-meta">
+            {topic ? `${topic.questions.length} câu` : '10 câu'} <Icon name="chevron-right" size={14} />
+          </span>
         </button>
         <button type="button" class="total-review__action total-review__row--bordered" onclick={() => onStartPractice?.('game')}>
           <span>Mini Game tổng hợp</span>
-          <span class="total-review__action-meta">3 loại game <Icon name="chevron-right" size={14} /></span>
+          <span class="total-review__action-meta">
+            {topic && (topic.games ?? []).length > 0 ? `${(topic.games ?? []).length} vòng` : '3 loại game'} <Icon name="chevron-right" size={14} />
+          </span>
         </button>
       </div>
     </section>
@@ -261,10 +339,12 @@
 {/if}
 
 {#if detailOpen}
-  <SidePanel title="Chi tiết kết quả Q&A" width={640} onClose={() => onToggleDetail?.(false)}>
+  <SidePanel title="Chi tiết kết quả phiên" width={640} onClose={() => onToggleDetail?.(false)}>
     <div class="res-detail" data-testid="result-detail-panel">
       <div class="res-detail__bar">
-        <span class="t-body-sm t-text-muted t-tabular">Tất cả 10 · Đúng 8 · Sai 2</span>
+        <span class="t-body-sm t-text-muted t-tabular">
+          Tất cả {detailItems.length} · Đúng {detailItems.filter((i) => i.correct).length} · Sai {detailItems.filter((i) => !i.correct).length}
+        </span>
         <div class="res-detail__filters" role="group" aria-label="Bộ lọc kết quả">
           <Button variant={detailFilter === 'all' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'all'; }}>Tất cả</Button>
           <Button variant={detailFilter === 'correct' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'correct'; }}>Đúng</Button>

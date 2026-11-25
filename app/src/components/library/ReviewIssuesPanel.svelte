@@ -26,7 +26,12 @@
   });
 
   const filtered = $derived(
-    issues.filter((i) => (typeFilter === 'all' ? true : i.kind === typeFilter)),
+    issues.filter((i) => {
+      if (typeFilter !== 'all' && i.kind !== typeFilter) return false;
+      if (reasonFilter === 'ocr') return i.reason.toLowerCase().includes('ocr') || i.reason.toLowerCase().includes('trích');
+      if (reasonFilter === 'conflict') return i.kind === 'proposal' || i.reason.toLowerCase().includes('mâu thuẫn');
+      return true;
+    }),
   );
   const comparingItem = $derived(issues.find((i) => i.id === comparingId) ?? null);
 

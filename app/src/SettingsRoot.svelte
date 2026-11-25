@@ -42,6 +42,7 @@
   let popupModelName = $state('Qwen3 1.7B');
   let popupModelId = $state<'qwen3-0.6b' | 'qwen3-1.7b'>('qwen3-1.7b');
   let windowWidth = $state(860);
+  let notificationDenied = $state(false);
 
   const settingsLayout = $derived(
     computeLayoutMetrics(windowWidth, 680, settingsStore.values['appearance.ui_scale'], 'auto', null),
@@ -155,6 +156,12 @@
           settingsStore.hydrateFromBackend(),
           aiStore.refresh(),
           dataStore.refreshStorage(),
+          ipcCommands
+            .getNotificationPermissionStatus()
+            .then((res) => {
+              notificationDenied = res.data !== 'granted';
+            })
+            .catch(() => {}),
         ]);
       }
     })();
@@ -256,13 +263,18 @@
         toastStore.push({ title: 'Đã khôi phục bản sao lưu mẫu', variant: 'success' });
       }
     } else if (current === 'POP-42') {
-      settingsStore.resetAll();
-      syncOut();
-      toastStore.push({ title: 'Đã đặt lại toàn bộ cài đặt về mặc định', variant: 'success' });
+      try {
+        await settingsStore.resetAll();
+        syncOut();
+        toastStore.push({ title: 'Đã đặt lại toàn bộ cài đặt về mặc định', variant: 'success' });
+      } catch (err) {
+        notifyError(err, 'Không thể đặt lại cài đặt (AI hoặc tác vụ nền đang bận).');
+      }
     } else if (current === 'POP-43' || current === 'POP-43-confirmed') {
+      const confirmPhrase = settingsStore.values['appearance.locale'] === 'en' ? 'DELETE' : 'XÓA';
       if (isTauriRuntime()) {
         try {
-          await dataStore.deleteAll('XÓA');
+          await dataStore.deleteAll(confirmPhrase);
           toastStore.push({ title: 'Đã xóa toàn bộ kiến thức và đặt lại không gian trống', variant: 'warning' });
         } catch (err) {
           notifyError(err, 'Không thể xóa dữ liệu.');
@@ -290,6 +302,7 @@
       <GeneralSection
         compact={isCompact}
         {initialAccordion}
+        notificationPermissionDenied={notificationDenied}
         onEditShortcut={(entry) => {
           editingShortcut = entry;
           activePopup = 'POP-31-valid';
@@ -298,6 +311,7 @@
         onRequestNotificationPerm={async () => {
           if (isTauriRuntime()) {
             const res = await ipcCommands.requestNotificationPermission();
+            notificationDenied = res.data !== 'granted';
             toastStore.push({
               title:
                 res.data === 'granted'
@@ -319,6 +333,8 @@
       <AiOfflineSection
         scenario={derivedAiScenario}
         compact={isCompact}
+        models={aiStore.models}
+        activeDownload={aiStore.activeDownload}
         onToggleAi={(enabled) => {
           settingsStore.update('ai.enabled', enabled);
           syncOut();
@@ -327,6 +343,28 @@
           settingsStore.update('ai.selected_model_id', modelId);
           syncOut();
           toastStore.push({ title: `Đã chọn model ${modelId}`, variant: 'success' });
+        }}
+        onTestModel={async (modelId) => {
+          if (isTauriRuntime()) {
+            try {
+              const res = await aiStore.testModel(modelId);
+              if (res?.passed) {
+                toastStore.push({
+                  title: `Model OK · ${res.backend_label} · ${res.latency_ms}ms`,
+                  variant: 'success',
+                });
+              } else {
+                toastStore.push({
+                  title: res?.sample_output || 'Kiểm tra model không đạt.',
+                  variant: 'warning',
+                });
+              }
+            } catch (err) {
+              notifyError(err, 'Không thể kiểm tra model.');
+            }
+          } else {
+            toastStore.push({ title: `Kiểm tra ${modelId}: sẵn sàng (UI preview)`, variant: 'success' });
+          }
         }}
         onStartDownload={async (modelId) => {
           popupModelId = modelId;
@@ -410,7 +448,7 @@
               const receipt = await dataStore.createBackup(picked, false);
               if (receipt) {
                 toastStore.push({
-                  title: `Đã sao lưu ${receipt.topic_count} chủ đề (${formatBytesLabel(receipt.byte_length)})`,
+                  title: `Đã sao lưu ${receipt.counts.topics} chủ đề (${formatBytesLabel(receipt.size_bytes)})`,
                   variant: 'success',
                 });
               }
@@ -474,6 +512,7 @@
     spec={activePopup}
     shortcutActionLabel={editingShortcut?.label ?? 'Tìm kiếm toàn ứng dụng'}
     modelName={popupModelName}
+    deleteConfirmWord={settingsStore.values['appearance.locale'] === 'en' ? 'DELETE' : 'XÓA'}
     onClose={() => { activePopup = null; }}
     onConfirm={(p) => void handlePopupConfirm(p)}
   />
