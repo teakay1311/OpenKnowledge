@@ -47,8 +47,8 @@
 {#if view === 'select'}
   <div class="game-select" class:game-select--compact={compact} data-testid="game-selector-view">
     <header class="game-select__head">
-      <h1 class="k-page-title">Chọn trò chơi</h1>
-      <p class="k-body-sm k-text-muted">{chapterLabel} · Kiến thức đã học</p>
+      <h1 class="t-page-title">Chọn trò chơi</h1>
+      <p class="t-body-sm t-text-muted">{chapterLabel} · Kiến thức đã học</p>
     </header>
 
     <div class="game-select__grid" class:game-select__grid--four={showFourGames}>
@@ -80,7 +80,7 @@
           </div>
 
           <div class="game-card__title">{g.title}</div>
-          <div class="k-caption k-text-muted">{g.meta}</div>
+          <div class="t-caption t-text-muted">{g.meta}</div>
           <div class="game-card__cta">
             Bắt đầu chơi
             <Icon name="arrow-right" size={14} />
@@ -141,18 +141,18 @@
     gap: 8px;
     text-align: left;
     cursor: pointer;
-    transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+    transition: border-color var(--dur-hover) var(--ease-standard), background var(--dur-hover) var(--ease-standard);
   }
 
   .game-card:hover {
     border-color: var(--accent);
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .game-card__preview {
     height: 64px;
     border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -190,13 +190,13 @@
     border: 1px solid var(--border);
     font-size: 11px;
     font-weight: 600;
-    color: var(--text-secondary);
+    color: var(--muted);
   }
 
   .game-card__title {
-    font-size: var(--font-h3);
+    font-size: var(--text-card-title);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .game-card__cta {

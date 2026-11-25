@@ -7,11 +7,12 @@
     open: boolean;
     topics: TopicItem[];
     selectedTopicId: string;
+    inlinePreview?: boolean;
     onSelect?: (topicId: string) => void;
     onClose?: () => void;
   }
 
-  let { open, topics, selectedTopicId, onSelect, onClose }: Props = $props();
+  let { open, topics, selectedTopicId, inlinePreview = false, onSelect, onClose }: Props = $props();
   let query = $state('');
 
   const filtered = $derived(
@@ -29,7 +30,7 @@
 </script>
 
 {#if open}
-  <ModalDialog title="Chọn chủ đề học tập" width={560} onClose={() => onClose?.()}>
+  <ModalDialog title="Chọn chủ đề học tập" width={560} {inlinePreview} onClose={() => onClose?.()}>
     <div class="topic-picker" data-testid="topic-picker-panel">
       <div class="topic-picker__search">
         <Icon name="search" size={16} class="topic-picker__icon" />
@@ -61,10 +62,10 @@
               {/if}
             </span>
             <span class="topic-picker__title">{topic.title}</span>
-            <span class="k-caption k-text-muted">· {topicSummary(topic)}</span>
+            <span class="t-caption t-text-muted">· {topicSummary(topic)}</span>
           </button>
         {:else}
-          <p class="k-body-sm k-text-muted topic-picker__empty">Không tìm thấy chủ đề phù hợp.</p>
+          <p class="t-body-sm t-text-muted topic-picker__empty">Không tìm thấy chủ đề phù hợp.</p>
         {/each}
       </div>
     </div>
@@ -86,16 +87,16 @@
     height: 36px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--bg-main);
-    color: var(--text-muted);
+    background: var(--bg);
+    color: var(--muted);
   }
 
   .topic-picker__search input {
     flex: 1;
     border: none;
     background: transparent;
-    color: var(--text-primary);
-    font-size: var(--font-body);
+    color: var(--text);
+    font-size: var(--text-body);
     outline: none;
   }
 
@@ -115,18 +116,18 @@
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--text-primary);
+    color: var(--text);
     text-align: left;
     cursor: pointer;
-    font-size: var(--font-body);
+    font-size: var(--text-body);
   }
 
   .topic-picker__row:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .topic-picker__row--active {
-    background: var(--accent-soft);
+    background: var(--active);
     border-color: var(--accent);
   }
 

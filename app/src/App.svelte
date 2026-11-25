@@ -6,6 +6,7 @@
   import { toastStore } from './lib/stores/toast.svelte';
   import { isTypingTarget } from './lib/stores/shortcuts.svelte';
   import {
+    applyNativePlatformAttribute,
     isTauriRuntime,
     listenNativeMenu,
     listenSettingsSync,
@@ -95,21 +96,34 @@
   }
 
   function handleMenuAction(action: string) {
-    if (action === 'nav.dashboard') appStore.setTab('dashboard');
-    else if (action === 'nav.library') appStore.setTab('library');
-    else if (action === 'nav.learning') appStore.setTab('learning');
-    else if (action === 'nav.search') searchOpen = true;
+    if (action === 'nav.dashboard' || action === 'view.dashboard') appStore.setTab('dashboard');
+    else if (action === 'nav.library' || action === 'view.library') appStore.setTab('library');
+    else if (action === 'nav.learning' || action === 'view.learning') appStore.setTab('learning');
+    else if (action === 'nav.search' || action === 'edit.find') searchOpen = true;
     else if (action === 'file.import') importOpen = true;
     else if (action === 'file.new_topic') {
       appStore.setTab('library');
       libraryPopup = 'POP-06';
-    } else if (action === 'view.sidebar') appStore.toggleSidebar();
+    } else if (action === 'file.save') {
+      toastStore.push({ title: 'Đã lưu bản nháp hiện tại', variant: 'success' });
+    } else if (action === 'file.export') {
+      toastStore.push({ title: 'Mở hộp thoại xuất kiến thức (UI preview)', variant: 'info' });
+    } else if (action === 'file.backup' || action === 'file.restore') {
+      void openSettings('data');
+    } else if (action === 'view.sidebar' || action === 'view.toggle_sidebar') appStore.toggleSidebar();
+    else if (action === 'view.focus_mode') appStore.learningFocusMode = !appStore.learningFocusMode;
     else if (action === 'view.zoom_in') settingsStore.stepUiScale(1);
     else if (action === 'view.zoom_out') settingsStore.stepUiScale(-1);
-    else if (action === 'view.zoom_reset') settingsStore.update('appearance.ui_scale', 100);
-    else if (action === 'view.fullscreen') void toggleNativeFullScreen();
-    else if (action === 'settings.open') void openSettings();
-    else if (action === 'help.shortcuts') void openSettings('general.shortcuts');
+    else if (action === 'view.zoom_reset' || action === 'view.ui_scale_100') {
+      settingsStore.update('appearance.ui_scale', 100);
+    } else if (action === 'view.fullscreen') void toggleNativeFullScreen();
+    else if (action === 'settings.open' || action === 'app.settings') void openSettings();
+    else if (action === 'help.shortcuts') void openSettings('general:shortcuts');
+    else if (action === 'help.offline_guide') {
+      toastStore.push({ title: 'Hướng dẫn sử dụng offline (UI preview)', variant: 'info' });
+    } else if (action === 'help.licenses') {
+      void openSettings('ai');
+    }
   }
 
   function handleGlobalKeydown(e: KeyboardEvent) {
@@ -156,6 +170,7 @@
   }
 
   onMount(() => {
+    applyNativePlatformAttribute();
     const stopTheme = settingsStore.bindSystemThemeListener();
     const updateSize = () => appStore.setViewport(window.innerWidth, window.innerHeight);
     updateSize();
@@ -684,6 +699,6 @@
     z-index: 60;
     background: var(--surface);
     border-left: 1px solid var(--border);
-    box-shadow: var(--shadow-panel);
+    box-shadow: var(--shadow-popover);
   }
 </style>

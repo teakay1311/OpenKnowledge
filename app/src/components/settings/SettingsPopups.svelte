@@ -21,6 +21,7 @@
     spec: SettingsPopupSpec | null;
     shortcutActionLabel?: string;
     modelName?: string;
+    inlinePreview?: boolean;
     onClose?: () => void;
     onConfirm?: (payload?: string) => void;
   }
@@ -29,6 +30,7 @@
     spec,
     shortcutActionLabel = 'Tìm kiếm toàn ứng dụng',
     modelName = 'Qwen3 1.7B',
+    inlinePreview = false,
     onClose,
     onConfirm,
   }: Props = $props();
@@ -63,9 +65,9 @@
 </script>
 
 {#if spec === 'POP-31' || spec === 'POP-31-valid'}
-  <ModalDialog title="Thay đổi phím tắt" width={480} onClose={() => onClose?.()}>
+  <ModalDialog title="Thay đổi phím tắt" width={480} {inlinePreview} onClose={() => onClose?.()}>
     <div class="sp-stack" data-testid="popup-pop-31">
-      <div class="k-body-sm k-text-secondary">Thao tác: {shortcutActionLabel}</div>
+      <div class="t-body-sm t-text-muted">Thao tác: {shortcutActionLabel}</div>
       <div
         class="sp-capture"
         role="textbox"
@@ -74,10 +76,10 @@
         onkeydown={handleShortcutKeydown}
       >
         <kbd class="sp-capture__kbd">{capturedKeys}</kbd>
-        <span class="k-caption k-text-muted">Nhấn tổ hợp phím mới</span>
+        <span class="t-caption t-text-muted">Nhấn tổ hợp phím mới</span>
       </div>
       {#if conflictMessage}
-        <p class="k-caption sp-error">{conflictMessage}</p>
+        <p class="t-caption sp-error">{conflictMessage}</p>
       {/if}
     </div>
     {#snippet footer()}
@@ -103,16 +105,17 @@
     confirmLabel="Đặt lại"
     width={420}
     popId="POP-32"
+    {inlinePreview}
     onCancel={() => onClose?.()}
     onConfirm={() => onConfirm?.('reset-shortcuts')}
   />
 {:else if spec === 'POP-34'}
-  <ModalDialog title={modelName} width={620} onClose={() => onClose?.()}>
+  <ModalDialog title={modelName} width={620} {inlinePreview} onClose={() => onClose?.()}>
     <div class="sp-stack" data-testid="popup-pop-34">
-      <div class="k-caption k-text-muted">Xác nhận nội tuyến tại dòng model · 1,28 GB · GGUF Q4_K_M</div>
-      <div class="k-body-sm">Nguồn tải: Hugging Face</div>
-      <div class="k-body-sm k-text-secondary">Dung lượng trống: 18 GB (mẫu)</div>
-      <p class="k-caption k-text-muted sp-p">
+      <div class="t-caption t-text-muted">Xác nhận nội tuyến tại dòng model · 1,28 GB · GGUF Q4_K_M</div>
+      <div class="t-body-sm">Nguồn tải: Hugging Face</div>
+      <div class="t-body-sm t-text-muted">Dung lượng trống: 18 GB (mẫu)</div>
+      <p class="t-caption t-text-muted sp-p">
         Cần Internet để tải. Sau khi cài đặt, model hoạt động offline.
       </p>
     </div>
@@ -130,22 +133,23 @@
     destructive={true}
     width={420}
     popId="POP-35"
+    {inlinePreview}
     onCancel={() => onClose?.()}
     onConfirm={() => onConfirm?.('cancel-download')}
   />
 {:else if spec === 'POP-36'}
-  <ModalDialog title="Tắt AI đang xử lý?" width={480} onClose={() => onClose?.()}>
+  <ModalDialog title="Tắt AI đang xử lý?" width={480} {inlinePreview} onClose={() => onClose?.()}>
     <div class="sp-stack" data-testid="popup-pop-36">
-      <p class="k-body-sm k-text-secondary sp-p">
+      <p class="t-body-sm t-text-muted sp-p">
         AI đang phân tích tài liệu. Chọn cách dừng để giữ dữ liệu an toàn.
       </p>
       <button type="button" class="sp-choice" onclick={() => onConfirm?.('finish-then-off')}>
         <span class="sp-choice__title">Hoàn thành rồi tắt</span>
-        <span class="k-caption k-text-muted">Giữ tác vụ hiện tại, không bắt đầu tác vụ AI mới.</span>
+        <span class="t-caption t-text-muted">Giữ tác vụ hiện tại, không bắt đầu tác vụ AI mới.</span>
       </button>
       <button type="button" class="sp-choice" onclick={() => onConfirm?.('safe-cancel')}>
         <span class="sp-choice__title">Hủy an toàn rồi tắt</span>
-        <span class="k-caption k-text-muted">Dừng tại điểm an toàn, giữ phần đã lưu.</span>
+        <span class="t-caption t-text-muted">Dừng tại điểm an toàn, giữ phần đã lưu.</span>
       </button>
     </div>
     {#snippet footer()}
@@ -160,6 +164,7 @@
     destructive={true}
     width={420}
     popId="POP-37"
+    {inlinePreview}
     onCancel={() => onClose?.()}
     onConfirm={() => onConfirm?.('delete-model')}
   />
@@ -175,6 +180,7 @@
     confirmLabel="Khôi phục"
     width={520}
     popId="POP-41"
+    {inlinePreview}
     onCancel={() => onClose?.()}
     onConfirm={() => onConfirm?.('restore-backup')}
   />
@@ -186,17 +192,22 @@
     destructive={true}
     width={420}
     popId="POP-42"
+    {inlinePreview}
     onCancel={() => onClose?.()}
     onConfirm={() => onConfirm?.('reset-settings')}
   />
 {:else if spec === 'POP-43' || spec === 'POP-43-confirmed'}
   <ConfirmDialog
     title="Xóa toàn bộ kiến thức?"
-    description="Xóa vĩnh viễn dữ liệu học trong ứng dụng. Hãy sao lưu trước nếu cần giữ lại. Không xóa model, backup hoặc tài liệu gốc bên ngoài."
-    impactItems={[
-      'Chủ đề, chương, bài và tài liệu nguồn',
-      'Flashcard, Q&A, Mini Game và lịch ôn',
-    ]}
+    description={spec === 'POP-43-confirmed'
+      ? 'Xóa vĩnh viễn kiến thức, nguồn lưu trong app và tiến độ. Giữ model, bản sao lưu và file ngoài.'
+      : 'Xóa vĩnh viễn dữ liệu học trong ứng dụng. Hãy sao lưu trước nếu cần giữ lại. Không xóa model, backup hoặc tài liệu gốc bên ngoài.'}
+    impactItems={spec === 'POP-43-confirmed'
+      ? []
+      : [
+          'Chủ đề, chương, bài và tài liệu nguồn',
+          'Flashcard, Q&A, Mini Game và lịch ôn',
+        ]}
     requireTextMatch="XÓA"
     requireTextLabel="Nhập XÓA để xác nhận"
     initialTypedText={spec === 'POP-43-confirmed' ? 'XÓA' : ''}
@@ -204,6 +215,7 @@
     destructive={true}
     width={520}
     popId="POP-43"
+    {inlinePreview}
     onCancel={() => onClose?.()}
     onConfirm={() => onConfirm?.('delete-all-data')}
   />
@@ -222,9 +234,9 @@
 
   .sp-capture {
     padding: 20px;
-    border-radius: var(--radius-md);
-    border: 1px dashed var(--border-strong);
-    background: var(--bg-subtle);
+    border-radius: var(--radius-button);
+    border: 1px dashed var(--control-border);
+    background: var(--hover);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -234,7 +246,7 @@
 
   .sp-capture:focus-visible {
     border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    box-shadow: 0 0 0 3px var(--active);
   }
 
   .sp-capture__kbd {
@@ -242,10 +254,10 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     border: 1px solid var(--border);
-    font-family: var(--font-mono);
+    font-family: var(--font-code);
     font-size: 16px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .sp-error {
@@ -256,7 +268,7 @@
   .sp-choice {
     width: 100%;
     padding: 12px 14px;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-button);
     border: 1px solid var(--border);
     background: var(--surface);
     display: flex;
@@ -268,12 +280,12 @@
 
   .sp-choice:hover {
     border-color: var(--accent);
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .sp-choice__title {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 </style>

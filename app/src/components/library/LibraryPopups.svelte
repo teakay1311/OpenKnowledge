@@ -400,10 +400,10 @@
   </ModalDialog>
 {:else}
   <ModalDialog title="Có thay đổi chưa lưu" width={420} popId="POP-20" {inlinePreview} onClose={onClose}>
-    <p class="lp-desc">Bạn có muốn lưu bản nháp trước khi rời trình chỉnh sửa không?</p>
+    <p class="lp-desc">Nội dung đang chỉnh sửa chưa được lưu. Lưu nháp để giữ thay đổi hoặc ở lại để tiếp tục.</p>
     {#snippet footer()}
-      <Button variant="ghost" onclick={() => onConfirm?.({ discard: true })}>Bỏ thay đổi</Button>
       <Button variant="secondary" onclick={onClose}>Ở lại</Button>
+      <Button variant="secondary" onclick={() => onConfirm?.({ discard: true })}>Bỏ</Button>
       <Button variant="primary" onclick={() => onConfirm?.({ saveDraft: true })}>Lưu nháp và thoát</Button>
     {/snippet}
   </ModalDialog>

@@ -51,8 +51,8 @@
 
 <div class="data-sec" class:data-sec--compact={compact} data-testid="settings-data">
   <header class="data-head">
-    <h1 class="k-page-title">Dữ liệu</h1>
-    <p class="k-body-sm k-text-muted">Quản lý và bảo vệ kiến thức cá nhân.</p>
+    <h1 class="t-page-title">Dữ liệu</h1>
+    <p class="t-body-sm t-text-muted">Quản lý và bảo vệ kiến thức cá nhân.</p>
   </header>
 
   <section class="data-group">
@@ -66,7 +66,7 @@
           onclick={() => { storageExpanded = !storageExpanded; }}
         >
           <span>Dung lượng đã sử dụng</span>
-          <span class="storage-total k-tabular">
+          <span class="storage-total t-tabular">
             1,74 GB
             <Icon name={storageExpanded ? 'chevron-down' : 'chevron-right'} size={16} />
           </span>
@@ -81,22 +81,22 @@
 
         {#if storageExpanded}
           <div class="storage-detail" data-testid="storage-breakdown">
-            <div class="k-caption k-text-muted storage-detail__label">Chi tiết</div>
+            <div class="t-caption t-text-muted storage-detail__label">Chi tiết</div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--sources"></i> Tài liệu nguồn</span>
-              <span class="k-tabular">1.024 MB</span>
+              <span class="t-tabular">1.024 MB</span>
             </div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--models"></i> Model AI</span>
-              <span class="k-tabular">484 MB</span>
+              <span class="t-tabular">484 MB</span>
             </div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--db"></i> Kiến thức và tiến độ</span>
-              <span class="k-tabular">200 MB</span>
+              <span class="t-tabular">200 MB</span>
             </div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--cache"></i> Bộ nhớ đệm</span>
-              <span class="k-tabular">{cacheMb} MB</span>
+              <span class="t-tabular">{cacheMb} MB</span>
             </div>
           </div>
         {/if}
@@ -233,7 +233,7 @@
     margin: 0;
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-muted);
+    color: var(--muted);
   }
 
   .data-card {
@@ -261,8 +261,8 @@
     border: none;
     background: transparent;
     padding: 0;
-    font-size: var(--font-body);
-    color: var(--text-primary);
+    font-size: var(--text-body);
+    color: var(--text);
     cursor: pointer;
   }
 
@@ -270,7 +270,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    color: var(--text-secondary);
+    color: var(--muted);
     font-weight: 500;
   }
 
@@ -321,7 +321,7 @@
     align-items: center;
     justify-content: space-between;
     font-size: 13px;
-    color: var(--text-secondary);
+    color: var(--muted);
   }
 
   .storage-dot-row {
@@ -348,7 +348,7 @@
     justify-content: space-between;
     gap: 12px;
     padding: 13px 16px;
-    font-size: var(--font-body);
+    font-size: var(--text-body);
   }
 
   .data-row--compact {
@@ -378,14 +378,14 @@
     padding: 13px 16px;
     border: none;
     background: transparent;
-    color: var(--text-primary);
-    font-size: var(--font-body);
+    color: var(--text);
+    font-size: var(--text-body);
     text-align: left;
     cursor: pointer;
   }
 
   .data-nav-row:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .data-nav-row--danger {

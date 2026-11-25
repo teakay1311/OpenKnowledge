@@ -83,8 +83,8 @@
 
 <div class="set-section" data-testid="settings-general">
   <header class="set-head">
-    <h1 class="k-page-title">Chung</h1>
-    <p class="k-body-sm k-text-muted">Cá nhân hóa trải nghiệm sử dụng.</p>
+    <h1 class="t-page-title">Chung</h1>
+    <p class="t-body-sm t-text-muted">Cá nhân hóa trải nghiệm sử dụng.</p>
   </header>
 
   <section class="set-group">
@@ -150,7 +150,7 @@
       {#if previewVisible}
         <div class="scale-preview" data-testid="scale-preview-card">
           <div class="scale-preview__top">
-            <span class="k-overline">MINH HỌA KÍCH THƯỚC NỘI DUNG</span>
+            <span class="t-eyebrow">MINH HỌA KÍCH THƯỚC NỘI DUNG</span>
             <Button
               variant="ghost"
               size="sm"
@@ -250,7 +250,7 @@
             <div class="perm-banner" data-testid="notification-permission-denied">
               <div class="perm-banner__text">
                 <div class="perm-banner__title">Thông báo chưa được cấp quyền</div>
-                <div class="k-caption k-text-muted">Bật quyền trong Cài đặt hệ thống macOS.</div>
+                <div class="t-caption t-text-muted">Bật quyền trong Cài đặt hệ thống macOS.</div>
               </div>
               <Button variant="secondary" size="sm" onclick={onRequestNotificationPerm}>
                 Mở Cài đặt hệ thống
@@ -454,7 +454,7 @@
     margin: 0;
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-muted);
+    color: var(--muted);
   }
 
   .set-card {
@@ -475,8 +475,8 @@
   }
 
   .set-row__label {
-    font-size: var(--font-body);
-    color: var(--text-primary);
+    font-size: var(--text-body);
+    color: var(--text);
   }
 
   .set-control-sm {
@@ -490,8 +490,8 @@
   .scale-preview {
     margin: 0 16px 16px;
     padding: 14px 16px;
-    border-radius: var(--radius-md);
-    background: var(--bg-subtle);
+    border-radius: var(--radius-button);
+    background: var(--hover);
     border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -507,12 +507,12 @@
   .scale-preview__title {
     font-size: calc(18px * var(--reading-scale));
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .scale-preview__body {
     font-size: calc(15px * var(--reading-scale));
-    color: var(--text-secondary);
+    color: var(--muted);
   }
 
   .set-accordions {
@@ -533,8 +533,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    font-size: var(--font-body);
-    color: var(--text-primary);
+    font-size: var(--text-body);
+    color: var(--text);
   }
 
   .acc-slider {
@@ -563,7 +563,7 @@
   .perm-banner__title {
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .time-input {
@@ -571,8 +571,8 @@
     padding: 0 10px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
-    background: var(--bg-main);
-    color: var(--text-primary);
+    background: var(--bg);
+    color: var(--text);
     font-size: 13px;
   }
 
@@ -592,15 +592,15 @@
     padding: 0 10px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
-    background: var(--bg-main);
-    color: var(--text-muted);
+    background: var(--bg);
+    color: var(--muted);
   }
 
   .shortcut-search input {
     flex: 1;
     border: none;
     background: transparent;
-    color: var(--text-primary);
+    color: var(--text);
     font-size: 13px;
     outline: none;
   }
@@ -637,16 +637,16 @@
   .shortcut-kbd {
     padding: 2px 8px;
     border-radius: 5px;
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
-    font-family: var(--font-mono);
+    font-family: var(--font-code);
     font-size: 12px;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .shortcut-fixed {
     font-size: 12px;
-    color: var(--text-muted);
+    color: var(--muted);
     padding: 0 8px;
   }
 </style>

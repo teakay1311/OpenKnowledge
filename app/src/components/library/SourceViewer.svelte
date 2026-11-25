@@ -230,7 +230,7 @@
 
   .sv__page {
     min-height: 460px;
-    background: var(--surface);
+    background: #FFFFFF;
     border: 1px solid var(--border);
     border-radius: var(--radius-button);
     padding: 24px 20px;
@@ -242,17 +242,18 @@
   .sv__doc-h {
     font-size: 18px;
     font-weight: 600;
-    color: var(--text);
+    color: #292925;
   }
 
   .sv__doc-p {
     font-size: 14px;
     line-height: 1.55;
-    color: var(--text);
+    color: #292925;
   }
 
   .sv__doc-highlight {
-    background: var(--source-highlight);
+    background: #F1E3BC;
+    color: #292925;
     padding: 10px 12px;
     border-radius: var(--radius-sm);
   }
@@ -261,7 +262,7 @@
     margin-top: auto;
     text-align: center;
     font-size: var(--text-caption);
-    color: var(--muted);
+    color: #6E6C65;
   }
 
   .sv__missing {

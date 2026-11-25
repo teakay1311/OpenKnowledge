@@ -18,11 +18,12 @@
 
   interface Props {
     spec: LearningPopupSpec | null;
+    inlinePreview?: boolean;
     onClose?: () => void;
     onConfirm?: (action?: string) => void;
   }
 
-  let { spec, onClose, onConfirm }: Props = $props();
+  let { spec, inlinePreview = false, onClose, onConfirm }: Props = $props();
 
   let reportReason = $state('incorrect');
   let reportNote = $state('');
@@ -61,10 +62,10 @@
 </script>
 
 {#if spec}
-  <ModalDialog title={popupTitle(spec)} width={popupWidth(spec)} onClose={() => onClose?.()}>
+  <ModalDialog title={popupTitle(spec)} width={popupWidth(spec)} {inlinePreview} onClose={() => onClose?.()}>
     {#if spec === 'POP-23'}
       <div class="lp-stack" data-testid="popup-pop-23">
-        <p class="k-body-sm k-text-secondary lp-p">
+        <p class="t-body-sm t-text-muted lp-p">
           Bạn cần hoàn thành nội dung chương 1 trước khi kiểm tra kiến thức.
         </p>
         <div class="lp-checklist">
@@ -76,25 +77,25 @@
       </div>
     {:else if spec === 'POP-24'}
       <div class="lp-stack" data-testid="popup-pop-24">
-        <p class="k-body-sm k-text-secondary lp-p">
+        <p class="t-body-sm t-text-muted lp-p">
           Bạn đã xử lý 6/10 câu hỏi. Kết quả đã lưu được giữ nguyên.
         </p>
         <button type="button" class="lp-choice" onclick={() => onConfirm?.('save-resume')}>
           <span class="lp-choice__title">Lưu và học tiếp sau</span>
-          <span class="k-caption k-text-muted">Giữ nguyên phiên và hàng đợi.</span>
+          <span class="t-caption t-text-muted">Giữ nguyên phiên và hàng đợi.</span>
         </button>
         <button type="button" class="lp-choice" onclick={() => onConfirm?.('finish-now')}>
           <span class="lp-choice__title">Kết thúc phiên</span>
-          <span class="k-caption k-text-muted">Chốt kết quả phần đã hoàn thành.</span>
+          <span class="t-caption t-text-muted">Chốt kết quả phần đã hoàn thành.</span>
         </button>
       </div>
     {:else if spec === 'POP-25'}
-      <p class="k-body-sm k-text-secondary lp-p" data-testid="popup-pop-25">
+      <p class="t-body-sm t-text-muted lp-p" data-testid="popup-pop-25">
         Ứng dụng sẽ tạo phiên mới. Kiến thức, lịch sử và lịch ôn đã lưu không bị xóa.
       </p>
     {:else if spec === 'POP-26'}
       <div class="lp-stack" data-testid="popup-pop-26">
-        <div class="k-caption k-text-muted">Chương 1 · Flashcard</div>
+        <div class="t-caption t-text-muted">Chương 1 · Flashcard</div>
         <div class="lp-radios">
           {#each reportReasons as r}
             <Radio
@@ -116,16 +117,16 @@
       </div>
     {:else if spec === 'POP-27'}
       <div class="lp-stack" data-testid="popup-pop-27">
-        <p class="k-body-sm k-text-secondary lp-p">
+        <p class="t-body-sm t-text-muted lp-p">
           Một số kiến thức trong phiên đã được cập nhật. Kết quả trước đây được giữ nguyên.
         </p>
-        <p class="k-caption k-text-muted lp-p">
+        <p class="t-caption t-text-muted lp-p">
           Phần thay đổi quan trọng cần được học lại; phần hợp lệ vẫn có thể tiếp tục.
         </p>
       </div>
     {:else if spec === 'POP-28'}
       <div class="lp-stack" data-testid="popup-pop-28">
-        <div class="k-caption k-text-muted">Q&amp;A · AI &amp; Prompt</div>
+        <div class="t-caption t-text-muted">Q&amp;A · AI &amp; Prompt</div>
         <Select
           label="Phạm vi kiến thức"
           bind:value={optScope}
@@ -157,15 +158,15 @@
         <Checkbox bind:checked={optShuffle} label="Xáo trộn câu hỏi" />
       </div>
     {:else if spec === 'POP-29'}
-      <p class="k-body-sm k-text-secondary lp-p" data-testid="popup-pop-29">
+      <p class="t-body-sm t-text-muted lp-p" data-testid="popup-pop-29">
         Các mục trong phiên không còn đủ điều kiện sử dụng. Kết quả đã ghi được giữ lại.
       </p>
     {:else if spec === 'POP-30'}
       <div class="lp-stack" data-testid="popup-pop-30">
-        <p class="k-body-sm k-text-secondary lp-p">
+        <p class="t-body-sm t-text-muted lp-p">
           Không thể ghi dữ liệu. Phiên hiện tại vẫn được giữ. Thử lưu trước khi thoát.
         </p>
-        <p class="k-caption lp-warn">Thoát có thể làm mất thay đổi chưa lưu.</p>
+        <p class="t-caption lp-warn">Thoát có thể làm mất thay đổi chưa lưu.</p>
       </div>
     {/if}
 
@@ -227,14 +228,14 @@
     flex-direction: column;
     gap: 8px;
     padding: 12px 14px;
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-button);
   }
 
   .lp-check {
-    font-size: var(--font-body);
-    color: var(--text-secondary);
+    font-size: var(--text-body);
+    color: var(--muted);
   }
 
   .lp-check--done {
@@ -244,7 +245,7 @@
   .lp-choice {
     width: 100%;
     padding: 12px 14px;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-button);
     border: 1px solid var(--border);
     background: var(--surface);
     display: flex;
@@ -256,13 +257,13 @@
 
   .lp-choice:hover {
     border-color: var(--accent);
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .lp-choice__title {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .lp-radios {

@@ -72,7 +72,7 @@
 
     <button
       type="button"
-      class="slide-session__counter k-tabular"
+      class="slide-session__counter t-tabular"
       onclick={() => onToggleNav?.(!navOpen)}
       aria-label="Mở danh sách slide"
     >
@@ -112,9 +112,9 @@
         >
           <span class="slide-nav-row__title">{idx + 1}. {slide.title}</span>
           <span
-            class="k-caption"
+            class="t-caption"
             class:slide-nav-row__status--active={status === 'Đang xem'}
-            class:k-text-muted={status !== 'Đang xem'}
+            class:t-text-muted={status !== 'Đang xem'}
           >
             {status}
           </span>
@@ -144,7 +144,7 @@
   .slide-session__counter {
     border: 1px solid var(--border);
     background: var(--surface);
-    color: var(--text-secondary);
+    color: var(--muted);
     padding: 6px 14px;
     border-radius: var(--radius-pill);
     font-size: 13px;
@@ -153,8 +153,8 @@
   }
 
   .slide-session__counter:hover {
-    background: var(--surface-hover);
-    color: var(--text-primary);
+    background: var(--hover);
+    color: var(--text);
   }
 
   .slide-nav-list {
@@ -178,18 +178,18 @@
   }
 
   .slide-nav-row:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .slide-nav-row--active {
     border-color: var(--accent);
-    background: var(--accent-soft);
+    background: var(--active);
   }
 
   .slide-nav-row__title {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 500;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .slide-nav-row__status--active {

@@ -88,8 +88,8 @@
 
 <div class="ai-sec" class:ai-sec--compact={compact} data-testid="settings-ai">
   <header class="ai-head">
-    <h1 class="k-page-title">AI Offline</h1>
-    <p class="k-body-sm k-text-muted">Phân tích tài liệu ngay trên máy Mac.</p>
+    <h1 class="t-page-title">AI Offline</h1>
+    <p class="t-body-sm t-text-muted">Phân tích tài liệu ngay trên máy Mac.</p>
   </header>
 
   <section class="ai-group">
@@ -105,7 +105,7 @@
       </div>
       <div class="ai-row ai-row--bordered">
         <span>Model đang sử dụng</span>
-        <span class="k-body-sm k-text-secondary">{activeModelLabel}</span>
+        <span class="t-body-sm t-text-muted">{activeModelLabel}</span>
       </div>
     </div>
   </section>
@@ -118,7 +118,7 @@
         <div class="model-row">
           <div class="model-info">
             <div class="model-name">Qwen3 0.6B</div>
-            <div class="k-caption k-text-muted">484 MB · Nhẹ · Q4_K_M</div>
+            <div class="t-caption t-text-muted">484 MB · Nhẹ · Q4_K_M</div>
           </div>
 
           <div class="model-actions">
@@ -166,18 +166,18 @@
         <div class="model-row">
           <div class="model-info">
             <div class="model-name">Qwen3 1.7B</div>
-            <div class="k-caption k-text-muted">1,28 GB · Phân tích nâng cao · Q4_K_M</div>
+            <div class="t-caption t-text-muted">1,28 GB · Phân tích nâng cao · Q4_K_M</div>
           </div>
 
           <div class="model-actions">
             {#if localScenario === 'confirm'}
               <Button variant="ghost" size="sm" onclick={() => { localScenario = 'default'; }}>Hủy</Button>
             {:else if localScenario === 'download'}
-              <span class="k-body-sm k-tabular ai-pct">48%</span>
+              <span class="t-body-sm t-tabular ai-pct">48%</span>
             {:else if localScenario === 'paused'}
               <Button variant="secondary" size="sm" onclick={() => { localScenario = 'download'; }}>Tiếp tục</Button>
             {:else if localScenario === 'verify'}
-              <span class="k-caption k-text-muted">Đang kiểm tra</span>
+              <span class="t-caption t-text-muted">Đang kiểm tra</span>
             {:else if localScenario === 'error'}
               <Button variant="secondary" size="sm" onclick={() => { localScenario = 'download'; }}>Thử lại</Button>
             {:else if localScenario === 'incompatible'}
@@ -195,9 +195,9 @@
         {#if localScenario === 'confirm'}
           <!-- POP-34 inline confirm inside model row (§A.3) -->
           <div class="model-expand" data-testid="inline-pop-34">
-            <div class="k-caption k-text-secondary">Nguồn: Hugging Face · 1,28 GB</div>
-            <div class="k-caption k-text-muted">Dung lượng trống: 18 GB (mẫu)</div>
-            <div class="k-caption k-text-muted">Cần Internet để tải. Sau khi cài đặt, model hoạt động offline.</div>
+            <div class="t-caption t-text-muted">Nguồn: Hugging Face · 1,28 GB</div>
+            <div class="t-caption t-text-muted">Dung lượng trống: 18 GB (mẫu)</div>
+            <div class="t-caption t-text-muted">Cần Internet để tải. Sau khi cài đặt, model hoạt động offline.</div>
             <div class="model-expand__foot">
               <Button variant="ghost" size="sm" onclick={() => { localScenario = 'default'; }}>Hủy</Button>
               <Button variant="primary" size="sm" onclick={() => { localScenario = 'download'; }}>Bắt đầu tải</Button>
@@ -207,7 +207,7 @@
           <div class="model-expand">
             <ProgressBar value={48} ariaLabel="Tiến độ tải Qwen3 1.7B" />
             <div class="model-subrow">
-              <span class="k-caption k-text-muted k-tabular">Đang tải · 0,62 / 1,28 GB</span>
+              <span class="t-caption t-text-muted t-tabular">Đang tải · 0,62 / 1,28 GB</span>
               <div class="model-subactions">
                 <Button variant="ghost" size="sm" onclick={onCancelDownload}>Hủy tải</Button>
                 <Button variant="secondary" size="sm" onclick={() => { localScenario = 'paused'; }}>Tạm dừng</Button>
@@ -218,7 +218,7 @@
           <div class="model-expand">
             <ProgressBar value={48} ariaLabel="Tiến độ tải tạm dừng" />
             <div class="model-subrow">
-              <span class="k-caption k-text-muted">Tạm dừng · giữ phần đã tải</span>
+              <span class="t-caption t-text-muted">Tạm dừng · giữ phần đã tải</span>
               <div class="model-subactions">
                 <Button variant="ghost" size="sm" onclick={onCancelDownload}>Hủy tải</Button>
                 <Button variant="secondary" size="sm" onclick={() => { localScenario = 'download'; }}>Tiếp tục</Button>
@@ -229,7 +229,7 @@
           <div class="model-expand">
             <ProgressBar value={null} ariaLabel="Đang xác minh model" />
             <div class="model-subrow">
-              <span class="k-caption k-text-muted">Đang xác minh SHA-256 và định dạng</span>
+              <span class="t-caption t-text-muted">Đang xác minh SHA-256 và định dạng</span>
               <div class="model-subactions">
                 <Button variant="ghost" size="sm" onclick={onCancelDownload}>Hủy tải</Button>
                 <Button variant="secondary" size="sm" disabled>Đang kiểm tra</Button>
@@ -239,7 +239,7 @@
         {:else if localScenario === 'error'}
           <div class="model-expand">
             <div class="model-subrow">
-              <span class="k-caption ai-err-text">Mất kết nối · giữ phần đã tải</span>
+              <span class="t-caption ai-err-text">Mất kết nối · giữ phần đã tải</span>
               <div class="model-subactions">
                 <Button variant="ghost" size="sm" onclick={onCancelDownload}>Hủy tải</Button>
                 <Button variant="secondary" size="sm" onclick={() => { localScenario = 'download'; }}>Thử lại</Button>
@@ -248,7 +248,7 @@
           </div>
         {:else if localScenario === 'incompatible'}
           <div class="model-expand">
-            <p class="k-caption ai-warn-text model-note">
+            <p class="t-caption ai-warn-text model-note">
               Không thể nạp model trên thiết bị này. Xem nguyên nhân hoặc xóa file.
             </p>
           </div>
@@ -264,7 +264,7 @@
         <Icon name={showSources ? 'chevron-down' : 'chevron-right'} size={16} />
       </button>
       {#if showSources}
-        <div class="ai-sources-detail k-caption k-text-muted">
+        <div class="ai-sources-detail t-caption t-text-muted">
           Model GGUF (Apache 2.0) tải từ Hugging Face (Bartowski). Runtime llama.cpp cục bộ.
         </div>
       {/if}
@@ -273,7 +273,7 @@
         <Icon name="external-link" size={14} />
       </button>
     </div>
-    <p class="k-caption k-text-muted ai-privacy">Tài liệu được xử lý cục bộ.</p>
+    <p class="t-caption t-text-muted ai-privacy">Tài liệu được xử lý cục bộ.</p>
   </section>
 </div>
 
@@ -302,7 +302,7 @@
     margin: 0;
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-muted);
+    color: var(--muted);
   }
 
   .ai-card {
@@ -316,7 +316,7 @@
     justify-content: space-between;
     gap: 12px;
     padding: 13px 16px;
-    font-size: var(--font-body);
+    font-size: var(--text-body);
   }
 
   .ai-row--bordered {
@@ -342,9 +342,9 @@
   }
 
   .model-name {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .model-actions {
@@ -368,7 +368,7 @@
   .model-expand {
     padding: 12px 14px;
     border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -378,7 +378,7 @@
   .model-expand__title {
     font-size: 12px;
     font-weight: 600;
-    color: var(--text-secondary);
+    color: var(--muted);
   }
 
   .model-kv {
@@ -386,7 +386,7 @@
     align-items: center;
     justify-content: space-between;
     font-size: 13px;
-    color: var(--text-secondary);
+    color: var(--muted);
   }
 
   .model-expand__foot {
@@ -436,14 +436,14 @@
     padding: 12px 16px;
     border: none;
     background: transparent;
-    color: var(--text-primary);
-    font-size: var(--font-body);
+    color: var(--text);
+    font-size: var(--text-body);
     text-align: left;
     cursor: pointer;
   }
 
   .ai-link-row:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .ai-sources-detail {

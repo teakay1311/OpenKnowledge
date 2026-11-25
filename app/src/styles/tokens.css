@@ -109,6 +109,7 @@
   --radius-button: 8px;
   --radius-card: 12px;
   --radius-dialog: 16px;
+  --radius-pill: 999px;
 
   /* Structural dimensions */
   --border-width: 1px;
@@ -124,6 +125,10 @@
   --source-viewer-width: 420px;
   --settings-sidebar-width: 190px;
   --settings-footer-height: 44px;
+  --main-content-max: 1080px;
+  --learning-slide-max: 1120px;
+  --learning-flashcard-max: 720px;
+  --learning-qa-max: 720px;
 
   /* Native macOS traffic light inset (0 in browser harness, 38px in macOS Overlay titlebar) */
   --macos-titlebar-inset: 0px;

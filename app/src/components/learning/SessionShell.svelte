@@ -132,8 +132,8 @@
       <aside class="session-shell__toc" aria-label="Mục lục kiến thức">
         <div class="session-shell__toc-head">
           <div class="session-shell__toc-topic">{topic.title}</div>
-          <div class="k-caption k-text-muted">Mục lục kiến thức</div>
-          <div class="k-caption k-text-muted k-tabular">{completedLessonsCount}/{totalLessonsCount} bài hoàn thành</div>
+          <div class="t-caption t-text-muted">Mục lục kiến thức</div>
+          <div class="t-caption t-text-muted t-tabular">{completedLessonsCount}/{totalLessonsCount} bài hoàn thành</div>
         </div>
 
         <nav class="session-shell__toc-tree">
@@ -248,7 +248,7 @@
     flex-direction: column;
     height: 100vh;
     width: 100%;
-    background: var(--bg-main);
+    background: var(--bg);
     overflow: hidden;
   }
 
@@ -258,7 +258,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 16px;
+    padding: 0 16px 0 calc(var(--macos-titlebar-inset) * 2 + 16px);
     background: var(--surface);
     border-bottom: 1px solid var(--border);
   }
@@ -271,13 +271,13 @@
   }
 
   .session-shell__sep {
-    color: var(--text-muted);
+    color: var(--muted);
   }
 
   .session-shell__crumb {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 500;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .session-shell__menu-wrap {
@@ -301,7 +301,7 @@
   .session-shell__progress-fill {
     height: 100%;
     background: var(--accent);
-    transition: width var(--dur-normal) var(--ease-standard);
+    transition: width var(--dur-progress) var(--ease-standard);
   }
 
   .session-shell__body {
@@ -314,7 +314,7 @@
   .session-shell__toc {
     width: 260px;
     flex-shrink: 0;
-    background: var(--bg-sidebar);
+    background: var(--sidebar);
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -330,9 +330,9 @@
   }
 
   .session-shell__toc-topic {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .session-shell__toc-tree {
@@ -352,7 +352,7 @@
     padding: 6px 8px;
     border: none;
     background: transparent;
-    color: var(--text-primary);
+    color: var(--text);
     font-size: 13px;
     font-weight: 600;
     text-align: left;
@@ -361,7 +361,7 @@
   }
 
   .toc-ch__toggle:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .toc-ch__title {
@@ -393,25 +393,25 @@
     border: none;
     background: transparent;
     border-radius: var(--radius-sm);
-    color: var(--text-secondary);
+    color: var(--muted);
     font-size: 13px;
     text-align: left;
     cursor: pointer;
   }
 
   .toc-item:hover {
-    background: var(--surface-hover);
-    color: var(--text-primary);
+    background: var(--hover);
+    color: var(--text);
   }
 
   .toc-item--active {
-    background: var(--accent-soft);
+    background: var(--active);
     color: var(--accent);
     font-weight: 500;
   }
 
   .toc-item--locked {
-    color: var(--text-muted);
+    color: var(--muted);
   }
 
   .toc-item__mark {
@@ -436,8 +436,8 @@
 
   .toc-item__lock {
     font-size: 11px;
-    color: var(--text-muted);
-    background: var(--bg-subtle);
+    color: var(--muted);
+    background: var(--hover);
     padding: 1px 6px;
     border-radius: var(--radius-pill);
   }

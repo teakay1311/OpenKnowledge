@@ -53,8 +53,8 @@
 <div class="learn-home" class:learn-home--compact={compact} data-testid="learning-home-page">
   <header class="learn-home__intro">
     <div>
-      <h1 class="k-page-title">Không gian học tập</h1>
-      <p class="k-body-sm k-text-muted">Học từng bước, ghi nhớ và củng cố kiến thức.</p>
+      <h1 class="t-page-title">Không gian học tập</h1>
+      <p class="t-body-sm t-text-muted">Học từng bước, ghi nhớ và củng cố kiến thức.</p>
     </div>
     <div class="learn-home__intro-actions">
       <Button variant="ghost" size="sm" onclick={onOpenProgress}>
@@ -66,7 +66,7 @@
 
   <div class="learn-home__topic-bar">
     <div class="learn-home__topic-meta">
-      <span class="k-overline">CHỦ ĐỀ ĐANG HỌC</span>
+      <span class="t-eyebrow">CHỦ ĐỀ ĐANG HỌC</span>
       <span class="learn-home__topic-name">{topic.title}</span>
     </div>
     <Button variant="secondary" size="sm" onclick={onChangeTopic}>
@@ -77,11 +77,11 @@
 
   <section class="learn-home__hero-grid" aria-label="Tiếp tục và ôn tập đến hạn">
     <div class="k-card learn-home__continue-card">
-      <span class="k-overline">TIẾP TỤC HỌC</span>
+      <span class="t-eyebrow">TIẾP TỤC HỌC</span>
       <h2 class="learn-home__continue-title">
         {activeChapter ? activeChapter.title : topic.currentChapterLabel}
       </h2>
-      <p class="k-body-sm k-text-secondary">
+      <p class="t-body-sm t-text-muted">
         {activeLesson
           ? `${activeLesson.title} · Slide ${activeLesson.currentSlideIndex ?? 2}/${activeLesson.slideCount}`
           : 'Bắt đầu bài học đầu tiên'}
@@ -95,9 +95,9 @@
     </div>
 
     <div class="k-card learn-home__due-card">
-      <span class="k-overline">ÔN TẬP ĐẾN HẠN</span>
+      <span class="t-eyebrow">ÔN TẬP ĐẾN HẠN</span>
       <div class="learn-home__due-num">{dueCount} thẻ</div>
-      <p class="k-body-sm k-text-muted">{dueTopicCount} chủ đề đã học</p>
+      <p class="t-body-sm t-text-muted">{dueTopicCount} chủ đề đã học</p>
       <div class="learn-home__card-actions">
         <Button variant="secondary" onclick={onStartDueReview}>Ôn tập ngay</Button>
       </div>
@@ -106,8 +106,8 @@
 
   <section class="learn-home__roadmap" aria-label="Lộ trình học tập">
     <div class="learn-home__roadmap-head">
-      <h2 class="k-section-title">Lộ trình học tập</h2>
-      <span class="k-caption k-text-muted k-tabular">{doneLessons} / {totalLessons} bài hoàn thành</span>
+      <h2 class="t-section-title">Lộ trình học tập</h2>
+      <span class="t-caption t-text-muted t-tabular">{doneLessons} / {totalLessons} bài hoàn thành</span>
     </div>
 
     <div class="k-card learn-home__chapter-list">
@@ -119,10 +119,10 @@
           class:learn-home__chapter-row--bordered={idx > 0}
           onclick={() => onOpenChapter?.(chapter.id)}
         >
-          <span class="learn-home__chapter-num k-tabular">{String(chapter.order).padStart(2, '0')}</span>
+          <span class="learn-home__chapter-num t-tabular">{String(chapter.order).padStart(2, '0')}</span>
           <span class="learn-home__chapter-info">
             <span class="learn-home__chapter-title">{chapter.title}</span>
-            <span class="k-caption k-text-muted">{chapterMeta(chapter)}</span>
+            <span class="t-caption t-text-muted">{chapterMeta(chapter)}</span>
           </span>
           <span
             class="learn-home__chapter-status"
@@ -174,9 +174,9 @@
     justify-content: space-between;
     gap: var(--space-3);
     padding: 12px 16px;
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-button);
     flex-wrap: wrap;
   }
 
@@ -188,9 +188,9 @@
   }
 
   .learn-home__topic-name {
-    font-size: var(--font-h3);
+    font-size: var(--text-card-title);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .learn-home__hero-grid {
@@ -213,9 +213,9 @@
 
   .learn-home__continue-title {
     margin: 0;
-    font-size: var(--font-h2);
+    font-size: var(--text-section-title);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .learn-home__continue-card p,
@@ -226,7 +226,7 @@
   .learn-home__due-num {
     font-size: 28px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
     line-height: 1.15;
     font-variant-numeric: tabular-nums;
   }
@@ -268,7 +268,7 @@
     border: none;
     text-align: left;
     cursor: pointer;
-    transition: background var(--dur-fast) var(--ease-standard);
+    transition: background var(--dur-hover) var(--ease-standard);
   }
 
   .learn-home__chapter-row--bordered {
@@ -276,21 +276,21 @@
   }
 
   .learn-home__chapter-row:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .learn-home__chapter-num {
     width: 32px;
     height: 32px;
     border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-secondary);
+    color: var(--muted);
     flex-shrink: 0;
   }
 
@@ -303,9 +303,9 @@
   }
 
   .learn-home__chapter-title {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .learn-home__chapter-status {
@@ -313,7 +313,7 @@
     align-items: center;
     gap: 4px;
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--muted);
     flex-shrink: 0;
   }
 
@@ -334,14 +334,14 @@
     justify-content: space-between;
     padding: 14px 18px;
     cursor: pointer;
-    color: var(--text-primary);
-    font-size: var(--font-body);
+    color: var(--text);
+    font-size: var(--text-body);
     font-weight: 500;
     text-align: left;
-    transition: background var(--dur-fast) var(--ease-standard);
+    transition: background var(--dur-hover) var(--ease-standard);
   }
 
   .learn-home__total-row:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 </style>

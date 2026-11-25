@@ -317,10 +317,24 @@
     </div>
 
   {:else if id === 'UI-003' && stateName === 'drop'}
-    <DropOverlay visible={true} />
+    <AppShell
+      activeTab="dashboard"
+      headerTitle="Tổng quan"
+      {layout}
+      onSelectTab={noop}
+      onToggleSidebar={noop}
+      onCloseOverlaySidebar={noop}
+      onOpenSearch={noop}
+      onOpenSettings={noop}
+    >
+      {#snippet headerActions()}
+        <Button variant="primary" size="sm">+ Nhập tài liệu</Button>
+      {/snippet}
+      <DropOverlay visible={true} contentInset={!compact} />
+    </AppShell>
 
   {:else if id === 'UI-003' || id === 'POP-02'}
-    <div class="harness-center">
+    <div class="harness-center harness-center--flush">
       <SmartImportModal
         folders={FIXTURE_FOLDERS}
         inlinePreview={true}
@@ -332,7 +346,7 @@
     </div>
 
   {:else if id === 'UI-004'}
-    <div class="harness-center">
+    <div class="harness-center harness-center--flush">
       <TaskPanel
         jobs={stateName === 'completed-partial' ? partialTasks : FIXTURE_TASKS_ACTIVE}
         expanded={true}
@@ -346,7 +360,7 @@
     </div>
 
   {:else if importPopup}
-    <div class="harness-center">
+    <div class="harness-center harness-center--flush">
       <ImportDialogs kind={importPopup} inlinePreview={true} onAction={noop} onClose={noop} />
     </div>
 
@@ -422,7 +436,26 @@
     </AppShell>
 
   {:else if id === 'UI-009'}
-    <SourceViewer missing={stateName === 'missing-source'} onClose={noop} />
+    {#if stateName === 'missing-source'}
+      <SourceViewer missing={true} onClose={noop} />
+    {:else}
+      <SessionShell
+        topic={primaryTopic}
+        breadcrumb="Chương 1 / Bài 2"
+        activeItemKey="les-2"
+        outlineOpen={false}
+        {compact}
+      >
+        <div class="harness-split-source">
+          <div class="harness-split-source__main">
+            <SlideTemplateRenderer payload={TEMPLATE_SLIDE_SAMPLES['S-T02']} {compact} />
+          </div>
+          <div class="harness-split-source__pane">
+            <SourceViewer missing={false} onClose={noop} />
+          </div>
+        </div>
+      </SessionShell>
+    {/if}
 
   {:else if id === 'UI-010'}
     <AppShell
@@ -457,8 +490,8 @@
     </div>
 
   {:else if libPopup}
-    <div class="harness-center">
-      <LibraryPopups spec={libPopup} folders={FIXTURE_FOLDERS} onClose={noop} onConfirm={noop} />
+    <div class="harness-center harness-center--flush">
+      <LibraryPopups spec={libPopup} folders={FIXTURE_FOLDERS} inlinePreview={true} onClose={noop} onConfirm={noop} />
     </div>
 
   {:else if id === 'UI-016'}
@@ -476,8 +509,8 @@
     </AppShell>
 
   {:else if id === 'UI-017' || id === 'POP-22'}
-    <div class="harness-center">
-      <TopicPickerPanel open={true} topics={FIXTURE_TOPICS} selectedTopicId={primaryTopic.id} onClose={noop} />
+    <div class="harness-center harness-center--flush">
+      <TopicPickerPanel open={true} topics={FIXTURE_TOPICS} selectedTopicId={primaryTopic.id} inlinePreview={true} onClose={noop} />
     </div>
 
   {:else if id === 'UI-018' || id === 'UI-019' || id === 'UI-021' || id.startsWith('S-T')}
@@ -648,8 +681,8 @@
     </AppShell>
 
   {:else if learnPopup}
-    <div class="harness-center">
-      <LearningPopups spec={learnPopup} onClose={noop} onConfirm={noop} />
+    <div class="harness-center harness-center--flush">
+      <LearningPopups spec={learnPopup} inlinePreview={true} onClose={noop} onConfirm={noop} />
     </div>
 
   {:else if id === 'UI-035' || id === 'UI-036' || id === 'UI-037' || id === 'UI-038' || id === 'UI-039' || id === 'UI-040'}
@@ -677,8 +710,8 @@
     </SettingsShell>
 
   {:else if setPopup}
-    <div class="harness-center">
-      <SettingsPopups spec={setPopup} onClose={noop} onConfirm={noop} />
+    <div class="harness-center harness-center--flush">
+      <SettingsPopups spec={setPopup} inlinePreview={true} onClose={noop} onConfirm={noop} />
     </div>
 
   {:else if id === 'UI-046'}
@@ -697,8 +730,8 @@
   .harness-root {
     width: 100%;
     min-height: 100vh;
-    background: var(--bg-main);
-    color: var(--text-primary);
+    background: var(--bg);
+    color: var(--text);
   }
 
   .harness-center {
@@ -708,6 +741,31 @@
     align-items: center;
     justify-content: center;
     padding: 16px;
-    background: var(--bg-main);
+    background: var(--bg);
+  }
+
+  .harness-center--flush {
+    padding: 0;
+    background: var(--surface);
+  }
+
+  .harness-split-source {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 420px;
+    gap: 16px;
+    align-items: stretch;
+  }
+
+  .harness-split-source__main {
+    min-width: 0;
+  }
+
+  .harness-split-source__pane {
+    height: calc(100vh - 88px);
+    overflow: hidden;
+    border-radius: var(--radius-card);
+    border: 1px solid var(--border);
   }
 </style>

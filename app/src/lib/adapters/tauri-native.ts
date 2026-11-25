@@ -10,6 +10,25 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__ !== 'undefined';
 }
 
+export function applyNativePlatformAttribute(): void {
+  if (typeof document === 'undefined' || typeof navigator === 'undefined') return;
+  if (isTauriRuntime() && /Mac/i.test(navigator.userAgent)) {
+    document.documentElement.dataset.platform = 'macos';
+  }
+}
+
+export async function listenSettingsDeepLink(handler: (link: string) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    return await listen<string>('knowledge://settings-deeplink', (event) => {
+      handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
 export async function openSettingsNativeWindow(deepLink?: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {

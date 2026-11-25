@@ -88,6 +88,41 @@ describe('Scale Independence & Production Bundle Hygiene', () => {
     settingsStore.resetAll();
   });
 
+  it('has ZERO undefined CSS custom property var(--...) references across all app/src files', () => {
+    const stylesDir = resolve(APP_DIR, 'src/styles');
+    const defined = new Set<string>();
+    for (const f of readdirSync(stylesDir)) {
+      if (!f.endsWith('.css')) continue;
+      const css = readFileSync(resolve(stylesDir, f), 'utf8');
+      for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+        defined.add(m[1]);
+      }
+    }
+
+    const collectFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory()) out.push(...collectFiles(full));
+        else if (entry.name.endsWith('.svelte') || entry.name.endsWith('.css')) out.push(full);
+      }
+      return out;
+    };
+
+    const missing: string[] = [];
+    for (const file of collectFiles(resolve(APP_DIR, 'src'))) {
+      const txt = readFileSync(file, 'utf8');
+      const localVars = new Set<string>();
+      for (const m of txt.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) localVars.add(m[1]);
+      for (const m of txt.matchAll(/var\((--[a-zA-Z0-9_-]+)/g)) {
+        if (!defined.has(m[1]) && !localVars.has(m[1])) {
+          missing.push(`${m[1]} in ${file.replace(APP_DIR + '/', '')}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
   it('excludes dev harness and external network URLs from production dist/ bundle', () => {
     const distDir = resolve(APP_DIR, 'dist');
     if (!existsSync(distDir)) return;

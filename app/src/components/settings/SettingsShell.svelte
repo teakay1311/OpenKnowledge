@@ -82,8 +82,8 @@
     width: 100%;
     height: 100vh;
     overflow: hidden;
-    background: var(--bg-main);
-    color: var(--text-primary);
+    background: var(--bg);
+    color: var(--text);
   }
 
   .settings-shell--compact {
@@ -93,9 +93,9 @@
   .settings-shell__sidebar {
     width: var(--settings-sidebar-width);
     flex-shrink: 0;
-    background: var(--bg-sidebar);
+    background: var(--sidebar);
     border-right: 1px solid var(--border);
-    padding: 20px 12px;
+    padding: calc(var(--macos-titlebar-inset) + 20px) 12px 20px;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -103,9 +103,9 @@
 
   .settings-shell__title {
     padding: 0 10px;
-    font-size: var(--font-h2);
+    font-size: var(--text-section-title);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .settings-shell__nav {
@@ -122,20 +122,20 @@
     border-radius: var(--radius-sm);
     border: none;
     background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--font-body);
+    color: var(--muted);
+    font-size: var(--text-body);
     font-weight: 500;
     text-align: left;
     cursor: pointer;
   }
 
   .settings-nav__item:hover {
-    background: var(--surface-hover);
-    color: var(--text-primary);
+    background: var(--hover);
+    color: var(--text);
   }
 
   .settings-nav__item--active {
-    background: var(--accent-soft);
+    background: var(--active);
     color: var(--accent);
     font-weight: 600;
   }
@@ -145,7 +145,7 @@
     align-items: center;
     gap: 6px;
     padding: 10px 16px;
-    background: var(--bg-sidebar);
+    background: var(--sidebar);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
@@ -155,14 +155,14 @@
     border-radius: var(--radius-sm);
     border: none;
     background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--font-body);
+    color: var(--muted);
+    font-size: var(--text-body);
     font-weight: 500;
     cursor: pointer;
   }
 
   .settings-topnav__item--active {
-    background: var(--accent-soft);
+    background: var(--active);
     color: var(--accent);
     font-weight: 600;
   }

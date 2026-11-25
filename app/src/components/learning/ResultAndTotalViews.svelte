@@ -122,14 +122,14 @@
     <div class="res-session__icon" aria-hidden="true">
       <Icon name="check" size={24} />
     </div>
-    <h1 class="k-page-title">{sessionMeta.title}</h1>
-    <p class="k-body-sm k-text-muted">{sessionMeta.subtitle}</p>
+    <h1 class="t-page-title">{sessionMeta.title}</h1>
+    <p class="t-body-sm t-text-muted">{sessionMeta.subtitle}</p>
 
     <div class="res-session__stats">
       {#each sessionMeta.stats as stat}
         <div class="k-card res-stat">
-          <div class="res-stat__val k-tabular">{stat.value}</div>
-          <div class="k-caption k-text-muted">{stat.label}</div>
+          <div class="res-stat__val t-tabular">{stat.value}</div>
+          <div class="t-caption t-text-muted">{stat.label}</div>
         </div>
       {/each}
     </div>
@@ -138,7 +138,7 @@
       <div class="k-card res-undo-banner">
         <div>
           <div class="res-undo-banner__title">Hoàn tác lượt cuối</div>
-          <div class="k-caption k-text-muted">Nếu còn hợp lệ</div>
+          <div class="t-caption t-text-muted">Nếu còn hợp lệ</div>
         </div>
         <Button variant="secondary" size="sm" onclick={onUndoLastCard}>
           <Icon name="rotate-ccw" size={14} />
@@ -160,18 +160,18 @@
 {:else if view === 'result-progress'}
   <div class="res-progress" data-testid="result-progress-view">
     <header class="res-progress__head">
-      <h1 class="k-page-title">Kết quả chương 1</h1>
-      <p class="k-body-sm k-text-muted">{topic?.title ?? 'AI & Prompt'} · Kiến thức nền tảng</p>
+      <h1 class="t-page-title">Kết quả chương 1</h1>
+      <p class="t-body-sm t-text-muted">{topic?.title ?? 'AI & Prompt'} · Kiến thức nền tảng</p>
     </header>
 
     <div class="res-progress__cards">
       <div class="k-card res-progress__kpi">
-        <div class="k-caption k-text-muted">Tiếp nhận kiến thức</div>
-        <div class="res-progress__kpi-val k-tabular">3/9 bài · 1/3 chương</div>
+        <div class="t-caption t-text-muted">Tiếp nhận kiến thức</div>
+        <div class="res-progress__kpi-val t-tabular">3/9 bài · 1/3 chương</div>
       </div>
       <div class="k-card res-progress__kpi">
-        <div class="k-caption k-text-muted">Ôn luyện chương đã học</div>
-        <div class="res-progress__kpi-val k-tabular">2/3 hình thức</div>
+        <div class="t-caption t-text-muted">Ôn luyện chương đã học</div>
+        <div class="res-progress__kpi-val t-tabular">2/3 hình thức</div>
       </div>
     </div>
 
@@ -179,19 +179,19 @@
       <div class="res-progress__table-head">Kết quả</div>
       <div class="res-progress__row">
         <span>Bài học</span>
-        <span class="k-body-sm k-text-secondary">3/3 bài hoàn thành</span>
+        <span class="t-body-sm t-text-muted">3/3 bài hoàn thành</span>
       </div>
       <div class="res-progress__row">
         <span>Flashcard</span>
-        <span class="k-body-sm k-text-secondary">12 thẻ đã đánh giá</span>
+        <span class="t-body-sm t-text-muted">12 thẻ đã đánh giá</span>
       </div>
       <div class="res-progress__row">
         <span>Q&amp;A</span>
-        <span class="k-body-sm k-text-secondary">8/10 câu đúng độc lập</span>
+        <span class="t-body-sm t-text-muted">8/10 câu đúng độc lập</span>
       </div>
       <div class="res-progress__row">
         <span>Mini Game</span>
-        <span class="k-body-sm k-text-muted">Chưa luyện</span>
+        <span class="t-body-sm t-text-muted">Chưa luyện</span>
       </div>
     </section>
 
@@ -209,12 +209,12 @@
 {:else}
   <div class="total-review" data-testid="total-review-view">
     <header class="total-review__head">
-      <h1 class="k-page-title">Tổng ôn {topic?.title ?? 'AI & Prompt'}</h1>
-      <p class="k-body-sm k-text-muted">Phạm vi: 1/3 chương đã hoàn thành phần đọc</p>
+      <h1 class="t-page-title">Tổng ôn {topic?.title ?? 'AI & Prompt'}</h1>
+      <p class="t-body-sm t-text-muted">Phạm vi: 1/3 chương đã hoàn thành phần đọc</p>
     </header>
 
     <section class="total-review__section">
-      <h2 class="k-section-title">Phạm vi kiến thức</h2>
+      <h2 class="t-section-title">Phạm vi kiến thức</h2>
       <div class="k-card total-review__list">
         <div class="total-review__row">
           <div class="total-review__ch">
@@ -224,24 +224,24 @@
           <StatusBadge tone="success" label="Được ôn" />
         </div>
         <div class="total-review__row total-review__row--bordered">
-          <div class="total-review__ch k-text-muted">
+          <div class="total-review__ch t-text-muted">
             <span class="total-review__mark">○</span>
             <span>Chương 2. Kỹ thuật Prompt</span>
           </div>
-          <span class="k-caption k-text-muted">Chưa học xong</span>
+          <span class="t-caption t-text-muted">Chưa học xong</span>
         </div>
         <div class="total-review__row total-review__row--bordered">
-          <div class="total-review__ch k-text-muted">
+          <div class="total-review__ch t-text-muted">
             <span class="total-review__mark">○</span>
             <span>Chương 3. Ứng dụng thực tế</span>
           </div>
-          <span class="k-caption k-text-muted">Chưa học xong</span>
+          <span class="t-caption t-text-muted">Chưa học xong</span>
         </div>
       </div>
     </section>
 
     <section class="total-review__section">
-      <h2 class="k-section-title">Ôn luyện</h2>
+      <h2 class="t-section-title">Ôn luyện</h2>
       <div class="k-card total-review__list">
         <button type="button" class="total-review__action" onclick={() => onStartPractice?.('flashcard')}>
           <span>Ôn Flashcard</span>
@@ -264,7 +264,7 @@
   <SidePanel title="Chi tiết kết quả Q&A" width={640} onClose={() => onToggleDetail?.(false)}>
     <div class="res-detail" data-testid="result-detail-panel">
       <div class="res-detail__bar">
-        <span class="k-body-sm k-text-secondary k-tabular">Tất cả 10 · Đúng 8 · Sai 2</span>
+        <span class="t-body-sm t-text-muted t-tabular">Tất cả 10 · Đúng 8 · Sai 2</span>
         <div class="res-detail__filters" role="group" aria-label="Bộ lọc kết quả">
           <Button variant={detailFilter === 'all' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'all'; }}>Tất cả</Button>
           <Button variant={detailFilter === 'correct' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'correct'; }}>Đúng</Button>
@@ -281,7 +281,7 @@
               </span>
               <span>{item.text}</span>
             </div>
-            <span class="k-caption" class:res-detail__mark--ok={item.correct} class:res-detail__mark--err={!item.correct}>
+            <span class="t-caption" class:res-detail__mark--ok={item.correct} class:res-detail__mark--err={!item.correct}>
               {item.correct ? 'Đúng · Xem lại' : 'Sai · Xem lại'}
             </span>
           </div>
@@ -342,7 +342,7 @@
   .res-stat__val {
     font-size: 26px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .res-undo-banner {
@@ -355,9 +355,9 @@
   }
 
   .res-undo-banner__title {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 500;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .res-session__actions {
@@ -403,9 +403,9 @@
   }
 
   .res-progress__kpi-val {
-    font-size: var(--font-h2);
+    font-size: var(--text-section-title);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .res-progress__table {
@@ -417,8 +417,8 @@
     padding: 12px 18px;
     font-size: 13px;
     font-weight: 600;
-    color: var(--text-muted);
-    background: var(--bg-subtle);
+    color: var(--muted);
+    background: var(--hover);
     border-bottom: 1px solid var(--border);
   }
 
@@ -428,8 +428,8 @@
     justify-content: space-between;
     padding: 13px 18px;
     border-top: 1px solid var(--border);
-    font-size: var(--font-body);
-    color: var(--text-primary);
+    font-size: var(--text-body);
+    color: var(--text);
   }
 
   .res-progress__footer {
@@ -469,8 +469,8 @@
     align-items: center;
     justify-content: space-between;
     padding: 14px 18px;
-    font-size: var(--font-body);
-    color: var(--text-primary);
+    font-size: var(--text-body);
+    color: var(--text);
   }
 
   .total-review__action {
@@ -482,7 +482,7 @@
   }
 
   .total-review__action:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .total-review__row--bordered {
@@ -509,7 +509,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    color: var(--text-muted);
+    color: var(--muted);
     font-size: 13px;
   }
 
@@ -536,7 +536,7 @@
     display: flex;
     flex-direction: column;
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-button);
     overflow: hidden;
   }
 
@@ -558,8 +558,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: var(--font-body);
-    color: var(--text-primary);
+    font-size: var(--text-body);
+    color: var(--text);
   }
 
   .res-detail__mark--ok {

@@ -53,9 +53,13 @@
   onMount(() => {
     if (!inlinePreview) {
       const firstInput = dialogEl?.querySelector<HTMLElement>(
-        'input:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+        'input:not([disabled]), textarea:not([disabled])',
       );
-      firstInput?.focus();
+      if (firstInput) {
+        firstInput.focus();
+      } else {
+        dialogEl?.focus();
+      }
     }
   });
 </script>
@@ -63,12 +67,13 @@
 {#if inlinePreview}
   <div
     bind:this={dialogEl}
-    class="k-dialog"
+    class="k-dialog k-dialog--inline"
     role="dialog"
     aria-modal="true"
     aria-label={title}
+    tabindex="-1"
     data-pop-id={popId}
-    style="width: min({width}px, calc(100vw - 32px))"
+    style="width: min({width}px, 100%)"
   >
     <div class="k-dialog__header">
       <h2 class="k-dialog__title">{title}</h2>
@@ -149,17 +154,26 @@
     box-shadow: var(--shadow-modal);
     display: flex;
     flex-direction: column;
-    max-height: calc(100vh - 32px);
+    max-height: calc(100vh - 24px);
     overflow: hidden;
+  }
+
+  .k-dialog:focus {
+    outline: none;
+  }
+
+  .k-dialog--inline {
+    box-shadow: none;
+    max-height: 100vh;
   }
 
   .k-dialog__header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    min-height: 52px;
-    padding: 16px 20px 12px 24px;
+    gap: 10px;
+    min-height: 46px;
+    padding: 12px 16px 10px 20px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
@@ -172,10 +186,10 @@
   }
 
   .k-dialog__body {
-    padding: 18px 24px;
+    padding: 12px 20px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 10px;
     overflow-y: auto;
     min-height: 0;
   }
@@ -184,11 +198,15 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    flex-wrap: wrap;
-    gap: 10px;
-    min-height: 56px;
-    padding: 12px 24px 16px;
+    flex-wrap: nowrap;
+    gap: 8px;
+    min-height: 48px;
+    padding: 10px 20px 12px;
     border-top: 1px solid var(--border);
     flex-shrink: 0;
+  }
+
+  .k-dialog__footer :global(button) {
+    white-space: nowrap;
   }
 </style>

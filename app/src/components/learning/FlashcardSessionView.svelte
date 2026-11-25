@@ -47,10 +47,10 @@
 
 <div class="fc-session" class:fc-session--compact={compact} data-testid="flashcard-session-view">
   <header class="fc-session__head">
-    <h1 class="k-section-title">Flashcard · {chapterLabel}</h1>
+    <h1 class="t-section-title">Flashcard · {chapterLabel}</h1>
     <button
       type="button"
-      class="fc-session__count k-tabular"
+      class="fc-session__count t-tabular"
       onclick={() => onToggleProgress?.(!progressOpen)}
       aria-label="Mở thông tin phiên ôn"
     >
@@ -87,22 +87,22 @@
   <SidePanel title="Thông tin phiên ôn" width={360} onClose={() => onToggleProgress?.(false)}>
     <div class="fc-progress" data-testid="flashcard-progress-panel">
       <div class="fc-progress__summary">
-        <div class="fc-progress__headline k-tabular">8 đã đánh giá · 16 chưa đánh giá</div>
-        <div class="k-caption k-text-muted">2 lượt đánh giá lại</div>
+        <div class="fc-progress__headline t-tabular">8 đã đánh giá · 16 chưa đánh giá</div>
+        <div class="t-caption t-text-muted">2 lượt đánh giá lại</div>
       </div>
 
       <dl class="fc-progress__meta">
         <div class="fc-progress__row">
-          <dt class="k-body-sm k-text-muted">Phạm vi</dt>
-          <dd class="k-body-sm">{chapterLabel}</dd>
+          <dt class="t-body-sm t-text-muted">Phạm vi</dt>
+          <dd class="t-body-sm">{chapterLabel}</dd>
         </div>
         <div class="fc-progress__row">
-          <dt class="k-body-sm k-text-muted">Chế độ</dt>
-          <dd class="k-body-sm">Ghi nhớ theo FSRS</dd>
+          <dt class="t-body-sm t-text-muted">Chế độ</dt>
+          <dd class="t-body-sm">Ghi nhớ theo FSRS</dd>
         </div>
         <div class="fc-progress__row">
-          <dt class="k-body-sm k-text-muted">Thẻ đã bỏ qua</dt>
-          <dd class="k-body-sm k-tabular">1</dd>
+          <dt class="t-body-sm t-text-muted">Thẻ đã bỏ qua</dt>
+          <dd class="t-body-sm t-tabular">1</dd>
         </div>
       </dl>
 
@@ -137,7 +137,7 @@
   .fc-session__count {
     border: 1px solid var(--border);
     background: var(--surface);
-    color: var(--text-secondary);
+    color: var(--muted);
     padding: 5px 12px;
     border-radius: var(--radius-pill);
     font-size: 13px;
@@ -146,8 +146,8 @@
   }
 
   .fc-session__count:hover {
-    background: var(--surface-hover);
-    color: var(--text-primary);
+    background: var(--hover);
+    color: var(--text);
   }
 
   .fc-session__footer {
@@ -174,8 +174,8 @@
 
   .fc-progress__summary {
     padding: 14px;
-    border-radius: var(--radius-md);
-    background: var(--bg-subtle);
+    border-radius: var(--radius-button);
+    background: var(--hover);
     border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -183,9 +183,9 @@
   }
 
   .fc-progress__headline {
-    font-size: var(--font-body);
+    font-size: var(--text-body);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .fc-progress__meta {
@@ -210,7 +210,7 @@
 
   .fc-progress__row dd {
     font-weight: 500;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .fc-progress__actions {

@@ -38,7 +38,7 @@
           <div class="nat-dropdown__item">{item}</div>
         {/each}
       </div>
-      <div class="nat-caption k-caption k-text-muted">
+      <div class="nat-caption t-caption t-text-muted">
         Sơ đồ native macOS Menu Bar (được đăng ký thật bằng Tauri 2 Menu API trong src-tauri/src/menu.rs)
       </div>
     </div>
@@ -46,7 +46,7 @@
 {:else if id === 'POP-21'}
   <div class="k-card nat-dialog" style="width: 560px">
     <header class="nat-dialog__head"><h2>Xuất kiến thức</h2></header>
-    <p class="k-caption k-text-muted">Sơ đồ cửa sổ Save native macOS (tauri-plugin-dialog)</p>
+    <p class="t-caption t-text-muted">Sơ đồ cửa sổ Save native macOS (tauri-plugin-dialog)</p>
     <div class="nat-kv"><span>Tên tệp</span><strong>AI-va-Prompt.kpkg</strong></div>
     <div class="nat-kv"><span>Vị trí</span><span>Documents / Knowledge Exports</span></div>
     <Checkbox checked={true} label="Bao gồm tài liệu nguồn đính kèm" />
@@ -58,8 +58,8 @@
 {:else if id === 'POP-33'}
   <div class="k-card nat-dialog" style="width: 420px">
     <header class="nat-dialog__head"><h2>Quyền thông báo macOS</h2></header>
-    <p class="k-caption k-text-muted">Sơ đồ native permission · nội dung và nút do macOS quyết định</p>
-    <p class="k-body-sm">Knowledge muốn gửi thông báo nhắc ôn tập và thông báo tác vụ.</p>
+    <p class="t-caption t-text-muted">Sơ đồ native permission · nội dung và nút do macOS quyết định</p>
+    <p class="t-body-sm">Knowledge muốn gửi thông báo nhắc ôn tập và thông báo tác vụ.</p>
     <footer class="nat-dialog__foot">
       <Button variant="secondary">Không cho phép</Button>
       <Button variant="primary">Cho phép</Button>
@@ -68,11 +68,11 @@
 {:else if id === 'POP-38'}
   <div class="k-card nat-dialog" style="width: 560px">
     <header class="nat-dialog__head"><h2>Tạo bản sao lưu</h2></header>
-    <p class="k-caption k-text-muted">Sơ đồ cửa sổ Save native macOS</p>
+    <p class="t-caption t-text-muted">Sơ đồ cửa sổ Save native macOS</p>
     <div class="nat-kv"><span>Lưu dưới tên</span><strong>Knowledge-Backup</strong></div>
     <div class="nat-kv"><span>Vị trí</span><span>Documents/Knowledge Backups</span></div>
     <Checkbox checked={false} label="Bao gồm model AI đã tải" />
-    <p class="k-caption k-text-muted">Kiến thức, tài liệu nguồn, lịch sử và cài đặt được bao gồm.</p>
+    <p class="t-caption t-text-muted">Kiến thức, tài liệu nguồn, lịch sử và cài đặt được bao gồm.</p>
     <footer class="nat-dialog__foot">
       <Button variant="secondary">Hủy</Button>
       <Button variant="primary">Lưu</Button>
@@ -81,9 +81,9 @@
 {:else if id === 'POP-39'}
   <div class="k-card nat-dialog" style="width: 560px">
     <header class="nat-dialog__head"><h2>Chọn thư mục sao lưu</h2></header>
-    <p class="k-caption k-text-muted">Sơ đồ Folder Picker native macOS</p>
+    <p class="t-caption t-text-muted">Sơ đồ Folder Picker native macOS</p>
     <div class="nat-kv"><span>Thư mục</span><strong>Documents/Knowledge Backups</strong></div>
-    <p class="k-caption k-text-muted">Xác minh quyền ghi trước khi bật lịch tự động.</p>
+    <p class="t-caption t-text-muted">Xác minh quyền ghi trước khi bật lịch tự động.</p>
     <footer class="nat-dialog__foot">
       <Button variant="secondary">Hủy</Button>
       <Button variant="primary">Chọn</Button>
@@ -92,9 +92,9 @@
 {:else if id === 'POP-40'}
   <div class="k-card nat-dialog" style="width: 560px">
     <header class="nat-dialog__head"><h2>Chọn gói khôi phục</h2></header>
-    <p class="k-caption k-text-muted">Sơ đồ Open native macOS</p>
+    <p class="t-caption t-text-muted">Sơ đồ Open native macOS</p>
     <div class="nat-kv"><span>Vị trí</span><strong>Documents/Knowledge Backups</strong></div>
-    <p class="k-caption k-text-muted">Kiểm tra manifest, phiên bản và checksum trước xác nhận.</p>
+    <p class="t-caption t-text-muted">Kiểm tra manifest, phiên bản và checksum trước xác nhận.</p>
     <footer class="nat-dialog__foot">
       <Button variant="secondary">Hủy</Button>
       <Button variant="primary">Chọn</Button>
@@ -103,9 +103,9 @@
 {:else}
   <div class="k-card nat-dialog" style="width: 420px; text-align: center;">
     <header class="nat-dialog__head" style="justify-content: center;"><h2>Giới thiệu Knowledge</h2></header>
-    <p class="k-body-sm"><strong>Knowledge · v1.0</strong></p>
-    <p class="k-body-sm k-text-secondary">Ứng dụng học tập cá nhân offline cho macOS.</p>
-    <p class="k-caption k-text-muted">Giấy phép ứng dụng, runtime và model</p>
+    <p class="t-body-sm"><strong>Knowledge · v1.0</strong></p>
+    <p class="t-body-sm t-text-muted">Ứng dụng học tập cá nhân offline cho macOS.</p>
+    <p class="t-caption t-text-muted">Giấy phép ứng dụng, runtime và model</p>
     <footer class="nat-dialog__foot" style="justify-content: center;">
       <Button variant="secondary">Đóng</Button>
     </footer>
@@ -116,21 +116,21 @@
   .nat-menubar-wrap {
     width: 100%;
     height: 100vh;
-    background: var(--bg-main);
+    background: var(--bg);
     display: flex;
     flex-direction: column;
   }
 
   .nat-bar {
     height: 32px;
-    background: var(--bg-sidebar);
+    background: var(--sidebar);
     border-bottom: 1px solid var(--border);
     padding: 0 16px;
     display: flex;
     align-items: center;
     gap: 14px;
     font-size: 13px;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .nat-apple {
@@ -143,7 +143,7 @@
   }
 
   .nat-bar__item--active {
-    background: var(--accent-soft);
+    background: var(--active);
     color: var(--accent);
     font-weight: 600;
   }
@@ -168,7 +168,7 @@
     padding: 7px 10px;
     border-radius: var(--radius-sm);
     font-size: 13px;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .nat-dialog {
@@ -186,7 +186,7 @@
 
   .nat-dialog__head h2 {
     margin: 0;
-    font-size: var(--font-h2);
+    font-size: var(--text-section-title);
   }
 
   .nat-kv {
@@ -195,7 +195,7 @@
     justify-content: space-between;
     padding: 8px 12px;
     border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+    background: var(--hover);
     border: 1px solid var(--border);
     font-size: 13px;
   }

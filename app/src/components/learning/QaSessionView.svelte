@@ -95,10 +95,10 @@
     />
   {:else}
     <header class="qa-session__head">
-      <h1 class="k-section-title">Q&amp;A · {chapterLabel}</h1>
+      <h1 class="t-section-title">Q&amp;A · {chapterLabel}</h1>
       <button
         type="button"
-        class="qa-session__count k-tabular"
+        class="qa-session__count t-tabular"
         onclick={() => onToggleNav?.(!navOpen)}
         aria-label="Mở danh sách câu hỏi"
       >
@@ -141,13 +141,13 @@
               onToggleNav?.(false);
             }}
           >
-            <span class="qa-nav__num k-tabular">{idx + 1}</span>
+            <span class="qa-nav__num t-tabular">{idx + 1}</span>
             <span class="qa-nav__sym">{statusSymbol(st)}</span>
           </button>
         {/each}
       </div>
 
-      <div class="qa-nav__legend k-caption k-text-muted">
+      <div class="qa-nav__legend t-caption t-text-muted">
         <div>✓ Đúng · × Sai · ● Đang làm</div>
         <div>− Bỏ qua · ○ Chưa làm</div>
       </div>
@@ -178,7 +178,7 @@
   .qa-session__count {
     border: 1px solid var(--border);
     background: var(--surface);
-    color: var(--text-secondary);
+    color: var(--muted);
     padding: 5px 12px;
     border-radius: var(--radius-pill);
     font-size: 13px;
@@ -187,8 +187,8 @@
   }
 
   .qa-session__count:hover {
-    background: var(--surface-hover);
-    color: var(--text-primary);
+    background: var(--hover);
+    color: var(--text);
   }
 
   .qa-nav {
@@ -214,11 +214,11 @@
     justify-content: center;
     gap: 2px;
     cursor: pointer;
-    color: var(--text-primary);
+    color: var(--text);
   }
 
   .qa-nav__cell:hover {
-    background: var(--surface-hover);
+    background: var(--hover);
   }
 
   .qa-nav__cell--correct {
@@ -235,13 +235,13 @@
 
   .qa-nav__cell--current {
     border-color: var(--accent);
-    background: var(--accent-soft);
+    background: var(--active);
     color: var(--accent);
   }
 
   .qa-nav__cell--skipped {
-    background: var(--bg-subtle);
-    color: var(--text-muted);
+    background: var(--hover);
+    color: var(--muted);
   }
 
   .qa-nav__num {

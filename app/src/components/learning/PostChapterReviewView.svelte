@@ -35,8 +35,8 @@
       <Icon name="check" size={18} />
     </div>
     <div>
-      <h1 class="k-page-title">Đã học xong nội dung chương {chapterOrder}</h1>
-      <p class="k-body-sm k-text-muted">Các hình thức ôn luyện đã được mở khóa.</p>
+      <h1 class="t-page-title">Đã học xong nội dung chương {chapterOrder}</h1>
+      <p class="t-body-sm t-text-muted">Các hình thức ôn luyện đã được mở khóa.</p>
     </div>
   </header>
 
@@ -44,7 +44,7 @@
     <div class="post-ch__row">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Flashcard</div>
-        <div class="k-caption k-text-muted">{flashcardCount} thẻ ghi nhớ · Chưa luyện</div>
+        <div class="t-caption t-text-muted">{flashcardCount} thẻ ghi nhớ · Chưa luyện</div>
       </div>
       <Button variant="primary" size="sm" onclick={onStartFlashcard}>Bắt đầu</Button>
     </div>
@@ -52,7 +52,7 @@
     <div class="post-ch__row post-ch__row--bordered">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Q&amp;A</div>
-        <div class="k-caption k-text-muted">{qaCount} câu hỏi · Chưa luyện</div>
+        <div class="t-caption t-text-muted">{qaCount} câu hỏi · Chưa luyện</div>
       </div>
       <Button variant="secondary" size="sm" onclick={onStartQa}>Bắt đầu</Button>
     </div>
@@ -60,7 +60,7 @@
     <div class="post-ch__row post-ch__row--bordered">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Mini Game</div>
-        <div class="k-caption k-text-muted">{gameTypeCount} loại game phù hợp · Chưa luyện</div>
+        <div class="t-caption t-text-muted">{gameTypeCount} loại game phù hợp · Chưa luyện</div>
       </div>
       <Button variant="secondary" size="sm" onclick={onStartGame}>Chọn game</Button>
     </div>
@@ -132,9 +132,9 @@
   }
 
   .post-ch__row-title {
-    font-size: var(--font-h3);
+    font-size: var(--text-card-title);
     font-weight: 600;
-    color: var(--text-primary);
+    color: var(--text);
     margin-bottom: 2px;
   }
 

@@ -3,7 +3,9 @@
   import { settingsStore, type AppSettings } from './lib/stores/settings.svelte';
   import { computeLayoutMetrics } from './lib/stores/layout';
   import {
+    applyNativePlatformAttribute,
     broadcastSettingsSync,
+    listenSettingsDeepLink,
     listenSettingsSync,
     openNativeFolderPicker,
     openNativeSavePicker,
@@ -40,19 +42,23 @@
 
   function applyDeepLink(link: string | null) {
     if (!link) return;
-    if (link === 'ai') {
+    const normalized = link.replace('.', ':');
+    if (normalized === 'ai') {
       activeGroup = 'ai';
-    } else if (link === 'data') {
+    } else if (normalized === 'data') {
       activeGroup = 'data';
-    } else if (link === 'general.shortcuts') {
+    } else if (normalized === 'general:shortcuts') {
       activeGroup = 'general';
       initialAccordion = 'shortcuts';
-    } else if (link === 'general.notifications') {
+    } else if (normalized === 'general:notifications') {
       activeGroup = 'general';
       initialAccordion = 'notifications';
-    } else if (link === 'general.sound') {
+    } else if (normalized === 'general:sound') {
       activeGroup = 'general';
       initialAccordion = 'sound';
+    } else if (normalized === 'general:advanced') {
+      activeGroup = 'general';
+      initialAccordion = 'advanced';
     } else {
       activeGroup = 'general';
     }
@@ -63,6 +69,7 @@
   }
 
   onMount(() => {
+    applyNativePlatformAttribute();
     activeGroup = initialGroup;
     const params = new URLSearchParams(window.location.search);
     applyDeepLink(params.get('link'));
@@ -75,6 +82,7 @@
     window.addEventListener('resize', onResize);
 
     let unlistenSync: () => void = () => {};
+    let unlistenDeepLink: () => void = () => {};
     void listenSettingsSync((payload) => {
       for (const [key, val] of Object.entries(payload)) {
         if (key in settingsStore.values) {
@@ -84,11 +92,17 @@
     }).then((fn) => {
       unlistenSync = fn;
     });
+    void listenSettingsDeepLink((link) => {
+      applyDeepLink(link);
+    }).then((fn) => {
+      unlistenDeepLink = fn;
+    });
 
     return () => {
       stopTheme();
       window.removeEventListener('resize', onResize);
       unlistenSync();
+      unlistenDeepLink();
     };
   });
 
@@ -222,8 +236,8 @@
 
   .settings-root--embedded {
     height: 680px;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-dialog);
     border: 1px solid var(--border);
-    box-shadow: var(--shadow-dialog);
+    box-shadow: var(--shadow-modal);
   }
 </style>
