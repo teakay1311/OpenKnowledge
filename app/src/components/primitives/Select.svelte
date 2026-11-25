@@ -11,6 +11,7 @@
     value?: string;
     options: readonly SelectOption[];
     label?: string;
+    ariaLabel?: string;
     disabled?: boolean;
     compact?: boolean;
     id?: string;
@@ -23,6 +24,7 @@
     value = $bindable(''),
     options,
     label,
+    ariaLabel,
     disabled = false,
     compact = false,
     id,
@@ -49,6 +51,7 @@
     <select
       id={selectId}
       class="k-select"
+      aria-label={ariaLabel}
       {value}
       {disabled}
       data-action-id={actionId}
