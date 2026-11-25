@@ -1,5 +1,9 @@
+pub mod app_services;
+pub mod domain;
+pub mod infra;
 mod menu;
 
+use app_services::bootstrap::AppBootstrap;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
@@ -95,7 +99,21 @@ fn get_notification_permission_status() -> NativePermissionStatus {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("failed to resolve app_data_dir: {e}"))?;
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .map_err(|e| format!("failed to resolve app_cache_dir: {e}"))?;
+            let bootstrap = AppBootstrap::start(&data_dir, &cache_dir)
+                .map_err(|e| format!("bootstrap failed ({}): {}", e.code, e.message_key))?;
+            app.manage(bootstrap);
+
             let app_menu = menu::build_app_menu(app.handle())?;
             app.set_menu(app_menu)?;
             Ok(())
