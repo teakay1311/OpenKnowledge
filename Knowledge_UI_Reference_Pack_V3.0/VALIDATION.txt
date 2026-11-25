@@ -1,0 +1,9 @@
+V3.0 — kiểm tra kỹ thuật
+PASS: 420 record ID/state/theme duy nhất; 46 UI, 44 POP, 19 template.
+PASS: mỗi record có Light/Dark tương ứng; 388 SVG XML hợp lệ, 388 PNG đọc được, kích thước khớp.
+PASS: SHA-256 file theo manifest, không thiếu đường dẫn; gallery href/src hợp lệ.
+PASS: 32 alias SVG; 0 PNG trùng nội dung bổ sung được gộp; không lưu bản sao byte-identical.
+PASS: đối chiếu nội dung SVG hai theme cho tổng kết, matching, metadata, nguồn Context, hoàn tác, phím tắt, 4 game, no_game, model tắt/không tương thích.
+PASS: 29 token màu mỗi theme từ Master Spec; Master Spec giữ nguyên byte.
+VISUAL: xem montage 54 biến thể Light Mode mới hoặc sửa trọng tâm. Không kiểm tra pixel từng ảnh với widget gốc.
+NOT TESTED: ứng dụng tương tác, mọi breakpoint/scale, macOS native/VoiceOver, runtime model/FSRS, download, backup/restore. Không có ảnh gốc để chứng nhận pixel-perfect. Không chứng nhận 10/10 thực tế.

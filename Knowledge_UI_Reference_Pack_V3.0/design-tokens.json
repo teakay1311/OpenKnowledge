@@ -1,0 +1,254 @@
+{
+  "authority": "Master Spec V2.0 §3, §4, §11. Units logical CSS px. Default typography values chosen inside approved ranges; spec wins.",
+  "colors": {
+    "light": {
+      "--bg": "#FAF9F6",
+      "--sidebar": "#EFEEE9",
+      "--surface": "#FFFFFF",
+      "--text": "#292925",
+      "--muted": "#6E6C65",
+      "--accent": "#A6533D",
+      "--on-accent": "#FFFFFF",
+      "--border": "#E4E2DC",
+      "--active": "#EADDD3",
+      "--warm": "#F3EAE2",
+      "--track": "#E8E5DE",
+      "--success": "#287A50",
+      "--warning": "#926018",
+      "--error": "#B93838",
+      "--info": "#3665A8",
+      "--hover": "#F3F1EC",
+      "--pressed": "#E8E5DE",
+      "--accent-hover": "#914631",
+      "--accent-pressed": "#813E2B",
+      "--focus": "#A6533D",
+      "--control-border": "#85837B",
+      "--disabled-bg": "#EFEEE9",
+      "--disabled-text": "#77746D",
+      "--overlay": "rgba(0,0,0,.32)",
+      "--success-soft": "#E3F0E6",
+      "--error-soft": "#F6E5E2",
+      "--warning-soft": "#F4E9D7",
+      "--info-soft": "#E5EDF8",
+      "--on-error": "#FFFFFF"
+    },
+    "dark": {
+      "--bg": "#212121",
+      "--sidebar": "#191919",
+      "--surface": "#2B2B2B",
+      "--text": "#ECECE7",
+      "--muted": "#B3B3AD",
+      "--accent": "#E3A58D",
+      "--on-accent": "#33241F",
+      "--border": "#3B3B3B",
+      "--active": "#3D302A",
+      "--warm": "#342A26",
+      "--track": "#444444",
+      "--success": "#80C7A0",
+      "--warning": "#E6BB72",
+      "--error": "#F09A9A",
+      "--info": "#9CB8EF",
+      "--hover": "#343434",
+      "--pressed": "#404040",
+      "--accent-hover": "#EDB49E",
+      "--accent-pressed": "#D6947A",
+      "--focus": "#E3A58D",
+      "--control-border": "#858580",
+      "--disabled-bg": "#343434",
+      "--disabled-text": "#92928C",
+      "--overlay": "rgba(0,0,0,.48)",
+      "--success-soft": "#243D30",
+      "--error-soft": "#462C2C",
+      "--warning-soft": "#443722",
+      "--info-soft": "#28364D",
+      "--on-error": "#332020"
+    }
+  },
+  "fontFamily": {
+    "ui": "-apple-system, BlinkMacSystemFont, \"Helvetica Neue\", sans-serif",
+    "code": "ui-monospace, SFMono-Regular, Menlo, monospace",
+    "preview": "Noto Sans / DejaVu Sans; no fonts bundled"
+  },
+  "typography": {
+    "pageTitle": {
+      "size": 28,
+      "weight": 600,
+      "lineHeight": 1.25
+    },
+    "settingsTitle": {
+      "size": 24,
+      "weight": 600,
+      "lineHeight": 1.3
+    },
+    "sectionTitle": {
+      "size": 18,
+      "weight": 600,
+      "lineHeight": 1.35
+    },
+    "cardTitle": {
+      "size": 16,
+      "weight": 600,
+      "lineHeight": 1.4
+    },
+    "body": {
+      "size": 14,
+      "weight": 400,
+      "lineHeight": 1.5
+    },
+    "caption": {
+      "size": 12,
+      "weight": 400,
+      "lineHeight": 1.4
+    },
+    "slideTitle": {
+      "size": 32,
+      "weight": 600,
+      "lineHeight": 1.25
+    },
+    "learningBody": {
+      "size": 18,
+      "weight": 400,
+      "lineHeight": 1.55
+    },
+    "question": {
+      "size": 24,
+      "weight": 600,
+      "lineHeight": 1.4
+    },
+    "flashcard": {
+      "size": 24,
+      "weight": 600,
+      "lineHeight": 1.4
+    },
+    "answer": {
+      "size": 16,
+      "weight": 400,
+      "lineHeight": 1.45
+    },
+    "sourceCaption": {
+      "size": 12,
+      "weight": 400,
+      "lineHeight": 1.4
+    }
+  },
+  "spacing": [
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48
+  ],
+  "radius": {
+    "button": 8,
+    "card": 12,
+    "dialog": 16
+  },
+  "dimensions": {
+    "border": 1,
+    "focusWidth": 2,
+    "focusOffset": 2,
+    "window": [
+      1280,
+      800
+    ],
+    "minimumWindow": [
+      760,
+      520
+    ],
+    "sidebar": 220,
+    "sidebarCollapsed": 60,
+    "header": 56,
+    "learningFooter": 64,
+    "button": 36,
+    "input": 36,
+    "learningButtonMin": 40,
+    "toggle": [
+      40,
+      24
+    ],
+    "settingRowMin": 48,
+    "libraryRowMin": 64,
+    "outline": 260,
+    "sourceViewerDefault": 420,
+    "sourceViewerMin": 360,
+    "sourceViewerMax": 520,
+    "settingsWindow": [
+      860,
+      680
+    ],
+    "settingsWindowMin": [
+      640,
+      480
+    ],
+    "settingsSidebar": 190,
+    "settingsFooter": 44,
+    "contentPaddingLarge": 32,
+    "contentPaddingMedium": 24,
+    "contentPaddingCompact": 16,
+    "studyCardMinHeight": 168,
+    "recentCardMinHeight": 112,
+    "progressStripMinHeight": 72,
+    "subjectRowMinHeight": 66,
+    "chapterRowMinHeight": 72,
+    "dialogMargin": 16,
+    "icon": [
+      16,
+      18,
+      20,
+      24
+    ]
+  },
+  "breakpoints": {
+    "largeMin": 1200,
+    "mediumMin": 1000,
+    "sidebarOverlayBelow": 640,
+    "studyCardsContainerMin": 720,
+    "recentThreeContainerMin": 780,
+    "recentTwoContainerMin": 520,
+    "libraryFullColumnsContainerMin": 940,
+    "libraryFilterMenuBelow": 700,
+    "editorTwoColumnsContainerMin": 900,
+    "outlineOpenMin": 1000,
+    "outlineOverlayReadingBelow": 600,
+    "sourceSplitReadingMin": 560,
+    "ratingFourColumnsMin": 600,
+    "ratingTwoColumnsMin": 360,
+    "settingsSidebarMin": 800,
+    "settingControlsStackBelow": 480
+  },
+  "motionMs": {
+    "hover": 100,
+    "cardHover": 140,
+    "press": 80,
+    "tab": 120,
+    "slide": 140,
+    "sidebar": 200,
+    "dropdown": 120,
+    "toggle": 140,
+    "expand": 180,
+    "unlock": 160,
+    "flip": 220,
+    "answer": 100,
+    "feedback": 120,
+    "explanation": 160,
+    "match": 140,
+    "reorder": 150,
+    "cloze": 100,
+    "progress": 240,
+    "dialogOpen": 180,
+    "dialogClose": 120,
+    "toast": 160,
+    "tooltip": 100,
+    "theme": 150
+  },
+  "reduceMotion": "respect macOS; reduce nonessential motion to 0",
+  "toastMs": {
+    "success": 3000,
+    "info": 4000,
+    "warning": 6000,
+    "error": "persistent"
+  },
+  "tooltipDelayMs": 500
+}
