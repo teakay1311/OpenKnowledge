@@ -1,5 +1,6 @@
 <script lang="ts">
   import { settingsStore, type BackupFrequency } from '../../lib/stores/settings.svelte';
+  import { formatBytesLabel, type StorageSnapshot } from '../../lib/ipc/commands';
   import AccordionSection from '../primitives/AccordionSection.svelte';
   import Button from '../primitives/Button.svelte';
   import Icon from '../primitives/Icon.svelte';
@@ -8,6 +9,7 @@
 
   interface Props {
     compact?: boolean;
+    storage?: StorageSnapshot | null;
     initialStorageExpanded?: boolean;
     initialAutoBackupExpanded?: boolean;
     onOpenFinder?: () => void;
@@ -22,6 +24,7 @@
 
   let {
     compact = false,
+    storage = null,
     initialStorageExpanded = false,
     initialAutoBackupExpanded = false,
     onOpenFinder,
@@ -41,6 +44,26 @@
   $effect(() => {
     storageExpanded = initialStorageExpanded;
     autoBackupExpanded = initialAutoBackupExpanded;
+  });
+
+  const totalLabel = $derived(storage ? formatBytesLabel(storage.total_bytes) : '1,74 GB');
+  const sourcesLabel = $derived(storage ? formatBytesLabel(storage.sources_bytes) : '1.024 MB');
+  const modelsLabel = $derived(storage ? formatBytesLabel(storage.models_bytes) : '484 MB');
+  const dbLabel = $derived(storage ? formatBytesLabel(storage.database_bytes) : '200 MB');
+  const cacheLabel = $derived(storage ? formatBytesLabel(storage.cache_bytes) : `${cacheMb} MB`);
+  const cacheEmpty = $derived(storage ? storage.cache_bytes === 0 : cacheMb === 0);
+
+  const segPercents = $derived.by(() => {
+    if (!storage) {
+      return { sources: 58.8, models: 27.8, db: 11.5, cache: 1.9 };
+    }
+    const denom = Math.max(1, storage.sources_bytes + storage.models_bytes + storage.database_bytes + storage.cache_bytes);
+    return {
+      sources: Math.round((storage.sources_bytes / denom) * 1000) / 10,
+      models: Math.round((storage.models_bytes / denom) * 1000) / 10,
+      db: Math.round((storage.database_bytes / denom) * 1000) / 10,
+      cache: Math.round((storage.cache_bytes / denom) * 1000) / 10,
+    };
   });
 
   function cleanCache() {
@@ -67,16 +90,16 @@
         >
           <span>Dung lượng đã sử dụng</span>
           <span class="storage-total t-tabular">
-            1,74 GB
+            {totalLabel}
             <Icon name={storageExpanded ? 'chevron-down' : 'chevron-right'} size={16} />
           </span>
         </button>
 
-        <div class="storage-bar" role="img" aria-label="Biểu đồ dung lượng: Nguồn 1024 MB, Model 484 MB, Kiến thức 200 MB, Bộ nhớ đệm 32 MB">
-          <span class="storage-seg storage-seg--sources" style:width="58.8%"></span>
-          <span class="storage-seg storage-seg--models" style:width="27.8%"></span>
-          <span class="storage-seg storage-seg--db" style:width="11.5%"></span>
-          <span class="storage-seg storage-seg--cache" style:width="1.9%"></span>
+        <div class="storage-bar" role="img" aria-label={`Biểu đồ dung lượng: Nguồn ${sourcesLabel}, Model ${modelsLabel}, Kiến thức ${dbLabel}, Bộ nhớ đệm ${cacheLabel}`}>
+          <span class="storage-seg storage-seg--sources" style:width={`${segPercents.sources}%`}></span>
+          <span class="storage-seg storage-seg--models" style:width={`${segPercents.models}%`}></span>
+          <span class="storage-seg storage-seg--db" style:width={`${segPercents.db}%`}></span>
+          <span class="storage-seg storage-seg--cache" style:width={`${segPercents.cache}%`}></span>
         </div>
 
         {#if storageExpanded}
@@ -84,19 +107,19 @@
             <div class="t-caption t-text-muted storage-detail__label">Chi tiết</div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--sources"></i> Tài liệu nguồn</span>
-              <span class="t-tabular">1.024 MB</span>
+              <span class="t-tabular">{sourcesLabel}</span>
             </div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--models"></i> Model AI</span>
-              <span class="t-tabular">484 MB</span>
+              <span class="t-tabular">{modelsLabel}</span>
             </div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--db"></i> Kiến thức và tiến độ</span>
-              <span class="t-tabular">200 MB</span>
+              <span class="t-tabular">{dbLabel}</span>
             </div>
             <div class="storage-kv">
               <span class="storage-dot-row"><i class="dot dot--cache"></i> Bộ nhớ đệm</span>
-              <span class="t-tabular">{cacheMb} MB</span>
+              <span class="t-tabular">{cacheLabel}</span>
             </div>
           </div>
         {/if}
@@ -108,8 +131,8 @@
       </div>
 
       <div class="data-row data-row--bordered">
-        <span>Bộ nhớ đệm · {cacheMb} MB</span>
-        <Button variant="secondary" size="sm" disabled={cacheMb === 0} onclick={cleanCache}>
+        <span>Bộ nhớ đệm · {cacheLabel}</span>
+        <Button variant="secondary" size="sm" disabled={cacheEmpty} onclick={cleanCache}>
           Dọn dẹp
         </Button>
       </div>

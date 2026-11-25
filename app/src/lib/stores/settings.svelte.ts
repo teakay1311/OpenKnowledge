@@ -1,4 +1,6 @@
 import type { ReadingScale, SidebarPref, UiScale } from './layout';
+import { isTauriRuntime } from '../adapters/tauri-native';
+import { ipcCommands } from '../ipc/commands';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type Locale = 'vi' | 'en';
@@ -114,7 +116,27 @@ function createSettingsStore() {
     root.style.setProperty('--reading-scale', String(state['appearance.reading_scale'] / 100));
   }
 
-  function update<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
+  function applyRemoteSnapshot(snapshot: Record<string, unknown>) {
+    for (const [key, val] of Object.entries(snapshot)) {
+      if (key in state) {
+        (state as unknown as Record<string, unknown>)[key] = val;
+      }
+    }
+    saveStatus = 'saved';
+    applyDocumentAttributes();
+  }
+
+  async function hydrateFromBackend(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await ipcCommands.getSettingsSnapshot();
+      applyRemoteSnapshot(snap);
+    } catch {
+      // keep defaults if unavailable
+    }
+  }
+
+  function update<K extends keyof AppSettings>(key: K, value: AppSettings[K], persist = true) {
     if (key === 'appearance.ui_scale' || key === 'appearance.reading_scale') {
       if (!undoScaleContext || undoScaleContext.field !== key) {
         undoScaleContext = {
@@ -124,32 +146,56 @@ function createSettingsStore() {
       }
     }
     state[key] = value;
-    saveStatus = 'saved';
     applyDocumentAttributes();
+    if (persist && isTauriRuntime()) {
+      saveStatus = 'saving';
+      void ipcCommands
+        .updateSettings({ [key]: value })
+        .then((full) => {
+          applyRemoteSnapshot(full);
+          saveStatus = 'saved';
+        })
+        .catch(() => {
+          saveStatus = 'error';
+        });
+    } else {
+      saveStatus = 'saved';
+    }
   }
 
   function restoreScaleUndo() {
     if (!undoScaleContext) return;
     const { field, previousValue } = undoScaleContext;
-    if (field === 'appearance.ui_scale') {
-      state['appearance.ui_scale'] = previousValue as UiScale;
-    } else {
-      state['appearance.reading_scale'] = previousValue as ReadingScale;
-    }
     undoScaleContext = null;
-    saveStatus = 'saved';
-    applyDocumentAttributes();
+    if (field === 'appearance.ui_scale') {
+      update('appearance.ui_scale', previousValue as UiScale);
+    } else {
+      update('appearance.reading_scale', previousValue as ReadingScale);
+    }
   }
 
   function clearScaleUndo() {
     undoScaleContext = null;
   }
 
-  function resetAll() {
+  function resetAll(persist = true) {
     state = { ...DEFAULT_SETTINGS, 'shortcuts.overrides': {} };
     undoScaleContext = null;
-    saveStatus = 'saved';
     applyDocumentAttributes();
+    if (persist && isTauriRuntime()) {
+      saveStatus = 'saving';
+      void ipcCommands
+        .resetSettings()
+        .then((full) => {
+          applyRemoteSnapshot(full);
+          saveStatus = 'saved';
+        })
+        .catch(() => {
+          saveStatus = 'error';
+        });
+    } else {
+      saveStatus = 'saved';
+    }
   }
 
   function stepUiScale(delta: -1 | 1) {
@@ -202,6 +248,8 @@ function createSettingsStore() {
     get undoScaleContext() {
       return undoScaleContext;
     },
+    applyRemoteSnapshot,
+    hydrateFromBackend,
     update,
     restoreScaleUndo,
     clearScaleUndo,

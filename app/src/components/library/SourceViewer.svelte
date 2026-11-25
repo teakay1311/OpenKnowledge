@@ -2,8 +2,11 @@
   import IconButton from '../primitives/IconButton.svelte';
   import Button from '../primitives/Button.svelte';
   import Icon from '../primitives/Icon.svelte';
+  import { isTauriRuntime } from '../../lib/adapters/tauri-native';
+  import { ipcCommands, type SourcePageRender } from '../../lib/ipc/commands';
 
   interface Props {
+    sourceVersionId?: string | null;
     filename?: string;
     page?: number;
     totalPages?: number;
@@ -14,6 +17,7 @@
   }
 
   let {
+    sourceVersionId = null,
     filename = 'Prompt.pdf',
     page = 7,
     totalPages = 24,
@@ -27,19 +31,43 @@
   let zoom = $state(100);
   let showFind = $state(false);
   let findText = $state('');
+  let rendered = $state<SourcePageRender | null>(null);
 
   $effect(() => {
     currentPage = page;
   });
+
+  $effect(() => {
+    if (!sourceVersionId || !isTauriRuntime()) {
+      rendered = null;
+      return;
+    }
+    let cancelled = false;
+    void ipcCommands
+      .renderSourcePage(sourceVersionId, currentPage, zoom)
+      .then((res) => {
+        if (!cancelled) rendered = res;
+      })
+      .catch(() => {
+        if (!cancelled) rendered = null;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const effectiveMissing = $derived(missing || Boolean(rendered?.is_missing));
+  const effectiveFilename = $derived(rendered?.filename || filename);
+  const effectiveTotalPages = $derived(rendered?.total_pages || totalPages);
 </script>
 
-<aside class="sv" aria-label="Xem tài liệu nguồn" data-ui-id="UI-009" data-state={missing ? 'missing-source' : 'default'}>
+<aside class="sv" aria-label="Xem tài liệu nguồn" data-ui-id="UI-009" data-state={effectiveMissing ? 'missing-source' : 'default'}>
   <div class="sv__head">
-    <span class="sv__title">{filename}</span>
+    <span class="sv__title">{effectiveFilename}</span>
     <IconButton icon="x" ariaLabel="Đóng xem nguồn" actionId="UI-009.close" onclick={onClose} />
   </div>
 
-  {#if missing}
+  {#if effectiveMissing}
     <div class="sv__missing">
       <div class="sv__missing-icon">
         <Icon name="alert-triangle" size={24} />
@@ -69,14 +97,14 @@
           >
             ‹
           </button>
-          <span class="sv__page-num">{currentPage} / {totalPages}</span>
+          <span class="sv__page-num">{currentPage} / {effectiveTotalPages}</span>
           <button
             type="button"
             class="sv__tool-btn"
-            disabled={currentPage >= totalPages}
+            disabled={currentPage >= effectiveTotalPages}
             aria-label="Trang sau"
             data-action-id="UI-009.page-next"
-            onclick={() => (currentPage = Math.min(totalPages, currentPage + 1))}
+            onclick={() => (currentPage = Math.min(effectiveTotalPages, currentPage + 1))}
           >
             ›
           </button>
@@ -121,13 +149,24 @@
 
     <div class="sv__body">
       <div class="sv__page">
-        <h3 class="sv__doc-h">2. Context</h3>
-        <p class="sv__doc-p sv__doc-highlight">
-          Context provides background information to help the model understand the request.
-        </p>
-        <p class="sv__doc-p">
-          The context may contain relevant details about the task, expected output and constraints.
-        </p>
+        {#if rendered?.image_data_url}
+          <img
+            src={rendered.image_data_url}
+            alt={`Trang ${currentPage} — ${effectiveFilename}`}
+            class="sv__pdf-img"
+            style:width={`${zoom}%`}
+          />
+        {:else if rendered?.text_content}
+          <pre class="sv__doc-pre">{rendered.text_content}</pre>
+        {:else}
+          <h3 class="sv__doc-h">2. Context</h3>
+          <p class="sv__doc-p sv__doc-highlight">
+            Context provides background information to help the model understand the request.
+          </p>
+          <p class="sv__doc-p">
+            The context may contain relevant details about the task, expected output and constraints.
+          </p>
+        {/if}
         <span class="sv__doc-page-num">{currentPage}</span>
       </div>
     </div>
@@ -263,6 +302,24 @@
     text-align: center;
     font-size: var(--text-caption);
     color: #6E6C65;
+  }
+
+  .sv__pdf-img {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    margin: 0 auto;
+    border-radius: 2px;
+  }
+
+  .sv__doc-pre {
+    margin: 0;
+    font-family: var(--font-ui);
+    font-size: 14px;
+    line-height: 1.6;
+    color: #292925;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 
   .sv__missing {

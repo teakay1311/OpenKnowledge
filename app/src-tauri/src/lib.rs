@@ -1,11 +1,15 @@
 pub mod app_services;
 pub mod domain;
 pub mod infra;
+pub mod ipc;
 mod menu;
 
 use app_services::bootstrap::AppBootstrap;
+use ipc::AppServices;
 use serde::Serialize;
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_notification::NotificationExt;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NativePermissionStatus {
@@ -87,11 +91,33 @@ fn sync_settings_broadcast(app: AppHandle, payload: serde_json::Value) -> Result
 }
 
 #[tauri::command]
-fn get_notification_permission_status() -> NativePermissionStatus {
-    // UI-only pass: report explicit unavailable/not_determined status instead of faking OS grant
-    NativePermissionStatus {
-        status: "not_determined".to_string(),
-        available: false,
+fn get_notification_permission_status(app: AppHandle) -> NativePermissionStatus {
+    match app.notification().permission_state() {
+        Ok(state) => {
+            let status = format!("{state:?}").to_lowercase();
+            NativePermissionStatus {
+                available: true,
+                status,
+            }
+        }
+        Err(_) => NativePermissionStatus {
+            status: "not_determined".to_string(),
+            available: false,
+        },
+    }
+}
+
+#[tauri::command]
+fn request_notification_permission(app: AppHandle) -> NativePermissionStatus {
+    match app.notification().request_permission() {
+        Ok(state) => NativePermissionStatus {
+            status: format!("{state:?}").to_lowercase(),
+            available: true,
+        },
+        Err(_) => NativePermissionStatus {
+            status: "denied".to_string(),
+            available: false,
+        },
     }
 }
 
@@ -110,9 +136,12 @@ pub fn run() {
                 .path()
                 .app_cache_dir()
                 .map_err(|e| format!("failed to resolve app_cache_dir: {e}"))?;
-            let bootstrap = AppBootstrap::start(&data_dir, &cache_dir)
-                .map_err(|e| format!("bootstrap failed ({}): {}", e.code, e.message_key))?;
-            app.manage(bootstrap);
+            let bootstrap = Arc::new(
+                AppBootstrap::start(&data_dir, &cache_dir)
+                    .map_err(|e| format!("bootstrap failed ({}): {}", e.code, e.message_key))?,
+            );
+            let services = AppServices::new(bootstrap);
+            app.manage(services);
 
             let app_menu = menu::build_app_menu(app.handle())?;
             app.set_menu(app_menu)?;
@@ -125,7 +154,72 @@ pub fn run() {
             open_settings_window,
             close_settings_window,
             sync_settings_broadcast,
-            get_notification_permission_status
+            get_notification_permission_status,
+            request_notification_permission,
+            ipc::bootstrap_app,
+            ipc::get_dashboard_snapshot,
+            ipc::get_search_results,
+            ipc::record_topic_access,
+            ipc::register_import_paths,
+            ipc::release_import_handles,
+            ipc::start_import,
+            ipc::get_task_snapshot,
+            ipc::resolve_duplicate,
+            ipc::submit_pdf_password,
+            ipc::cancel_job,
+            ipc::hide_task_receipt,
+            ipc::reprocess_document,
+            ipc::list_folders,
+            ipc::create_folder,
+            ipc::rename_folder,
+            ipc::delete_folder,
+            ipc::get_library_snapshot,
+            ipc::get_topic_detail,
+            ipc::create_topic,
+            ipc::update_topic_metadata,
+            ipc::move_topics,
+            ipc::duplicate_topic,
+            ipc::get_delete_topics_impact,
+            ipc::delete_topics,
+            ipc::save_content_draft,
+            ipc::publish_content_revision,
+            ipc::detach_source,
+            ipc::resolve_review_issue,
+            ipc::render_source_page,
+            ipc::export_knowledge,
+            ipc::complete_lesson,
+            ipc::complete_chapter_summary,
+            ipc::start_or_resume_session,
+            ipc::reveal_flashcard,
+            ipc::mark_item_assisted,
+            ipc::grade_flashcard,
+            ipc::undo_flashcard_grade,
+            ipc::submit_qa_answer,
+            ipc::submit_self_assessment,
+            ipc::submit_game_action,
+            ipc::finish_or_pause_session,
+            ipc::report_content_issue,
+            ipc::get_settings_snapshot,
+            ipc::update_settings,
+            ipc::save_shortcut,
+            ipc::reset_settings,
+            ipc::get_storage_snapshot,
+            ipc::clear_cache,
+            ipc::open_data_folder,
+            ipc::open_model_folder,
+            ipc::validate_backup_folder,
+            ipc::start_backup,
+            ipc::validate_restore_package,
+            ipc::restore_backup,
+            ipc::get_delete_knowledge_impact,
+            ipc::delete_all_knowledge,
+            ipc::get_model_catalog,
+            ipc::start_model_download,
+            ipc::pause_model_download,
+            ipc::cancel_model_download,
+            ipc::request_ai_shutdown,
+            ipc::test_installed_model,
+            ipc::delete_installed_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Knowledge desktop shell");

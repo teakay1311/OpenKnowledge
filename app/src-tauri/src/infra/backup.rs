@@ -256,7 +256,7 @@ pub fn create_backup_archive(
             .map_err(|e| DomainError::new("BACKUP_FAILED", e.to_string(), true))?;
         zw.write_all(&manifest_bytes)
             .map_err(|e| DomainError::new("BACKUP_FAILED", e.to_string(), true))?;
-        let mut inner_file = zw
+        let inner_file = zw
             .finish()
             .map_err(|e| DomainError::new("BACKUP_FAILED", e.to_string(), true))?;
         let _ = inner_file.sync_all();

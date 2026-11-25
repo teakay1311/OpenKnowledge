@@ -3,7 +3,7 @@
   import Button from '../primitives/Button.svelte';
   import Select from '../primitives/Select.svelte';
   import Icon from '../primitives/Icon.svelte';
-  import type { FolderItem } from '../../lib/types/domain';
+  import type { FolderItem, TopicItem } from '../../lib/types/domain';
 
   export interface PendingImportFile {
     id: string;
@@ -14,6 +14,7 @@
 
   interface Props {
     folders: readonly FolderItem[];
+    topics?: readonly TopicItem[];
     initialFiles?: PendingImportFile[];
     defaultTarget?: string;
     defaultFolderId?: string;
@@ -26,6 +27,7 @@
 
   let {
     folders,
+    topics,
     initialFiles = [
       { id: 'f1', name: 'Prompt.pdf', sizeLabel: '2,4 MB' },
       { id: 'f2', name: 'Notes.md', sizeLabel: '24 KB' },
@@ -47,16 +49,23 @@
   $effect(() => {
     files = [...initialFiles];
     targetMode = defaultTarget;
-    folderId = defaultFolderId;
+    folderId = defaultFolderId || folders[0]?.id || 'folder-unclassified';
   });
 
   const validCount = $derived(files.filter((f) => !f.error).length);
 
-  const targetOptions = [
-    { value: 'auto', label: 'Tự tạo chủ đề từ tài liệu' },
-    { value: 'existing:topic-ai-prompt', label: 'Thêm vào chủ đề: AI & Prompt' },
-    { value: 'group', label: 'Gom nhóm thành một chủ đề mới' },
-  ];
+  const targetOptions = $derived.by(() => {
+    const opts = [{ value: 'auto', label: 'Tự tạo chủ đề từ tài liệu' }];
+    if (topics) {
+      for (const t of topics) {
+        opts.push({ value: `existing:${t.id}`, label: `Thêm vào chủ đề: ${t.title}` });
+      }
+    } else {
+      opts.push({ value: 'existing:topic-ai-prompt', label: 'Thêm vào chủ đề: AI & Prompt' });
+    }
+    opts.push({ value: 'group', label: 'Gom nhóm thành một chủ đề mới' });
+    return opts;
+  });
 
   const folderOptions = $derived(folders.map((f) => ({ value: f.id, label: f.name })));
 

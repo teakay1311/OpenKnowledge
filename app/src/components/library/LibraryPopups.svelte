@@ -53,8 +53,11 @@
 
   let { spec, folders, inlinePreview = false, onConfirm, onClose }: Props = $props();
 
+  let createName = $state('');
+  let createDesc = $state('');
   let nameInput = $state('AI & Prompt');
   let descInput = $state('Kiến thức nền tảng và kỹ thuật ứng dụng.');
+  let copyTitleInput = $state('AI & Prompt (Bản sao)');
   let folderId = $state('folder-unclassified');
   let selectedTemplate = $state('S-T03');
   let fcFront = $state('Prompt là gì?');
@@ -63,6 +66,12 @@
   let qaExplain = $state('Context cung cấp thông tin nền.');
   let reprocSlides = $state(true);
   let reprocPractice = $state(true);
+
+  $effect(() => {
+    if (folders.length > 0 && !folders.some((f) => f.id === folderId)) {
+      folderId = folders[0].id;
+    }
+  });
 
   const folderOpts = $derived(folders.map((f) => ({ value: f.id, label: f.name })));
 
@@ -135,17 +144,21 @@
     <Input
       label={spec === 'POP-06-folder' ? 'Tên thư mục' : 'Tên chủ đề'}
       required
-      value={spec === 'POP-06-invalid' ? '' : ''}
+      bind:value={createName}
       placeholder={spec === 'POP-06-folder' ? 'Ví dụ: Công nghệ' : 'Ví dụ: Kiến trúc hệ thống'}
       error={spec === 'POP-06-invalid' ? 'Tên không được để trống hoặc trùng tên đã tồn tại.' : undefined}
     />
     {#if spec !== 'POP-06-folder'}
-      <Textarea label="Mô tả (không bắt buộc)" placeholder="Mô tả ngắn về phạm vi chủ đề…" rows={3} />
+      <Textarea label="Mô tả (không bắt buộc)" bind:value={createDesc} placeholder="Mô tả ngắn về phạm vi chủ đề…" rows={3} />
       <Select label="Thư mục" bind:value={folderId} options={folderOpts} />
     {/if}
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
-      <Button variant="primary" disabled={spec === 'POP-06-invalid'} onclick={() => onConfirm?.()}>
+      <Button
+        variant="primary"
+        disabled={spec === 'POP-06-invalid'}
+        onclick={() => onConfirm?.({ name: createName, description: createDesc, folderId })}
+      >
         Tạo
       </Button>
     {/snippet}
@@ -202,12 +215,12 @@
   </ModalDialog>
 {:else if spec === 'POP-10'}
   <ModalDialog title="Nhân bản chủ đề" width={480} popId="POP-10" {inlinePreview} onClose={onClose}>
-    <Input label="Tên bản sao" required value="AI & Prompt (Bản sao)" />
+    <Input label="Tên bản sao" required bind:value={copyTitleInput} />
     <Select label="Thư mục" bind:value={folderId} options={folderOpts} />
     <p class="t-caption">Bản sao giữ nội dung kiến thức và nguồn, không sao chép tiến độ hoặc lịch FSRS.</p>
     {#snippet footer()}
       <Button variant="secondary" onclick={onClose}>Hủy</Button>
-      <Button variant="primary" onclick={() => onConfirm?.()}>Tạo bản sao</Button>
+      <Button variant="primary" onclick={() => onConfirm?.({ name: copyTitleInput, folderId })}>Tạo bản sao</Button>
     {/snippet}
   </ModalDialog>
 {:else if spec === 'POP-11' || spec === 'POP-11-folder'}

@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import Icon from '../primitives/Icon.svelte';
   import { normalizeSearchText } from '../../lib/i18n';
+  import { isTauriRuntime } from '../../lib/adapters/tauri-native';
+  import { ipcCommands } from '../../lib/ipc/commands';
   import type { TopicItem } from '../../lib/types/domain';
 
   interface SearchResultRow {
@@ -25,9 +27,51 @@
   let query = $state('');
   let activeIndex = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
+  let remoteRows = $state<SearchResultRow[] | null>(null);
 
   $effect(() => {
     query = initialQuery;
+  });
+
+  $effect(() => {
+    const q = query.trim();
+    if (inlinePreview || !isTauriRuntime() || !q) {
+      remoteRows = null;
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void ipcCommands
+        .getSearchResults(q, 20)
+        .then((hits) => {
+          if (cancelled) return;
+          remoteRows = hits.map((h) => ({
+            id: `${h.group_kind}-${h.entity_id}`,
+            group:
+              h.group_kind === 'lesson'
+                ? 'BÀI HỌC'
+                : h.group_kind === 'source'
+                  ? 'TÀI LIỆU'
+                  : 'CHỦ ĐỀ',
+            title: h.title,
+            subtitle: h.subtitle,
+            topicId: h.topic_id,
+            kind:
+              h.group_kind === 'lesson'
+                ? 'lesson'
+                : h.group_kind === 'source'
+                  ? 'source'
+                  : 'topic',
+          }));
+        })
+        .catch(() => {
+          if (!cancelled) remoteRows = null;
+        });
+    }, 100);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   });
 
   const allRows = $derived.by(() => {
@@ -68,6 +112,9 @@
   });
 
   const filtered = $derived.by(() => {
+    if (remoteRows !== null) {
+      return remoteRows;
+    }
     const q = normalizeSearchText(query);
     if (!q) {
       // Blank query: recent accessible items (§5.4)

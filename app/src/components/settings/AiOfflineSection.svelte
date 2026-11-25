@@ -21,6 +21,10 @@
   interface Props {
     scenario?: AiPanelScenario;
     compact?: boolean;
+    onStartDownload?: (modelId: 'qwen3-0.6b' | 'qwen3-1.7b') => void;
+    onPauseDownload?: () => void;
+    onToggleAi?: (enabled: boolean) => void;
+    onSelectModel?: (modelId: 'qwen3-0.6b' | 'qwen3-1.7b') => void;
     onCancelDownload?: () => void;
     onDisableWhileWorking?: () => void;
     onDeleteModel?: (modelName: string) => void;
@@ -31,6 +35,10 @@
   let {
     scenario = 'default',
     compact = false,
+    onStartDownload,
+    onPauseDownload,
+    onToggleAi,
+    onSelectModel,
     onCancelDownload,
     onDisableWhileWorking,
     onDeleteModel,
@@ -80,6 +88,7 @@
       return;
     }
     aiEnabled = next;
+    onToggleAi?.(next);
     if (model06Installed) {
       localScenario = next ? 'ready' : 'installed-off';
     }
@@ -135,7 +144,18 @@
                 Đã chọn · AI tắt ⋯
               </Button>
             {:else}
-              <Button variant="secondary" size="sm" onclick={() => { localScenario = 'ready'; aiEnabled = true; }}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onclick={() => {
+                  if (onStartDownload) {
+                    onStartDownload('qwen3-0.6b');
+                  } else {
+                    localScenario = 'ready';
+                    aiEnabled = true;
+                  }
+                }}
+              >
                 Tải xuống
               </Button>
             {/if}
@@ -183,7 +203,16 @@
             {:else if localScenario === 'incompatible'}
               <span class="ai-incompat-tag">Không tương thích ⋯</span>
             {:else if localScenario === 'both'}
-              <Button variant="secondary" size="sm" onclick={() => { localScenario = 'ready'; }}>Sử dụng</Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onclick={() => {
+                  onSelectModel?.('qwen3-1.7b');
+                  localScenario = 'ready';
+                }}
+              >
+                Sử dụng
+              </Button>
             {:else}
               <Button variant="secondary" size="sm" onclick={() => { localScenario = 'confirm'; }}>
                 Tải xuống
@@ -200,7 +229,16 @@
             <div class="t-caption t-text-muted">Cần Internet để tải. Sau khi cài đặt, model hoạt động offline.</div>
             <div class="model-expand__foot">
               <Button variant="ghost" size="sm" onclick={() => { localScenario = 'default'; }}>Hủy</Button>
-              <Button variant="primary" size="sm" onclick={() => { localScenario = 'download'; }}>Bắt đầu tải</Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onclick={() => {
+                  localScenario = 'download';
+                  onStartDownload?.('qwen3-1.7b');
+                }}
+              >
+                Bắt đầu tải
+              </Button>
             </div>
           </div>
         {:else if localScenario === 'download'}
@@ -210,7 +248,16 @@
               <span class="t-caption t-text-muted t-tabular">Đang tải · 0,62 / 1,28 GB</span>
               <div class="model-subactions">
                 <Button variant="ghost" size="sm" onclick={onCancelDownload}>Hủy tải</Button>
-                <Button variant="secondary" size="sm" onclick={() => { localScenario = 'paused'; }}>Tạm dừng</Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onclick={() => {
+                    localScenario = 'paused';
+                    onPauseDownload?.();
+                  }}
+                >
+                  Tạm dừng
+                </Button>
               </div>
             </div>
           </div>
