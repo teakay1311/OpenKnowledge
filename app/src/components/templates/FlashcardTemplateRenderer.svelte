@@ -5,6 +5,7 @@
   interface Props {
     card: FlashcardItem;
     flipped?: boolean;
+    busy?: boolean;
     ratingColumns?: 4 | 2 | 1;
     showIntervals?: boolean;
     previewOnly?: boolean;
@@ -15,6 +16,7 @@
   let {
     card,
     flipped = false,
+    busy = false,
     ratingColumns = 4,
     showIntervals = true,
     previewOnly = false,
@@ -46,6 +48,7 @@
   <button
     type="button"
     class="fc-card"
+    disabled={busy}
     aria-label={flipped ? 'Xem câu hỏi mặt trước' : 'Hiện đáp án mặt sau'}
     data-action-id={flipped ? 'FC-02' : 'FC-01'}
     onclick={onFlip}
@@ -74,7 +77,7 @@
   </button>
 
   {#if !flipped}
-    <Button variant="primary" size="learning" fullWidth actionId="FC-01" onclick={onFlip}>
+    <Button variant="primary" size="learning" fullWidth disabled={busy} actionId="FC-01" onclick={onFlip}>
       Hiện đáp án
     </Button>
   {:else if !previewOnly}
@@ -86,6 +89,7 @@
         <button
           type="button"
           class="fc-rate-btn fc-rate-btn--{r.tone}"
+          disabled={busy}
           data-action-id={r.actionId}
           onclick={() => onRate?.(r.key)}
         >

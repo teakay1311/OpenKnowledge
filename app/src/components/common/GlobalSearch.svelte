@@ -2,17 +2,19 @@
   import { onMount } from 'svelte';
   import Icon from '../primitives/Icon.svelte';
   import { normalizeSearchText } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import { isTauriRuntime } from '../../lib/adapters/tauri-native';
   import { ipcCommands } from '../../lib/ipc/commands';
   import type { TopicItem } from '../../lib/types/domain';
 
   interface SearchResultRow {
     id: string;
-    group: 'CHỦ ĐỀ' | 'BÀI HỌC' | 'TÀI LIỆU';
+    group: 'CHỦ ĐỀ' | 'BÀI HỌC' | 'ÔN LUYỆN' | 'TÀI LIỆU';
     title: string;
     subtitle: string;
     topicId: string;
-    kind: 'topic' | 'lesson' | 'source';
+    entityId?: string;
+    kind: 'topic' | 'lesson' | 'practice' | 'source';
   }
 
   interface Props {
@@ -27,7 +29,10 @@
   let query = $state('');
   let activeIndex = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
+  let backdropEl: HTMLDivElement | undefined = $state();
+  let dialogEl: HTMLDivElement | undefined = $state();
   let remoteRows = $state<SearchResultRow[] | null>(null);
+  let searching = $state(false);
 
   $effect(() => {
     query = initialQuery;
@@ -35,10 +40,13 @@
 
   $effect(() => {
     const q = query.trim();
+    activeIndex = 0;
+    remoteRows = null;
     if (inlinePreview || !isTauriRuntime() || !q) {
-      remoteRows = null;
+      searching = false;
       return;
     }
+    searching = true;
     let cancelled = false;
     const timer = setTimeout(() => {
       void ipcCommands
@@ -50,22 +58,31 @@
             group:
               h.group_kind === 'lesson'
                 ? 'BÀI HỌC'
-                : h.group_kind === 'source'
-                  ? 'TÀI LIỆU'
-                  : 'CHỦ ĐỀ',
+                : h.group_kind === 'practice'
+                  ? 'ÔN LUYỆN'
+                  : h.group_kind === 'source'
+                    ? 'TÀI LIỆU'
+                    : 'CHỦ ĐỀ',
             title: h.title,
             subtitle: h.subtitle,
             topicId: h.topic_id,
+            entityId: h.entity_id,
             kind:
               h.group_kind === 'lesson'
                 ? 'lesson'
-                : h.group_kind === 'source'
-                  ? 'source'
-                  : 'topic',
+                : h.group_kind === 'practice'
+                  ? 'practice'
+                  : h.group_kind === 'source'
+                    ? 'source'
+                    : 'topic',
           }));
+          searching = false;
         })
         .catch(() => {
-          if (!cancelled) remoteRows = null;
+          if (!cancelled) {
+            remoteRows = null;
+            searching = false;
+          }
         });
     }, 100);
     return () => {
@@ -83,6 +100,7 @@
         title: t.title,
         subtitle: t.folderName,
         topicId: t.id,
+        entityId: t.id,
         kind: 'topic',
       });
       for (const ch of t.chapters) {
@@ -93,6 +111,7 @@
             title: les.title,
             subtitle: `${t.title} · Chương ${ch.order}`,
             topicId: t.id,
+            entityId: les.id,
             kind: 'lesson',
           });
         }
@@ -104,6 +123,7 @@
           title: src.filename,
           subtitle: t.title,
           topicId: t.id,
+          entityId: src.id,
           kind: 'source',
         });
       }
@@ -112,6 +132,7 @@
   });
 
   const filtered = $derived.by(() => {
+    if (searching) return [];
     if (remoteRows !== null) {
       return remoteRows;
     }
@@ -131,39 +152,91 @@
       .slice(0, 20);
   });
 
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
+  function groupHeading(g: SearchResultRow['group']): string {
+    if (!isEn) return g;
+    if (g === 'CHỦ ĐỀ') return 'TOPICS';
+    if (g === 'BÀI HỌC') return 'LESSONS';
+    if (g === 'ÔN LUYỆN') return 'PRACTICE';
+    return 'SOURCES';
+  }
   const grouped = $derived.by(() => {
     const groups: { name: SearchResultRow['group']; items: SearchResultRow[] }[] = [];
-    for (const g of ['CHỦ ĐỀ', 'BÀI HỌC', 'TÀI LIỆU'] as const) {
+    for (const g of ['CHỦ ĐỀ', 'BÀI HỌC', 'ÔN LUYỆN', 'TÀI LIỆU'] as const) {
       const items = filtered.filter((r) => r.group === g);
       if (items.length > 0) groups.push({ name: g, items });
     }
     return groups;
   });
 
+  const flatOrdered = $derived(grouped.flatMap((g) => g.items));
+
   function handleKeydown(e: KeyboardEvent) {
+    if (e.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
-    } else if (e.key === 'ArrowDown' && filtered.length > 0) {
+    } else if (e.key === 'Tab' && dialogEl) {
+      const focusables = dialogEl.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogEl)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    } else if (e.key === 'ArrowDown' && flatOrdered.length > 0) {
       e.preventDefault();
-      activeIndex = (activeIndex + 1) % filtered.length;
-    } else if (e.key === 'ArrowUp' && filtered.length > 0) {
+      activeIndex = (activeIndex + 1) % flatOrdered.length;
+    } else if (e.key === 'ArrowUp' && flatOrdered.length > 0) {
       e.preventDefault();
-      activeIndex = (activeIndex - 1 + filtered.length) % filtered.length;
-    } else if (e.key === 'Enter' && filtered[activeIndex]) {
+      activeIndex = (activeIndex - 1 + flatOrdered.length) % flatOrdered.length;
+    } else if (e.key === 'Enter' && !searching && flatOrdered[activeIndex]) {
       e.preventDefault();
-      onSelect(filtered[activeIndex]);
+      onSelect(flatOrdered[activeIndex]);
       onClose();
     }
   }
 
   onMount(() => {
-    if (!inlinePreview) inputEl?.focus();
+    if (inlinePreview) return;
+    const previousFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const modifiedSiblings: HTMLElement[] = [];
+    if (backdropEl?.parentElement) {
+      for (const sibling of backdropEl.parentElement.children) {
+        if (
+          sibling instanceof HTMLElement &&
+          sibling !== backdropEl &&
+          !sibling.classList.contains('k-toast-host') &&
+          !sibling.inert
+        ) {
+          sibling.inert = true;
+          modifiedSiblings.push(sibling);
+        }
+      }
+    }
+    inputEl?.focus();
+    return () => {
+      for (const sibling of modifiedSiblings) {
+        sibling.inert = false;
+      }
+      if (previousFocused && document.contains(previousFocused)) {
+        previousFocused.focus();
+      }
+    };
   });
 </script>
 
 {#snippet panelContent()}
   <div
+    bind:this={dialogEl}
     class="gs-dialog"
     role="dialog"
     aria-modal="true"
@@ -174,8 +247,8 @@
     onkeydown={handleKeydown}
   >
     <div class="gs-header">
-      <h2 class="gs-title">Tìm kiếm</h2>
-      <button type="button" class="gs-close" aria-label="Đóng" data-action-id="POP-01.close" onclick={onClose}>
+      <h2 class="gs-title">{isEn ? 'Search' : 'Tìm kiếm'}</h2>
+      <button type="button" class="gs-close" aria-label={isEn ? 'Close' : 'Đóng'} data-action-id="POP-01.close" onclick={onClose}>
         <Icon name="x" size={16} />
       </button>
     </div>
@@ -186,7 +259,7 @@
         bind:this={inputEl}
         type="search"
         class="gs-input"
-        placeholder="Tìm trong kiến thức…"
+        placeholder={isEn ? 'Search your knowledge…' : 'Tìm trong kiến thức…'}
         bind:value={query}
         data-action-id="POP-01.search"
       />
@@ -194,9 +267,9 @@
         <button
           type="button"
           class="gs-clear"
-          aria-label="Xóa từ khóa"
+          aria-label={isEn ? 'Clear search' : 'Xóa từ khóa'}
           data-action-id="POP-01.clear-search"
-          onclick={() => (query = '')}
+          onclick={() => { query = ''; inputEl?.focus(); }}
         >
           <Icon name="x" size={14} />
         </button>
@@ -204,17 +277,25 @@
     </div>
 
     <div class="gs-body">
-      {#if grouped.length === 0}
+      {#if searching}
         <div class="gs-empty">
-          <p>Không tìm thấy kết quả phù hợp cho “{query}”.</p>
-          <button type="button" class="gs-empty__btn" onclick={() => (query = '')}>Xóa từ khóa</button>
+          <p>{isEn ? 'Searching…' : 'Đang tìm kiếm…'}</p>
+        </div>
+      {:else if grouped.length === 0}
+        <div class="gs-empty">
+          {#if query.trim().length > 0}
+            <p>{isEn ? `No results matching “${query}”.` : `Không tìm thấy kết quả phù hợp cho “${query}”.`}</p>
+            <button type="button" class="gs-empty__btn" onclick={() => { query = ''; inputEl?.focus(); }}>{isEn ? 'Clear search' : 'Xóa từ khóa'}</button>
+          {:else}
+            <p>{isEn ? 'No searchable knowledge yet. Import documents or create a topic.' : 'Chưa có dữ liệu nào để tìm kiếm. Hãy nhập tài liệu hoặc tạo chủ đề mới.'}</p>
+          {/if}
         </div>
       {:else}
         {#each grouped as group (group.name)}
           <div class="gs-group">
-            <div class="gs-group__label">{group.name}</div>
+            <div class="gs-group__label">{groupHeading(group.name)}</div>
             {#each group.items as item (item.id)}
-              {@const flatIdx = filtered.findIndex((f) => f.id === item.id)}
+              {@const flatIdx = flatOrdered.findIndex((f) => f.id === item.id)}
               <button
                 type="button"
                 class="gs-row"
@@ -237,9 +318,9 @@
     </div>
 
     <div class="gs-footer">
-      <span>↑↓ Điều hướng</span>
-      <span>Enter Mở</span>
-      <span>Esc Đóng</span>
+      <span>{isEn ? '↑↓ Navigate' : '↑↓ Điều hướng'}</span>
+      <span>{isEn ? 'Enter Open' : 'Enter Mở'}</span>
+      <span>{isEn ? 'Esc Close' : 'Esc Đóng'}</span>
     </div>
   </div>
 {/snippet}
@@ -248,6 +329,7 @@
   {@render panelContent()}
 {:else}
   <div
+    bind:this={backdropEl}
     class="gs-backdrop"
     role="presentation"
     onmousedown={(e) => {
@@ -336,6 +418,11 @@
     color: var(--text);
     font-size: var(--text-body);
     outline: none;
+  }
+
+  .gs-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
   }
 
   .gs-body {

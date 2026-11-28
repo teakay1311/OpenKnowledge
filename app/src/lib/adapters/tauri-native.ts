@@ -1,3 +1,5 @@
+import { translateUi } from '../i18n';
+const nativeText = (text: string) => translateUi(text,typeof document !== 'undefined' && document.documentElement.lang === 'en' ? 'en' : 'vi');
 /** Native Tauri 2 bridge — safe fallback when running Vite dev or Playwright harness outside Tauri */
 
 declare global {
@@ -70,10 +72,10 @@ export async function openNativeImportPicker(): Promise<string[] | null> {
     const { open } = await import('@tauri-apps/plugin-dialog');
     const selected = await open({
       multiple: true,
-      title: 'Nhập tài liệu',
+      title: nativeText('Nhập tài liệu'),
       filters: [
         {
-          name: 'Tài liệu hỗ trợ',
+          name: nativeText('Tài liệu hỗ trợ'),
           extensions: ['pdf', 'docx', 'md', 'markdown', 'txt', 'json'],
         },
       ],
@@ -85,11 +87,32 @@ export async function openNativeImportPicker(): Promise<string[] | null> {
   }
 }
 
+export async function openNativeBackupPicker(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({
+      multiple: false,
+      title: nativeText('Chọn gói sao lưu để khôi phục'),
+      filters: [
+        {
+          name: nativeText('Gói sao lưu Knowledge'),
+          extensions: ['kbackup', 'knowledgebackup'],
+        },
+      ],
+    });
+    if (selected === null) return null;
+    return Array.isArray(selected) ? (selected[0] ?? null) : selected;
+  } catch {
+    return null;
+  }
+}
+
 export async function openNativeSavePicker(defaultPath: string, title: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   try {
     const { save } = await import('@tauri-apps/plugin-dialog');
-    return await save({ defaultPath, title });
+    return await save({ defaultPath, title: nativeText(title) });
   } catch {
     return null;
   }
@@ -99,7 +122,7 @@ export async function openNativeFolderPicker(title: string): Promise<string | nu
   if (!isTauriRuntime()) return null;
   try {
     const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({ directory: true, multiple: false, title });
+    const selected = await open({ directory: true, multiple: false, title: nativeText(title) });
     return typeof selected === 'string' ? selected : null;
   } catch {
     return null;
@@ -119,24 +142,24 @@ export async function listenNativeMenu(handler: (action: string) => void): Promi
   }
 }
 
-export async function broadcastSettingsSync(payload: Record<string, unknown>): Promise<void> {
-  if (!isTauriRuntime()) return;
+export async function broadcastSettingsSync(payload: Record<string, unknown>, generation?: string | null): Promise<void> {
+  if (!isTauriRuntime() || !generation) return;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('sync_settings_broadcast', { payload });
+    await invoke('sync_settings_broadcast', { payload, generation });
   } catch {
     // non-fatal in UI-only pass
   }
 }
 
 export async function listenSettingsSync(
-  handler: (payload: Record<string, unknown>) => void,
+  handler: (payload: Record<string, unknown>, generation: string) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   try {
     const { listen } = await import('@tauri-apps/api/event');
-    return await listen<Record<string, unknown>>('knowledge://settings-sync', (event) => {
-      handler(event.payload);
+    return await listen<{ values: Record<string, unknown>; generation: string }>('knowledge://settings-sync', (event) => {
+      handler(event.payload.values, event.payload.generation);
     });
   } catch {
     return () => {};

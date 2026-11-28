@@ -108,6 +108,33 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
     let mut coverage: Vec<CoverageEntry> = Vec::new();
     let mut issues: Vec<SynthesizedIssue> = Vec::new();
 
+    // Record heading blocks in CoverageLedger so every extracted block is accounted for
+    for b in &doc.blocks {
+        if b.kind == BlockKind::Heading {
+            if let Some(ref reason) = b.unresolved_reason {
+                coverage.push(CoverageEntry {
+                    block_id: b.id.clone(),
+                    status: CoverageStatus::Unresolved,
+                    entity_ids: vec![],
+                    reason: Some(reason.clone()),
+                });
+                issues.push(SynthesizedIssue {
+                    kind: "source".into(),
+                    reason_code: reason.clone(),
+                    title: format!("Tiêu đề trích xuất chưa rõ ({})", b.id),
+                    detail: "Tiêu đề từ nguồn scan có độ tin cậy OCR thấp. Giữ nguyên trang nguồn để kiểm tra.".into(),
+                });
+            } else {
+                coverage.push(CoverageEntry {
+                    block_id: b.id.clone(),
+                    status: CoverageStatus::Represented,
+                    entity_ids: vec![],
+                    reason: Some("section_heading".into()),
+                });
+            }
+        }
+    }
+
     // Partition blocks into chapters (H1/H2 or single default chapter) and lessons
     let sections = group_blocks_into_sections(&doc.blocks, &clean_title);
 
@@ -116,6 +143,7 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
         let mut lessons: Vec<SynthesizedLesson> = Vec::new();
         let mut chapter_key_points: Vec<SummaryKeyPoint> = Vec::new();
         let mut term_pairs: Vec<(String, String, Id, String, SourceLocator)> = Vec::new();
+        let questions_before_ch = questions.len();
 
         for (les_idx, les_sec) in sec.lessons.into_iter().enumerate() {
             let les_id = Uuid::new_v4().to_string();
@@ -280,7 +308,7 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                                             id: Uuid::new_v4().to_string(),
                                             chapter_id: ch_id.clone(),
                                             lesson_id: Some(les_id.clone()),
-                                            title: format!("Điền từ: {}", term),
+                                            title: format!("Điền từ: {}", les_sec.title),
                                             payload: q4,
                                             ku_ids: vec![ku_id.clone()],
                                             origin: NodeOrigin::Source,
@@ -303,7 +331,7 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                                             id: Uuid::new_v4().to_string(),
                                             chapter_id: ch_id.clone(),
                                             lesson_id: Some(les_id.clone()),
-                                            title: format!("Điền khuyết: {}", term),
+                                            title: format!("Điền khuyết: {}", les_sec.title),
                                             payload: f3,
                                             ku_ids: vec![ku_id.clone()],
                                             origin: NodeOrigin::Source,
@@ -417,9 +445,11 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                     dependency_refs: vec![ku.clone()],
                 })
                 .collect();
-            let ku_ids: Vec<Id> = distinct_pairs.iter().map(|x| x.2.clone()).collect();
+            for group in crate::domain::compilers::partition_matching_pairs(&pairs) {
+            let group_ku: Vec<Id> = group.iter().flat_map(|p|p.dependency_refs.clone()).collect();
+            let first = distinct_pairs.iter().find(|p|group_ku.contains(&p.2)).unwrap();
             let g1 = TemplatePayload::GT01 {
-                pairs,
+                pairs: group,
                 note: Some(sec.title.clone()),
             };
             if validate_template_payload(&g1).valid {
@@ -429,13 +459,14 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                     lesson_id: None,
                     title: format!("Ghép cặp: {}", sec.title),
                     payload: g1,
-                    ku_ids: ku_ids.clone(),
+                    ku_ids: group_ku,
                     origin: NodeOrigin::Source,
-                    source_block_id: distinct_pairs[0].3.clone(),
-                    locator: distinct_pairs[0].4.clone(),
+                    source_block_id: first.3.clone(),
+                    locator: first.4.clone(),
                 });
             }
 
+            }
             // Build grounded Q-T01 MCQ using ONLY other verified chapter definitions as distractors
             for (i, (term, def, ku, bid, loc)) in distinct_pairs.iter().enumerate() {
                 let mut opts = vec![QaOption {
@@ -516,7 +547,7 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                     id: Uuid::new_v4().to_string(),
                     chapter_id: ch_id.clone(),
                     lesson_id: None,
-                    title: format!("Hoàn thiện: {}", first_term),
+                    title: format!("Hoàn thiện: {}", sec.title),
                     payload: g4,
                     ku_ids: vec![first_ku.clone()],
                     origin: NodeOrigin::Source,
@@ -526,8 +557,8 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
             }
         }
 
-        // Also add grounded Q-T02 True/False from chapter key points if no Q&A yet
-        if questions.is_empty() && !chapter_key_points.is_empty() {
+        // Also add grounded Q-T02 True/False from chapter key points if this chapter has no Q&A yet
+        if questions.len() == questions_before_ch && !chapter_key_points.is_empty() {
             let kp = &chapter_key_points[0];
             if let Some(first_les) = lessons.first() {
                 if let Some(first_ku) = first_les.kus.first() {
@@ -567,13 +598,26 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                 key_points: chapter_key_points,
                 application_note: None,
             };
+            let validated_summary = if validate_template_payload(&summary_payload).valid {
+                summary_payload
+            } else {
+                TemplatePayload::ST08 {
+                    title: format!("Tổng kết chương {}", ch_idx + 1),
+                    key_points: vec![SummaryKeyPoint {
+                        id: Some("kp-1".into()),
+                        text: format!("Hoàn thành nội dung chương {}.", ch_idx + 1),
+                        dependency_refs: vec![],
+                    }],
+                    application_note: None,
+                }
+            };
             chapters.push(SynthesizedChapter {
                 id: ch_id,
                 order: ch_idx as i64,
                 title: sec.title,
                 lessons,
                 summary_id: Uuid::new_v4().to_string(),
-                summary_payload,
+                summary_payload: validated_summary,
             });
         }
     }
@@ -679,14 +723,6 @@ fn first_sentence(text: &str) -> String {
     let line = text.lines().next().unwrap_or(text).trim();
     if let Some(pos) = line.find(". ") {
         line[..=pos].to_string()
-    } else if line.len() > 180 {
-        let cut = line
-            .char_indices()
-            .take_while(|(i, _)| *i < 177)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(line.len());
-        format!("{}…", &line[..cut])
     } else {
         line.to_string()
     }

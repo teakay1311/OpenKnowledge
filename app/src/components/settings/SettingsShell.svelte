@@ -1,12 +1,15 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Icon from '../primitives/Icon.svelte';
+  import { getMessages } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
 
   export type SettingsGroup = 'general' | 'ai' | 'data';
 
   interface Props {
     activeGroup: SettingsGroup;
     compact?: boolean;
+    saveStatus?: 'idle' | 'saving' | 'saved' | 'error';
     saveStatusLabel?: string;
     onSelectGroup?: (group: SettingsGroup) => void;
     children?: Snippet;
@@ -15,21 +18,31 @@
   let {
     activeGroup,
     compact = false,
-    saveStatusLabel = 'Đã lưu cài đặt',
+    saveStatus = 'saved',
+    saveStatusLabel,
     onSelectGroup,
     children,
   }: Props = $props();
 
-  const navItems: { id: SettingsGroup; label: string; icon: 'sliders' | 'sparkles' | 'database' }[] = [
-    { id: 'general', label: 'Chung', icon: 'sliders' },
-    { id: 'ai', label: 'AI Offline', icon: 'sparkles' },
-    { id: 'data', label: 'Dữ liệu', icon: 'database' },
-  ];
+  const m = $derived(getMessages(settingsStore.values['appearance.locale']));
+  const isSaveError = $derived(saveStatus === 'error' || saveStatusLabel === m.common.saveError);
+  const resolvedSaveLabel = $derived(
+    saveStatus === 'error'
+      ? m.common.saveError
+      : saveStatus === 'saving'
+        ? m.common.saving
+        : (saveStatusLabel ?? m.common.savedSettings),
+  );
+  const navItems = $derived<{ id: SettingsGroup; label: string; icon: 'sliders' | 'sparkles' | 'database' }[]>([
+    { id: 'general', label: m.settings.groups.general, icon: 'sliders' },
+    { id: 'ai', label: m.settings.groups.ai, icon: 'sparkles' },
+    { id: 'data', label: m.settings.groups.data, icon: 'database' },
+  ]);
 </script>
 
 <div class="settings-shell" class:settings-shell--compact={compact} data-testid="settings-shell">
   {#if compact}
-    <nav class="settings-shell__topnav" aria-label="Nhóm cài đặt">
+    <nav class="settings-shell__topnav" aria-label={m.settings.title}>
       {#each navItems as item}
         <button
           type="button"
@@ -44,7 +57,7 @@
     </nav>
   {:else}
     <aside class="settings-shell__sidebar" aria-label="Nhóm cài đặt">
-      <div class="settings-shell__title">Cài đặt</div>
+      <div class="settings-shell__title">{m.settings.title}</div>
       <nav class="settings-shell__nav">
         {#each navItems as item}
           <button
@@ -69,9 +82,14 @@
       </div>
     </div>
 
-    <footer class="settings-shell__footer" role="status" aria-live="polite">
-      <Icon name="check" size={14} />
-      <span>{saveStatusLabel}</span>
+    <footer
+      class="settings-shell__footer"
+      class:settings-shell__footer--error={isSaveError}
+      role="status"
+      aria-live="polite"
+    >
+      <Icon name={isSaveError ? 'alert-circle' : 'check'} size={14} />
+      <span>{resolvedSaveLabel}</span>
     </footer>
   </div>
 </div>
@@ -80,7 +98,8 @@
   .settings-shell {
     display: flex;
     width: 100%;
-    height: 100vh;
+    height: 100%;
+    min-height: 0;
     overflow: hidden;
     background: var(--bg);
     color: var(--text);
@@ -204,5 +223,9 @@
     gap: 6px;
     font-size: 13px;
     color: var(--success);
+  }
+
+  .settings-shell__footer--error {
+    color: var(--error);
   }
 </style>

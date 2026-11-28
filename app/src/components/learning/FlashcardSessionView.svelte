@@ -11,12 +11,17 @@
     currentIndex?: number;
     totalCount?: number;
     flipped?: boolean;
+    busy?: boolean;
+    canUndo?: boolean;
     compact?: boolean;
+    showIntervals?: boolean;
     progressOpen?: boolean;
     isRealSession?: boolean;
     reviewedCount?: number;
     againCount?: number;
     skippedCount?: number;
+    waitingOnly?: boolean;
+    waitingUntilLabel?: string;
     onFlip?: () => void;
     onRate?: (rating: 'again' | 'hard' | 'good' | 'easy') => void;
     onUndo?: () => void;
@@ -33,12 +38,17 @@
     currentIndex = 0,
     totalCount = 24,
     flipped = false,
+    busy = false,
+    canUndo = true,
     compact = false,
+    showIntervals = true,
     progressOpen = false,
     isRealSession = false,
     reviewedCount = 8,
     againCount = 2,
     skippedCount = 1,
+    waitingOnly = false,
+    waitingUntilLabel = '',
     onFlip,
     onRate,
     onUndo,
@@ -69,10 +79,25 @@
     </button>
   </header>
 
-  {#if activeCard}
+  {#if waitingOnly}
+    <div class="k-card fc-waiting" data-testid="flashcard-waiting-view">
+      <div class="fc-waiting__title">Đang chờ lặp lại thẻ ngắn hạn</div>
+      <p class="t-body-sm t-text-muted">
+        {waitingUntilLabel
+          ? `Các thẻ vừa chọn “Quên” hoặc “Khó” sẽ mở lại vào khoảng ${waitingUntilLabel}.`
+          : 'Các thẻ còn lại trong phiên đang trong khoảng chờ ngắn hạn trước khi lặp lại.'}
+      </p>
+      <div class="fc-waiting__actions">
+        <Button variant="secondary" onclick={onPause}>Tạm dừng phiên</Button>
+        <Button variant="primary" onclick={onFinish}>Kết thúc phiên</Button>
+      </div>
+    </div>
+  {:else if activeCard}
     <FlashcardTemplateRenderer
       card={activeCard}
       {flipped}
+      {busy}
+      {showIntervals}
       ratingColumns={compact ? 2 : 4}
       onFlip={() => onFlip?.()}
       {onRate}
@@ -81,14 +106,14 @@
 
   <footer class="fc-session__footer">
     <div class="fc-session__footer-group">
-      <Button variant="ghost" size="sm" onclick={onUndo}>
+      <Button variant="ghost" size="sm" disabled={!canUndo || busy} onclick={onUndo}>
         <Icon name="rotate-ccw" size={14} />
         Hoàn tác
       </Button>
-      <Button variant="ghost" size="sm" onclick={onSkip}>Bỏ qua</Button>
+      <Button variant="ghost" size="sm" disabled={waitingOnly || !activeCard || busy} onclick={onSkip}>Bỏ qua</Button>
     </div>
     <div class="fc-session__footer-group">
-      <Button variant="ghost" size="sm" onclick={onOpenSource}>Xem nguồn</Button>
+      <Button variant="ghost" size="sm" disabled={waitingOnly || !activeCard} onclick={onOpenSource}>Xem nguồn</Button>
       <Button variant="ghost" size="sm" onclick={onPause}>Tạm dừng</Button>
     </div>
   </footer>
@@ -229,5 +254,27 @@
     justify-content: flex-end;
     gap: 8px;
     padding-top: 8px;
+  }
+
+  .fc-waiting {
+    padding: 32px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+  }
+
+  .fc-waiting__title {
+    font-size: var(--text-section-title);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .fc-waiting__actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 6px;
   }
 </style>

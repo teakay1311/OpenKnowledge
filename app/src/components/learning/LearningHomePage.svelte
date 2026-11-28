@@ -2,9 +2,12 @@
   import type { TopicItem } from '../../lib/types/domain';
   import Icon from '../primitives/Icon.svelte';
   import Button from '../primitives/Button.svelte';
+  import { getMessages } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
 
   interface Props {
     topic: TopicItem;
+    activeChapterIndex?: number;
     compact?: boolean;
     dueCount?: number;
     dueTopicCount?: number;
@@ -18,6 +21,7 @@
 
   let {
     topic,
+    activeChapterIndex = 0,
     compact = false,
     dueCount = 24,
     dueTopicCount = 3,
@@ -29,11 +33,12 @@
     onOpenTotalReview,
   }: Props = $props();
 
+  const m = $derived(getMessages(settingsStore.values['appearance.locale']));
   const totalLessons = $derived(topic.chapters.reduce((acc, ch) => acc + ch.lessons.length, 0) || topic.validLessons);
   const doneLessons = $derived(
     topic.chapters.reduce((acc, ch) => acc + ch.lessons.filter((l) => l.completed).length, 0) || topic.completedLessons,
   );
-  const activeChapter = $derived(topic.chapters[0]);
+  const activeChapter = $derived(topic.chapters[activeChapterIndex] ?? topic.chapters[0]);
   const activeLesson = $derived(activeChapter?.lessons.find((l) => !l.completed) ?? activeChapter?.lessons[0]);
 
   function chapterStatusLabel(ch: TopicItem['chapters'][number]): string {
@@ -53,24 +58,24 @@
 <div class="learn-home" class:learn-home--compact={compact} data-testid="learning-home-page">
   <header class="learn-home__intro">
     <div>
-      <h1 class="t-page-title">Không gian học tập</h1>
-      <p class="t-body-sm t-text-muted">Học từng bước, ghi nhớ và củng cố kiến thức.</p>
+      <h1 class="t-page-title">{m.learning.heading}</h1>
+      <p class="t-body-sm t-text-muted">{m.learning.subtitle}</p>
     </div>
     <div class="learn-home__intro-actions">
       <Button variant="ghost" size="sm" onclick={onOpenProgress}>
         <Icon name="layers" size={14} />
-        Xem tiến độ
+        {m.learning.viewProgress}
       </Button>
     </div>
   </header>
 
   <div class="learn-home__topic-bar">
     <div class="learn-home__topic-meta">
-      <span class="t-eyebrow">CHỦ ĐỀ ĐANG HỌC</span>
+      <span class="t-eyebrow">{m.learning.currentTopicLabel}</span>
       <span class="learn-home__topic-name">{topic.title}</span>
     </div>
     <Button variant="secondary" size="sm" onclick={onChangeTopic}>
-      Đổi chủ đề
+      {m.learning.changeTopic}
       <Icon name="chevron-down" size={14} />
     </Button>
   </div>
@@ -83,7 +88,7 @@
       </h2>
       <p class="t-body-sm t-text-muted">
         {activeLesson
-          ? `${activeLesson.title} · Slide ${activeLesson.currentSlideIndex ?? 2}/${activeLesson.slideCount}`
+          ? `${activeLesson.title} · Slide ${activeLesson.slideCount > 0 ? (activeLesson.currentSlideIndex ?? 1) : 0}/${activeLesson.slideCount}`
           : 'Bắt đầu bài học đầu tiên'}
       </p>
       <div class="learn-home__card-actions">

@@ -116,8 +116,18 @@ pub fn extract_file(
     format: DocumentFormat,
     pdf_password: Option<&str>,
 ) -> Result<ExtractedDocument, DomainError> {
+    extract_file_cancellable(path, display_name, format, pdf_password, None)
+}
+
+pub fn extract_file_cancellable(
+    path: &Path,
+    display_name: &str,
+    format: DocumentFormat,
+    pdf_password: Option<&str>,
+    cancel_flag: Option<&std::sync::atomic::AtomicI32>,
+) -> Result<ExtractedDocument, DomainError> {
     match format {
-        DocumentFormat::Pdf => pdf_vision::extract_pdf(path, display_name, pdf_password, true, 200.0),
+        DocumentFormat::Pdf => pdf_vision::extract_pdf_cancellable(path, display_name, pdf_password, true, 200.0, cancel_flag),
         DocumentFormat::Docx => docx::extract_docx(path, display_name),
         DocumentFormat::Markdown => markdown::extract_markdown(path, display_name),
         DocumentFormat::Text => text::extract_text(path, display_name),

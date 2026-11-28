@@ -1,6 +1,7 @@
+import { getDatabaseGenerationId, IpcCallError } from '../ipc/client';
 import type { ReadingScale, SidebarPref, UiScale } from './layout';
 import { isTauriRuntime } from '../adapters/tauri-native';
-import { ipcCommands } from '../ipc/commands';
+import { ipcCommands, type SettingsSnapshot } from '../ipc/commands';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type Locale = 'vi' | 'en';
@@ -116,28 +117,116 @@ function createSettingsStore() {
     root.style.setProperty('--reading-scale', String(state['appearance.reading_scale'] / 100));
   }
 
-  function applyRemoteSnapshot(snapshot: Record<string, unknown>) {
-    for (const [key, val] of Object.entries(snapshot)) {
-      if (key in state) {
-        (state as unknown as Record<string, unknown>)[key] = val;
-      }
+  let generationEpoch = 0;
+  let snapshotRevision = -1;
+  let updateSeq = 0;
+  let resetsPending = 0;
+  let resetBarrier = Promise.resolve();
+  const keyUpdateSeq = new Map<keyof AppSettings, number>();
+  const keyWrites = new Map<keyof AppSettings, Promise<void>>();
+  const persistedSnapshot: Record<string, unknown> = { ...DEFAULT_SETTINGS };
+
+  function isCurrent(epoch: number, generation: string | null): boolean {
+    return epoch === generationEpoch && generation === getDatabaseGenerationId();
+  }
+
+  function applySnapshot(snapshot: SettingsSnapshot) {
+    if (snapshot.data_revision < snapshotRevision) return;
+    snapshotRevision = snapshot.data_revision;
+    const values = state as unknown as Record<string, unknown>;
+    for (const [key, value] of Object.entries(snapshot.values)) {
+      if (!Object.hasOwn(DEFAULT_SETTINGS, key)) continue;
+      persistedSnapshot[key] = value;
+      if (!keyUpdateSeq.has(key as keyof AppSettings)) values[key] = value;
     }
-    saveStatus = 'saved';
     applyDocumentAttributes();
+  }
+
+  function resetAfterGenerationChange() {
+    generationEpoch += 1;
+    snapshotRevision = -1;
+    keyUpdateSeq.clear();
+    keyWrites.clear();
+    resetsPending = 0;
+    resetBarrier = Promise.resolve();
+    Object.assign(persistedSnapshot, DEFAULT_SETTINGS);
+    undoScaleContext = null;
+    saveStatus = 'idle';
+    void hydrateFromBackend();
   }
 
   async function hydrateFromBackend(): Promise<void> {
     if (!isTauriRuntime()) return;
+    const epoch = generationEpoch;
+    const generation = getDatabaseGenerationId();
     try {
-      const snap = await ipcCommands.getSettingsSnapshot();
-      applyRemoteSnapshot(snap);
+      const snapshot = await ipcCommands.getSettingsSnapshot();
+      if (isCurrent(epoch, generation)) applySnapshot(snapshot);
     } catch {
-      // keep defaults if unavailable
+      // Keep current values if the backend is unavailable.
     }
   }
 
-  function update<K extends keyof AppSettings>(key: K, value: AppSettings[K], persist = true) {
-    if (key === 'appearance.ui_scale' || key === 'appearance.reading_scale') {
+  function updateSaveStatus() {
+    if (saveStatus !== 'error') {
+      saveStatus = keyUpdateSeq.size > 0 || resetsPending > 0 ? 'saving' : 'saved';
+    }
+  }
+
+  function staleGenerationError(): IpcCallError {
+    return new IpcCallError({
+      code: 'STALE_GENERATION',
+      message_key: 'database_generation_changed',
+      retryable: false,
+    });
+  }
+
+  async function writeKey(key: keyof AppSettings, write: () => Promise<SettingsSnapshot>): Promise<void> {
+    const epoch = generationEpoch;
+    const generation = getDatabaseGenerationId();
+    const seq = ++updateSeq;
+    keyUpdateSeq.set(key, seq);
+    saveStatus = 'saving';
+    const request = Promise.all([resetBarrier, keyWrites.get(key)]).then(() => {
+      if (!isCurrent(epoch, generation)) throw staleGenerationError();
+      return write();
+    });
+    const settled = request.then(() => {}, () => {});
+    keyWrites.set(key, settled);
+
+    try {
+      const snapshot = await request;
+      if (isCurrent(epoch, generation)) applySnapshot(snapshot);
+    } catch (err) {
+      if (isCurrent(epoch, generation) && keyUpdateSeq.get(key) === seq) {
+        saveStatus = 'error';
+        void hydrateFromBackend();
+      }
+      throw err;
+    } finally {
+      if (isCurrent(epoch, generation)) {
+        if (keyWrites.get(key) === settled) keyWrites.delete(key);
+        if (keyUpdateSeq.get(key) === seq) {
+          keyUpdateSeq.delete(key);
+          (state as unknown as Record<string, unknown>)[key] = persistedSnapshot[key];
+          applyDocumentAttributes();
+          updateSaveStatus();
+        }
+      }
+    }
+  }
+
+  function saveShortcut(actionId: string, keys: string): Promise<void> {
+    return writeKey('shortcuts.overrides', () => ipcCommands.saveShortcut(actionId, keys));
+  }
+
+  function update<K extends keyof AppSettings>(
+    key: K,
+    value: AppSettings[K],
+    persist = true,
+    recordUndo = true,
+  ): Promise<boolean> {
+    if (recordUndo && (key === 'appearance.ui_scale' || key === 'appearance.reading_scale')) {
       if (!undoScaleContext || undoScaleContext.field !== key) {
         undoScaleContext = {
           field: key,
@@ -148,19 +237,14 @@ function createSettingsStore() {
     state[key] = value;
     applyDocumentAttributes();
     if (persist && isTauriRuntime()) {
-      saveStatus = 'saving';
-      void ipcCommands
-        .updateSettings({ [key]: value })
-        .then((full) => {
-          applyRemoteSnapshot(full);
-          saveStatus = 'saved';
-        })
-        .catch(() => {
-          saveStatus = 'error';
-        });
-    } else {
-      saveStatus = 'saved';
+      return writeKey(key, () => ipcCommands.updateSettings({ [key]: value })).then(
+        () => true,
+        () => false,
+      );
     }
+    persistedSnapshot[key] = value;
+    saveStatus = 'saved';
+    return Promise.resolve(true);
   }
 
   function restoreScaleUndo() {
@@ -168,9 +252,9 @@ function createSettingsStore() {
     const { field, previousValue } = undoScaleContext;
     undoScaleContext = null;
     if (field === 'appearance.ui_scale') {
-      update('appearance.ui_scale', previousValue as UiScale);
+      void update('appearance.ui_scale', previousValue as UiScale, true, false);
     } else {
-      update('appearance.reading_scale', previousValue as ReadingScale);
+      void update('appearance.reading_scale', previousValue as ReadingScale, true, false);
     }
   }
 
@@ -180,19 +264,34 @@ function createSettingsStore() {
 
   async function resetAll(persist = true): Promise<void> {
     if (persist && isTauriRuntime()) {
+      const epoch = generationEpoch;
+      const generation = getDatabaseGenerationId();
+      resetsPending += 1;
       saveStatus = 'saving';
+      const pending = Promise.all([resetBarrier, ...keyWrites.values()]).then(async () => {
+        if (!isCurrent(epoch, generation)) throw staleGenerationError();
+        const snapshot = await ipcCommands.resetSettings();
+        if (isCurrent(epoch, generation)) {
+          undoScaleContext = null;
+          applySnapshot(snapshot);
+        }
+      });
+      resetBarrier = pending.then(() => {}, () => {});
       try {
-        const full = await ipcCommands.resetSettings();
-        undoScaleContext = null;
-        applyRemoteSnapshot(full);
-        saveStatus = 'saved';
-        return;
+        await pending;
       } catch (err) {
-        saveStatus = 'error';
+        if (isCurrent(epoch, generation)) saveStatus = 'error';
         throw err;
+      } finally {
+        if (isCurrent(epoch, generation)) {
+          resetsPending -= 1;
+          updateSaveStatus();
+        }
       }
+      return;
     }
     state = { ...DEFAULT_SETTINGS, 'shortcuts.overrides': {} };
+    Object.assign(persistedSnapshot, { ...DEFAULT_SETTINGS, 'shortcuts.overrides': {} });
     undoScaleContext = null;
     applyDocumentAttributes();
     saveStatus = 'saved';
@@ -248,8 +347,9 @@ function createSettingsStore() {
     get undoScaleContext() {
       return undoScaleContext;
     },
-    applyRemoteSnapshot,
+    saveShortcut,
     hydrateFromBackend,
+    resetAfterGenerationChange,
     update,
     restoreScaleUndo,
     clearScaleUndo,

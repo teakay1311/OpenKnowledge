@@ -3,6 +3,7 @@ use crate::domain::types::{
     TokenReusePolicy,
 };
 use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationFinding {
@@ -45,6 +46,25 @@ impl ValidationReport {
 
 fn non_empty(s: &str) -> bool {
     !s.trim().is_empty()
+}
+
+fn norm_text_key(s: &str) -> String {
+    s.trim().nfc().collect::<String>().to_lowercase()
+}
+
+pub fn has_malformed_blank_placeholder(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{blank:") {
+        let after = &rest[start + 8..];
+        let Some(end) = after.find("}}") else {
+            return true;
+        };
+        if after[..end].trim().is_empty() {
+            return true;
+        }
+        rest = &after[end + 2..];
+    }
+    false
 }
 
 /// Extract ordered `{{blank:<id>}}` placeholder IDs from text.
@@ -117,7 +137,7 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                 if !non_empty(&it.id) || !ids.insert(it.id.clone()) {
                     rep.push("CONTENT_INVALID", "items", "S-T03 item IDs must be unique");
                 }
-                if !non_empty(&it.text) || !texts.insert(it.text.trim().to_lowercase()) {
+                if !non_empty(&it.text) || !texts.insert(norm_text_key(&it.text)) {
                     rep.push(
                         "CONTENT_INVALID",
                         "items",
@@ -270,6 +290,9 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
             ..
         } => {
             let placeholders = extract_blank_placeholders(text);
+            if has_malformed_blank_placeholder(text) {
+                rep.push("INVALID_ANSWER", "text", "F-T03 contains malformed blank placeholder");
+            }
             if placeholders.is_empty() || blanks.is_empty() {
                 rep.push(
                     "INVALID_ANSWER",
@@ -334,7 +357,7 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                 if !non_empty(&opt.id) || !ids.insert(opt.id.clone()) {
                     rep.push("INVALID_ANSWER", "options", "Q-T01 option IDs must be unique");
                 }
-                if !non_empty(&opt.text) || !texts.insert(opt.text.trim().to_lowercase()) {
+                if !non_empty(&opt.text) || !texts.insert(norm_text_key(&opt.text)) {
                     rep.push(
                         "INVALID_ANSWER",
                         "options",
@@ -392,8 +415,17 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                 );
             }
             let ph = extract_blank_placeholders(text);
+            if has_malformed_blank_placeholder(text) {
+                rep.push("INVALID_ANSWER", "text", "Q-T04 contains malformed blank placeholder");
+            }
             if ph.is_empty() || blanks.is_empty() {
                 rep.push("INVALID_ANSWER", "blanks", "Q-T04 requires at least 1 blank");
+            }
+            let mut seen_ph = HashSet::new();
+            for p in &ph {
+                if !seen_ph.insert(p.clone()) {
+                    rep.push("INVALID_ANSWER", "text", "Q-T04 placeholder IDs must appear exactly once");
+                }
             }
             let b_ids: Vec<String> = blanks.iter().map(|b| b.id.clone()).collect();
             if b_ids != ph {
@@ -426,14 +458,14 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                 if !non_empty(&p.id) || !ids.insert(p.id.clone()) {
                     rep.push("INVALID_ANSWER", "pairs", "G-T01 pair IDs must be unique");
                 }
-                if !non_empty(&p.left) || !lefts.insert(p.left.trim().to_lowercase()) {
+                if !non_empty(&p.left) || !lefts.insert(norm_text_key(&p.left)) {
                     rep.push(
                         "INVALID_ANSWER",
                         "pairs",
                         "G-T01 left labels must be non-empty and unique",
                     );
                 }
-                if !non_empty(&p.right) || !rights.insert(p.right.trim().to_lowercase()) {
+                if !non_empty(&p.right) || !rights.insert(norm_text_key(&p.right)) {
                     rep.push(
                         "INVALID_ANSWER",
                         "pairs",
@@ -456,7 +488,7 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                 if !non_empty(&s.id) || !ids.insert(s.id.clone()) {
                     rep.push("INVALID_ANSWER", "ordered_steps", "G-T02 step IDs unique");
                 }
-                if !non_empty(&s.text) || !texts.insert(s.text.trim().to_lowercase()) {
+                if !non_empty(&s.text) || !texts.insert(norm_text_key(&s.text)) {
                     rep.push(
                         "INVALID_ANSWER",
                         "ordered_steps",
@@ -507,12 +539,21 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                 let bl = blanks.as_deref().unwrap_or(&[]);
                 let bank = word_bank.as_deref().unwrap_or(&[]);
                 let ph = extract_blank_placeholders(sent);
+                if has_malformed_blank_placeholder(sent) {
+                    rep.push("INVALID_ANSWER", "sentence", "G-T04 contains malformed blank placeholder");
+                }
                 if ph.is_empty() || bl.is_empty() || ph != bl {
                     rep.push(
                         "INVALID_ANSWER",
                         "blanks",
                         "G-T04 sentence blanks must match blanks array",
                     );
+                }
+                let mut seen_ph = HashSet::new();
+                for p in &ph {
+                    if !seen_ph.insert(p.clone()) {
+                        rep.push("INVALID_ANSWER", "sentence", "G-T04 placeholder IDs must appear exactly once");
+                    }
                 }
                 let mut token_ids = HashSet::new();
                 for t in bank {
@@ -528,6 +569,9 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
                     rep.push("INVALID_ANSWER", "mapping", "G-T04 mapping required");
                     return rep;
                 };
+                if map.len() != bl.len() {
+                    rep.push("INVALID_ANSWER", "mapping", "G-T04 mapping keys must match blanks count exactly");
+                }
                 let policy = reuse_policy.unwrap_or(TokenReusePolicy::SingleUse);
                 let mut used_tokens = HashSet::new();
                 for b in bl {
@@ -712,6 +756,20 @@ pub fn classify_payload_change(
             },
         ) if t1.trim() == t2.trim() && d1.trim() == d2.trim() => RevisionClass::Cosmetic,
         (
+            TemplatePayload::FT03 {
+                text: t1,
+                blanks: b1,
+                mapping: m1,
+                ..
+            },
+            TemplatePayload::FT03 {
+                text: t2,
+                blanks: b2,
+                mapping: m2,
+                ..
+            },
+        ) if t1.trim() == t2.trim() && b1 == b2 && m1 == m2 => RevisionClass::Cosmetic,
+        (
             TemplatePayload::QT01 {
                 question: q1,
                 options: o1,
@@ -725,6 +783,91 @@ pub fn classify_payload_change(
                 ..
             },
         ) if q1.trim() == q2.trim() && o1 == o2 && c1 == c2 => RevisionClass::Cosmetic,
+        (
+            TemplatePayload::QT02 {
+                statement: s1,
+                correct: c1,
+                ..
+            },
+            TemplatePayload::QT02 {
+                statement: s2,
+                correct: c2,
+                ..
+            },
+        ) if s1.trim() == s2.trim() && c1 == c2 => RevisionClass::Cosmetic,
+        (
+            TemplatePayload::QT03 {
+                question: q1,
+                reference_answer: r1,
+                criteria: cr1,
+                ..
+            },
+            TemplatePayload::QT03 {
+                question: q2,
+                reference_answer: r2,
+                criteria: cr2,
+                ..
+            },
+        ) if q1.trim() == q2.trim() && r1.trim() == r2.trim() && cr1 == cr2 => RevisionClass::Cosmetic,
+        (
+            TemplatePayload::QT04 {
+                text: t1,
+                blanks: b1,
+                normalization: n1,
+                ..
+            },
+            TemplatePayload::QT04 {
+                text: t2,
+                blanks: b2,
+                normalization: n2,
+                ..
+            },
+        ) if t1.trim() == t2.trim() && b1 == b2 && n1 == n2 => RevisionClass::Cosmetic,
+        (TemplatePayload::GT01 { pairs: p1, .. }, TemplatePayload::GT01 { pairs: p2, .. }) if p1 == p2 => {
+            RevisionClass::Cosmetic
+        }
+        (
+            TemplatePayload::GT02 { ordered_steps: s1, .. },
+            TemplatePayload::GT02 { ordered_steps: s2, .. },
+        ) if s1 == s2 => RevisionClass::Cosmetic,
+        (
+            TemplatePayload::GT03 {
+                question_ref: qr1,
+                question: q1,
+                options: o1,
+                correct_id: c1,
+                ..
+            },
+            TemplatePayload::GT03 {
+                question_ref: qr2,
+                question: q2,
+                options: o2,
+                correct_id: c2,
+                ..
+            },
+        ) if qr1 == qr2 && q1 == q2 && o1 == o2 && c1 == c2 => RevisionClass::Cosmetic,
+        (
+            TemplatePayload::GT04 {
+                cloze_ref: cr1,
+                sentence: s1,
+                blanks: b1,
+                word_bank: wb1,
+                mapping: m1,
+                reuse_policy: rp1,
+                ..
+            },
+            TemplatePayload::GT04 {
+                cloze_ref: cr2,
+                sentence: s2,
+                blanks: b2,
+                word_bank: wb2,
+                mapping: m2,
+                reuse_policy: rp2,
+                ..
+            },
+        ) if cr1 == cr2 && s1 == s2 && b1 == b2 && wb1 == wb2 && m1 == m2 && rp1 == rp2 => {
+            RevisionClass::Cosmetic
+        }
         _ => RevisionClass::Semantic,
     }
 }

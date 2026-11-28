@@ -1,15 +1,45 @@
 use crate::domain::types::{
-    canonical_json_sha256, normalize_entity_name, DomainError, EventEnvelope,
+    canonical_json_sha256, normalize_entity_name, normalize_search_key, AppLifecycleState, DomainError, EventEnvelope, TemplatePayload,
     CURRENT_SCHEMA_VERSION, SYSTEM_UNCLASSIFIED_FOLDER_ID, SYSTEM_UNCLASSIFIED_FOLDER_NAME,
 };
+use crate::infra::blob_store::BlobStore;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use fs2::FileExt;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
 use uuid::Uuid;
+
+pub const SOURCE_BLOB_IN_USE_PREDICATE: &str = "(
+    EXISTS (
+        SELECT 1 FROM document_versions dv
+        JOIN topic_documents td ON td.source_version_id = dv.id AND td.detached_at IS NULL
+        JOIN topics t ON t.id = td.topic_id AND t.deleted_at IS NULL
+        WHERE dv.blob_sha256 = sb.sha256
+    )
+    OR EXISTS (
+        SELECT 1 FROM document_versions dv
+        JOIN source_references sr ON sr.source_version_id = dv.id
+        JOIN content_revisions cr ON cr.id IN (
+            SELECT e.current_revision_id FROM entities e
+            JOIN topics t ON t.id = e.topic_id AND t.deleted_at IS NULL
+            WHERE e.deleted_at IS NULL AND e.current_revision_id IS NOT NULL
+        )
+        JOIN json_each(cr.source_ref_ids_json) je ON je.value = sr.id
+        WHERE dv.blob_sha256 = sb.sha256
+    )
+    OR EXISTS (
+        SELECT 1 FROM import_jobs ij
+        WHERE ij.staged_blob_sha256 = sb.sha256
+          AND ij.state NOT IN ('completed', 'partial', 'cancelled', 'skipped')
+          AND ij.hidden_receipt = 0
+    )
+)";
 
 const MIGRATION_0001: &str = include_str!("migrations/0001_init.sql");
 
@@ -19,6 +49,16 @@ pub struct RootPointer {
     pub database_generation_id: String,
     pub pointer_version: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_retirements: Vec<RootRetirement>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RootRetirement {
+    root: String,
+    trash: String,
+    device: u64,
+    inode: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -69,47 +109,102 @@ pub struct DbManager {
     base_dir: PathBuf,
     active_db_path: Mutex<PathBuf>,
     writer_lock: Arc<Mutex<Connection>>,
+    lifecycle: Arc<RwLock<AppLifecycleState>>,
+    _instance_lock: File,
 }
 
 impl DbManager {
     pub fn open_or_init(base_dir: &Path) -> Result<Self, DomainError> {
+        Self::open_or_init_with_lifecycle(base_dir, Arc::new(RwLock::new(AppLifecycleState::Ready)))
+    }
+
+    pub fn open_or_init_with_lifecycle(
+        base_dir: &Path,
+        lifecycle: Arc<RwLock<AppLifecycleState>>,
+    ) -> Result<Self, DomainError> {
         fs::create_dir_all(base_dir)
             .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
 
+        let lock_path = base_dir.join(".instance.lock");
+        let instance_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
+        instance_lock.try_lock_exclusive().map_err(|_| {
+            DomainError::new(
+                "INSTANCE_LOCKED",
+                "Một phiên bản Knowledge khác đang sử dụng thư mục dữ liệu này.",
+                false,
+            )
+        })?;
+
         let pointer_path = base_dir.join("root_pointer.json");
-        let pointer = if pointer_path.exists() {
-            let raw = fs::read_to_string(&pointer_path).map_err(|e| {
-                DomainError::new("RESTORE_RECOVERY_REQUIRED", e.to_string(), false)
-            })?;
-            serde_json::from_str::<RootPointer>(&raw).map_err(|e| {
-                DomainError::new("RESTORE_RECOVERY_REQUIRED", e.to_string(), false)
-            })?
-        } else {
-            let gen_id = Uuid::new_v4().to_string();
-            let root_name = "root-v1".to_string();
-            let ptr = RootPointer {
-                active_root: root_name,
-                database_generation_id: gen_id,
-                pointer_version: 1,
-                updated_at: Utc::now().timestamp_millis(),
-            };
-            write_root_pointer_atomic(&pointer_path, &ptr)?;
-            ptr
+        let (pointer, fresh) = match read_root_pointer(&pointer_path)? {
+            Some(pointer) => (pointer, false),
+            None => {
+                for entry in fs::read_dir(base_dir).map_err(recovery_required)? {
+                    let entry = entry.map_err(recovery_required)?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("root-") || name.starts_with("trash-")
+                        || (name.starts_with("root_pointer.") && name.ends_with(".tmp"))
+                        || name == "database"
+                        || name.starts_with("knowledge.sqlite")
+                    {
+                        return Err(recovery_required("missing pointer for existing data"));
+                    }
+                }
+                (RootPointer {
+                    active_root: "root-v1".into(),
+                    database_generation_id: Uuid::new_v4().to_string(),
+                    pointer_version: 1,
+                    updated_at: Utc::now().timestamp_millis(),
+                    pending_retirements: Vec::new(),
+                }, true)
+            }
         };
 
         let active_root_dir = base_dir.join(&pointer.active_root);
         let db_dir = active_root_dir.join("database");
-        fs::create_dir_all(&db_dir)
-            .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
         let db_path = db_dir.join("knowledge.sqlite");
-
-        let conn = open_configured_connection(&db_path)?;
+        let conn = if fresh {
+            fs::create_dir(&active_root_dir).map_err(recovery_required)?;
+            fs::create_dir(&db_dir).map_err(recovery_required)?;
+            open_configured_connection(&db_path)?
+        } else {
+            for path in [&active_root_dir, &db_dir] {
+                if !fs::symlink_metadata(path).map_err(recovery_required)?.is_dir() {
+                    return Err(recovery_required("invalid database directory"));
+                }
+            }
+            if !fs::symlink_metadata(&db_path).map_err(recovery_required)?.is_file() {
+                return Err(recovery_required("invalid database file"));
+            }
+            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(recovery_required)?;
+            let _ = conn.busy_timeout(Duration::from_millis(5000));
+            if read_meta(&conn).map_err(|e| recovery_required(e.message_key))?.generation_id
+                != pointer.database_generation_id
+            {
+                return Err(recovery_required("root pointer generation does not match database"));
+            }
+            configure_connection(&conn)?;
+            conn
+        };
         initialize_schema(&conn, &pointer.database_generation_id)?;
+        if fresh {
+            make_database_durable(&conn, &db_path)?;
+            write_root_pointer_atomic(&pointer_path, &pointer)?;
+        }
 
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             active_db_path: Mutex::new(db_path),
             writer_lock: Arc::new(Mutex::new(conn)),
+            lifecycle,
+            _instance_lock: instance_lock,
         })
     }
 
@@ -190,6 +285,28 @@ impl DbManager {
         let payload_val = serde_json::to_value(payload)
             .map_err(|e| DomainError::invalid_input("payload", &e.to_string()))?;
         let payload_hash = canonical_json_sha256(&payload_val);
+
+        let lifecycle_guard = self
+            .lifecycle
+            .read()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "lifecycle lock", true))?;
+        match *lifecycle_guard {
+            AppLifecycleState::Ready => {}
+            AppLifecycleState::Quiescing | AppLifecycleState::Maintenance => {
+                return Err(DomainError::new(
+                    "ACTIVE_JOB_CONFLICT",
+                    "application is in maintenance mode",
+                    true,
+                ));
+            }
+            _ => {
+                return Err(DomainError::new(
+                    "RESTORE_RECOVERY_REQUIRED",
+                    "application is not ready for writes",
+                    false,
+                ));
+            }
+        }
 
         let mut conn = self.lock_writer()?;
         let tx = conn
@@ -337,18 +454,62 @@ impl DbManager {
         new_root_name: &str,
         new_generation_id: &str,
     ) -> Result<DbMeta, DomainError> {
+        self.swap_active_root_with_init(new_root_name, new_generation_id, |_| Ok(()))
+    }
+
+    pub fn swap_active_root_with_init<F>(
+        &self,
+        new_root_name: &str,
+        new_generation_id: &str,
+        init_fn: F,
+    ) -> Result<DbMeta, DomainError>
+    where
+        F: FnOnce(&mut Connection) -> Result<(), DomainError>,
+    {
+        self.swap_active_root_with_hooks(new_root_name, new_generation_id, init_fn, || {})
+    }
+
+    pub fn swap_active_root_with_hooks<F, H>(
+        &self,
+        new_root_name: &str,
+        new_generation_id: &str,
+        init_fn: F,
+        after_swap_fn: H,
+    ) -> Result<DbMeta, DomainError>
+    where
+        F: FnOnce(&mut Connection) -> Result<(), DomainError>,
+        H: FnOnce(),
+    {
+        if !valid_directory_name(new_root_name, "root-") {
+            return Err(DomainError::invalid_input("new_root_name", "invalid root directory name"));
+        }
+        if new_generation_id.trim().is_empty() {
+            return Err(DomainError::invalid_input("new_generation_id", "generation id must not be empty"));
+        }
         let mut conn_guard = self.lock_writer()?;
-        let mut path_guard = self
-            .active_db_path
-            .lock()
+        let mut path_guard = self.active_db_path.lock()
             .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "db path lock poisoned", true))?;
+        let pointer_path = self.base_dir.join("root_pointer.json");
+        let mut pointer = read_root_pointer(&pointer_path)?
+            .ok_or_else(|| recovery_required("missing active root pointer"))?;
+        let old_root = self.base_dir.join(&pointer.active_root);
+        if new_root_name == pointer.active_root
+            || old_root.join("database/knowledge.sqlite") != *path_guard
+            || pointer.database_generation_id != read_meta(&conn_guard)?.generation_id
+        {
+            return Err(recovery_required("invalid active root for swap"));
+        }
+        let old_identity = fs::symlink_metadata(&old_root).map_err(recovery_required)?;
+        if !old_identity.is_dir() {
+            return Err(recovery_required("invalid active root directory"));
+        }
 
         let new_db_dir = self.base_dir.join(new_root_name).join("database");
         fs::create_dir_all(&new_db_dir)
             .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
         let new_db_path = new_db_dir.join("knowledge.sqlite");
 
-        let new_conn = open_configured_connection(&new_db_path)?;
+        let mut new_conn = open_configured_connection(&new_db_path)?;
         initialize_schema(&new_conn, new_generation_id)?;
         // Stamp new generation_id cleanly inside restored DB
         let now = Utc::now().timestamp_millis();
@@ -359,31 +520,75 @@ impl DbManager {
             )
             .map_err(|e| DomainError::new("RESTORE_INVALID", e.to_string(), false))?;
 
+        init_fn(&mut new_conn)?;
+
         verify_db_integrity(&new_conn)?;
-
-        let pointer_path = self.base_dir.join("root_pointer.json");
-        let prev_ver = fs::read_to_string(&pointer_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<RootPointer>(&s).ok())
-            .map(|p| p.pointer_version)
-            .unwrap_or(0);
-
-        let next_pointer = RootPointer {
-            active_root: new_root_name.to_string(),
-            database_generation_id: new_generation_id.to_string(),
-            pointer_version: prev_ver + 1,
-            updated_at: now,
-        };
-        write_root_pointer_atomic(&pointer_path, &next_pointer)?;
-
         let meta = read_meta(&new_conn)?;
+
+        make_database_durable(&new_conn, &new_db_path)?;
+        pointer.pending_retirements.push(RootRetirement {
+            root: pointer.active_root,
+            trash: format!("trash-{}", Uuid::new_v4()),
+            device: old_identity.dev(),
+            inode: old_identity.ino(),
+        });
+        pointer.active_root = new_root_name.to_string();
+        pointer.database_generation_id = new_generation_id.to_string();
+        pointer.pointer_version += 1;
+        pointer.updated_at = now;
+        write_root_pointer_atomic(&pointer_path, &pointer)?;
+
         *conn_guard = new_conn;
         *path_guard = new_db_path;
+        after_swap_fn();
         Ok(meta)
+    }
+
+    /// Retry only retirements recorded in the committed pointer. Unknown roots are preserved.
+    pub fn finish_root_retirements(&self) -> Result<(), DomainError> {
+        let conn = self.lock_writer()?;
+        let pointer_path = self.base_dir.join("root_pointer.json");
+        let mut pointer = read_root_pointer(&pointer_path)?
+            .ok_or_else(|| recovery_required("missing active root pointer"))?;
+        if pointer.database_generation_id != read_meta(&conn)?.generation_id
+            || self.base_dir.join(&pointer.active_root).join("database/knowledge.sqlite") != self.active_db_path()?
+        {
+            return Err(recovery_required("refusing retirement with an unverified active root"));
+        }
+        if pointer.pending_retirements.is_empty() {
+            return Ok(());
+        }
+        // Confirm the pointer and earlier rename are durable before making an irreversible change.
+        fs::File::open(&self.base_dir).and_then(|f| f.sync_all()).map_err(recovery_required)?;
+        let previous = pointer.pending_retirements.len();
+        pointer.pending_retirements.retain(|entry| {
+            if let Err(error) = retire_root(&self.base_dir, &pointer.active_root, entry) {
+                eprintln!("Knowledge deferred data-root retirement: {error}");
+                return true;
+            }
+            false
+        });
+        if pointer.pending_retirements.len() != previous {
+            write_root_pointer_atomic(&pointer_path, &pointer)?;
+        }
+        Ok(())
     }
 
     /// Create a consistent SQLite snapshot using the official Online Backup API (Spec F §11.4)
     pub fn backup_to_file(&self, dest_path: &Path) -> Result<DbMeta, DomainError> {
+        let (meta, _) = self.backup_to_file_with_lock(dest_path, |_, _| Ok(()))?;
+        Ok(meta)
+    }
+
+    /// Create a consistent SQLite snapshot and run `after_backup` while still holding `writer_lock`.
+    pub fn backup_to_file_with_lock<F, T>(
+        &self,
+        dest_path: &Path,
+        after_backup: F,
+    ) -> Result<(DbMeta, T), DomainError>
+    where
+        F: FnOnce(&Connection, &DbMeta) -> Result<T, DomainError>,
+    {
         let src_conn = self.lock_writer()?;
         let meta = read_meta(&src_conn)?;
         if let Some(parent) = dest_path.parent() {
@@ -400,21 +605,147 @@ impl DbManager {
                 .map_err(|e| DomainError::new("BACKUP_FAILED", e.to_string(), true))?;
         }
         verify_db_integrity(&dst_conn)?;
-        Ok(meta)
+        let extra = after_backup(&src_conn, &meta)?;
+        Ok((meta, extra))
     }
+
+    /// Safely garbage-collect `gc_pending` source blobs under `writer_lock` -> `blobs` lock order.
+    pub fn gc_pending_source_blobs(&self, blobs: &RwLock<BlobStore>) -> Result<usize, DomainError> {
+        let mut conn = self.lock_writer()?;
+        let query = format!(
+            "SELECT sb.sha256 FROM source_blobs sb
+             WHERE sb.state = 'gc_pending'
+               AND NOT {SOURCE_BLOB_IN_USE_PREDICATE}"
+        );
+        let candidates: Vec<String> = {
+            let mut st = conn
+                .prepare(&query)
+                .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+            rows
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let blob_guard = blobs
+            .read()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+        let mut removed = 0usize;
+        for sha in &candidates {
+            if blob_guard.gc_unpinned_orphan(sha)? == crate::infra::blob_store::GcOutcome::Pinned {
+                continue;
+            }
+            tx.execute(
+                "UPDATE document_versions SET blob_sha256 = NULL, is_missing = 1 WHERE blob_sha256 = ?1",
+                [sha],
+            )
+            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+            tx.execute("DELETE FROM source_blobs WHERE sha256 = ?1", [sha])
+                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+            removed += 1;
+        }
+        tx.commit()
+            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+        Ok(removed)
+    }
+}
+
+fn recovery_required(error: impl std::fmt::Display) -> DomainError {
+    DomainError::new("RESTORE_RECOVERY_REQUIRED", error.to_string(), false)
+}
+
+fn valid_directory_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    })
+}
+
+fn read_root_pointer(path: &Path) -> Result<Option<RootPointer>, DomainError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(recovery_required(e)),
+        Ok(meta) if !meta.is_file() => return Err(recovery_required("invalid root pointer file")),
+        Ok(_) => {}
+    }
+    let raw = fs::read_to_string(path).map_err(recovery_required)?;
+    let pointer: RootPointer = serde_json::from_str(&raw).map_err(recovery_required)?;
+    if !valid_directory_name(&pointer.active_root, "root-")
+        || pointer.database_generation_id.is_empty() || pointer.pointer_version < 1
+    {
+        return Err(recovery_required("invalid root pointer contents"));
+    }
+    Ok(Some(pointer))
+}
+
+fn retire_root(base: &Path, active: &str, entry: &RootRetirement) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, "unverified root retirement");
+    if entry.root == active || !valid_directory_name(&entry.root, "root-")
+        || !valid_directory_name(&entry.trash, "trash-")
+    {
+        return Err(invalid());
+    }
+    let matches = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && (m.dev(), m.ino()) == (entry.device, entry.inode) => Ok(true),
+        Ok(_) => Err(invalid()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let trash = base.join(&entry.trash);
+    if !matches(&trash)? {
+        let root = base.join(&entry.root);
+        if !matches(&root)? {
+            return Ok(());
+        }
+        fs::rename(root, &trash)?;
+        fs::File::open(base)?.sync_all()?;
+    }
+    fs::remove_dir_all(trash)?;
+    fs::File::open(base)?.sync_all()
+}
+
+fn make_database_durable(conn: &Connection, path: &Path) -> Result<(), DomainError> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
+    if busy != 0 {
+        return Err(DomainError::new("COMMIT_FAILED", "database checkpoint is busy", true));
+    }
+    let database_dir = path.parent().ok_or_else(|| recovery_required("invalid database path"))?;
+    let root = database_dir.parent().ok_or_else(|| recovery_required("invalid database root"))?;
+    let flush = || -> std::io::Result<()> {
+        fs::File::open(path)?.sync_all()?;
+        fs::File::open(database_dir)?.sync_all()?;
+        let sources = root.join("sources");
+        if sources.is_dir() {
+            fs::File::open(sources)?.sync_all()?;
+        }
+        fs::File::open(root)?.sync_all()
+    };
+    flush().map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))
 }
 
 pub fn open_configured_connection(db_path: &Path) -> Result<Connection, DomainError> {
     let conn = Connection::open(db_path)
         .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
+    configure_connection(&conn)?;
+    Ok(conn)
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), DomainError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
          PRAGMA busy_timeout = 5000;",
     )
-    .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
-    Ok(conn)
+    .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))
 }
 
 pub fn verify_db_integrity(conn: &Connection) -> Result<(), DomainError> {
@@ -434,8 +765,8 @@ pub fn verify_db_integrity(conn: &Connection) -> Result<(), DomainError> {
     let fk_violations: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| DomainError::new("RESTORE_INVALID", e.to_string(), false))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<Vec<String>, _>>()
+        .map_err(|e| DomainError::new("RESTORE_INVALID", e.to_string(), false))?;
     if !fk_violations.is_empty() {
         return Err(DomainError::new(
             "RESTORE_INVALID",
@@ -446,7 +777,121 @@ pub fn verify_db_integrity(conn: &Connection) -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Reconcile non-terminal import jobs and active foreground learning leases on startup or after restore.
+pub fn reconcile_interrupted_runtime_state(conn: &Connection, now: i64) -> Result<(), DomainError> {
+    conn.execute(
+        "UPDATE import_jobs
+         SET state = 'interrupted', updated_at = ?1
+         WHERE state IN ('queued', 'preparing', 'waiting_resource', 'extracting', 'ocr', 'analyzing', 'validating', 'committing', 'cancelling')",
+        params![now],
+    )
+    .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", format!("job reconciliation failed: {e}"), false))?;
+    conn.execute(
+        "UPDATE learning_sessions
+         SET status = 'paused', lease_id = NULL
+         WHERE status = 'active'",
+        [],
+    )
+    .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", format!("session reconciliation failed: {e}"), false))?;
+    conn.execute(
+        "UPDATE source_references SET availability = 'missing'
+         WHERE availability = 'available' AND source_version_id IN (
+             SELECT id FROM document_versions WHERE is_missing = 1
+         )",
+        [],
+    )
+    .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", format!("source reconciliation failed: {e}"), false))?;
+    reconcile_cloze_search_index(conn)
+}
+
+pub(crate) fn cloze_index_title<'a>(
+    title: &'a str,
+    payload: Option<&TemplatePayload>,
+    parent_title: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    let (prefix, fallback, answer) = match payload {
+        Some(TemplatePayload::QT04 { blanks, .. }) => (
+            "Điền từ:", "Luyện tập",
+            blanks.first().and_then(|blank| blank.accepted_answers.first()).map(String::as_str),
+        ),
+        Some(TemplatePayload::FT03 { blanks, .. }) => (
+            "Điền khuyết:", "Thẻ ghi nhớ", blanks.first().map(|blank| blank.answer.as_str()),
+        ),
+        Some(TemplatePayload::GT04 { mapping: Some(mapping), word_bank: Some(bank), .. }) => (
+            "Hoàn thiện:", "Trò chơi",
+            mapping.values().next()
+                .and_then(|id| bank.iter().find(|token| &token.id == id))
+                .map(|token| token.text.as_str()),
+        ),
+        _ => return title.into(),
+    };
+    // Older generated titles used the first blank's answer verbatim.
+    if title.strip_prefix(prefix).map(str::trim) != answer || answer.is_none() {
+        return title.into();
+    }
+    let parent = parent_title
+        .filter(|parent| !parent.trim().is_empty() && Some(parent.trim()) != answer)
+        .unwrap_or(fallback);
+    format!("{prefix} {parent}").into()
+}
+
+fn reconcile_cloze_search_index(conn: &Connection) -> Result<(), DomainError> {
+    let error = |e: rusqlite::Error| {
+        DomainError::new("STORAGE_UNAVAILABLE", format!("search reconciliation failed: {e}"), false)
+    };
+    let mut stmt = conn.prepare(
+        "SELECT f.rowid, f.title_raw, f.title_norm, cr.payload_json, parent.title
+         FROM search_fts f JOIN entities e ON e.id = f.entity_id
+         JOIN content_revisions cr ON cr.id = e.current_revision_id
+         LEFT JOIN entities p ON p.id = e.parent_id
+         LEFT JOIN content_revisions parent ON parent.id = p.current_revision_id
+         WHERE e.template_id IN ('Q-T04', 'F-T03', 'G-T04') AND e.deleted_at IS NULL
+           AND f.group_kind = 'practice'",
+    ).map_err(error)?;
+    let rows = stmt.query_map([], |row| Ok((
+        row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+        row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?,
+    ))).map_err(error)?.collect::<Result<Vec<_>, _>>().map_err(error)?;
+    drop(stmt);
+    let mut update = conn.prepare("UPDATE search_fts SET title_raw = ?1, title_norm = ?2 WHERE rowid = ?3")
+        .map_err(error)?;
+    for (id, old_title, old_norm, payload, parent) in rows {
+        let parsed = serde_json::from_str::<TemplatePayload>(&payload).ok();
+        let title = cloze_index_title(&old_title, parsed.as_ref(), parent.as_deref());
+        let normalized = normalize_search_key(&title);
+        if title != old_title || normalized != old_norm {
+            update.execute(params![title.as_ref(), normalized, id]).map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
 fn initialize_schema(conn: &Connection, generation_id: &str) -> Result<(), DomainError> {
+    // Deduplicate any legacy active review_events before creating the partial UNIQUE index
+    let has_review_events: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_events')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        == 1;
+    if has_review_events {
+        conn.execute(
+            "UPDATE review_events
+             SET undone_at = COALESCE(undone_at, committed_at)
+             WHERE undone_at IS NULL
+               AND rowid NOT IN (
+                 SELECT MAX(rowid)
+                 FROM review_events
+                 WHERE undone_at IS NULL
+                 GROUP BY card_id, session_id, occurrence_id
+               )",
+            [],
+        )
+        .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", format!("review_events dedup failed: {e}"), false))?;
+    }
+
     conn.execute_batch(MIGRATION_0001)
         .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", format!("migration failed: {e}"), false))?;
 
@@ -545,23 +990,27 @@ fn read_meta(conn: &Connection) -> Result<DbMeta, DomainError> {
 }
 
 fn write_root_pointer_atomic(path: &Path, ptr: &RootPointer) -> Result<(), DomainError> {
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(ptr)
-        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
-    fs::write(&tmp, &data)
-        .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
-    let file = fs::File::open(&tmp)
-        .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
-    let _ = file.sync_all();
-    drop(file);
-    fs::rename(&tmp, path)
-        .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
+    let tmp = path.with_file_name(format!("root_pointer.{}.tmp", Uuid::new_v4()));
+    let res: Result<(), DomainError> = (|| {
+        let data = serde_json::to_vec_pretty(ptr)
+            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
+        fs::write(&tmp, &data)
+            .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
+        let file = fs::File::open(&tmp)
+            .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
+        file.sync_all().map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
+        drop(file);
+        fs::rename(&tmp, path)
+            .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), false))?;
+        if let Some(dir) = path.parent() {
+            fs::File::open(dir).and_then(|d| d.sync_all()).map_err(recovery_required)?;
         }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    Ok(())
+    res
 }
 
 #[cfg(test)]
@@ -686,4 +1135,58 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "DATABASE_GENERATION_CHANGED");
     }
+    #[test]
+    fn existing_data_with_a_missing_pointer_or_db_enters_recovery() {
+        let dir = tempdir().unwrap();
+        let db = DbManager::open_or_init(dir.path()).unwrap();
+        let db_path = db.active_db_path().unwrap();
+        let pointer = dir.path().join("root_pointer.json");
+        let saved = dir.path().join("saved-pointer");
+        drop(db);
+        fs::rename(&pointer, &saved).unwrap();
+        assert_eq!(DbManager::open_or_init(dir.path()).err().unwrap().code, "RESTORE_RECOVERY_REQUIRED");
+        assert!(db_path.exists());
+        assert!(!pointer.exists());
+        fs::rename(&saved, &pointer).unwrap();
+        fs::rename(&db_path, dir.path().join("saved-db")).unwrap();
+        let previous = fs::read(&pointer).unwrap();
+        assert_eq!(DbManager::open_or_init(dir.path()).err().unwrap().code, "RESTORE_RECOVERY_REQUIRED");
+        assert!(!db_path.exists());
+        assert_eq!(fs::read(&pointer).unwrap(), previous);
+    }
+
+    #[test]
+    fn retirements_resume_only_for_roots_recorded_by_a_committed_swap() {
+        for already_renamed in [false, true] {
+            let dir = tempdir().unwrap();
+            let db = DbManager::open_or_init(dir.path()).unwrap();
+            let old = db.active_root_dir().unwrap();
+            let unknown = dir.path().join("root-unknown");
+            fs::create_dir(&unknown).unwrap();
+            fs::write(unknown.join("source"), b"retain").unwrap();
+            let err = db.swap_active_root_with_init("root-aborted", "aborted", |_| {
+                Err(DomainError::new("COMMIT_FAILED", "fixture interruption", true))
+            }).unwrap_err();
+            assert_eq!(err.code, "COMMIT_FAILED");
+            assert_eq!(db.active_root_dir().unwrap(), old);
+            assert!(old.is_dir());
+            db.swap_active_root("root-replacement", "replacement").unwrap();
+            let pointer_path = dir.path().join("root_pointer.json");
+            let pointer = read_root_pointer(&pointer_path).unwrap().unwrap();
+            let trash = dir.path().join(&pointer.pending_retirements[0].trash);
+            drop(db);
+            if already_renamed { fs::rename(&old, &trash).unwrap(); }
+            for _ in 0..2 {
+                let db = DbManager::open_or_init(dir.path()).unwrap();
+                assert_eq!(db.current_meta().unwrap().generation_id, "replacement");
+                db.finish_root_retirements().unwrap();
+                assert!(!old.exists());
+                assert!(!trash.exists());
+                assert_eq!(fs::read(unknown.join("source")).unwrap(), b"retain");
+                assert!(dir.path().join("root-aborted").exists());
+                assert!(read_root_pointer(&pointer_path).unwrap().unwrap().pending_retirements.is_empty());
+            }
+        }
+    }
+
 }

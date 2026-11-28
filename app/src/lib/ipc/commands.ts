@@ -1,4 +1,8 @@
-import { invokeUnwrap, invokeIpc, type IpcResult } from './client';
+import { translateUi } from '../i18n';
+import type { Locale } from '../stores/settings.svelte';
+import { readFlashcardClozeBlanks } from '../content/payloads';
+import { isTauriRuntime } from '../adapters/tauri-native';
+import { formatDomainError, invokeUnwrap, invokeIpc, type IpcResult } from './client';
 import type {
   ChapterItem,
   FlashcardItem,
@@ -43,6 +47,7 @@ export interface SourceDocProjection {
 }
 
 export interface EntityNodeProjection {
+  practice_eligible?: boolean | null;
   id: string;
   parent_id?: string | null;
   kind: string;
@@ -158,25 +163,38 @@ export interface TaskJobView {
   duplicate_existing_topic?: string | null;
 }
 
+export type DailyReviewAction =
+  | 'resume_due'
+  | 'start_due'
+  | 'resume_new'
+  | 'start_new'
+  | 'resume_extra'
+  | 'start_extra'
+  | 'none';
+
 export interface DailyReviewDecision {
-  kind: 'ResumeDue' | 'ResumeWaiting' | 'StartDue' | 'ResumeNew' | 'StartNew' | 'ExtraPractice' | 'AllDone' | 'Locked' | 'Empty';
+  action: DailyReviewAction;
   session_id?: string | null;
-  ready_count?: number;
-  waiting_count?: number;
+  waiting_only: boolean;
   earliest_wait_ms?: number | null;
-  due_count?: number;
-  topic_count?: number;
-  remaining?: number;
-  eligible_count?: number;
-  locked_count?: number;
+  reason?: string | null;
 }
 
+export type ResumeActionKind =
+  | 'resume_session'
+  | 'start_lesson'
+  | 'start_summary'
+  | 'start_practice'
+  | 'open_total_review'
+  | 'pick_topic'
+  | 'open_library_or_tasks'
+  | 'import_first';
+
 export interface ResumeDecision {
-  kind: 'ResumeSession' | 'ResumeLesson' | 'FinishSummary' | 'StartPractice' | 'TotalReview' | 'Empty';
-  session_id?: string | null;
+  action: ResumeActionKind;
   topic_id?: string | null;
-  lesson_id?: string | null;
-  chapter_id?: string | null;
+  session_id?: string | null;
+  target_entity_id?: string | null;
   mode?: string | null;
 }
 
@@ -191,16 +209,36 @@ export interface DashboardSnapshot {
   daily_review: DailyReviewDecision;
   resume: ResumeDecision;
   recent_topics: TopicProjection[];
+  new_topics?: TopicProjection[];
+  chapter_flashcard_review?: Record<string, {
+    action: 'resume' | 'scheduled' | 'extra' | 'unavailable';
+    eligible_count: number;
+    session_id?: string | null;
+  }>;
+}
+
+export interface QuotedOutcome {
+  rating: number | string;
+  next_state: string;
+  stability: number;
+  difficulty: number;
+  duration_secs: number;
+  is_short_step: boolean;
+  display_label: string;
 }
 
 export interface IntervalQuote {
   quote_id: string;
+  generation_id: string;
   card_id: string;
-  quoted_at_ms: number;
-  again_label: string;
-  hard_label: string;
-  good_label: string;
-  easy_label: string;
+  recall_revision_id: string;
+  expected_schedule_version: number;
+  elapsed_days: number;
+  computed_at_ms: number;
+  again: QuotedOutcome;
+  hard: QuotedOutcome;
+  good: QuotedOutcome;
+  easy: QuotedOutcome;
 }
 
 export interface SessionItemView {
@@ -260,6 +298,7 @@ export interface StorageSnapshot {
   cache_bytes: number;
   temp_downloads_bytes: number;
   safety_backups_bytes: number;
+  free_bytes?: number;
   data_dir: string;
   partial_error?: string | null;
 }
@@ -307,6 +346,12 @@ export interface BackupCounts {
   flashcards: number;
 }
 
+export interface BackupEntryMeta {
+  relative_path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
 export interface BackupManifest {
   format: string;
   format_version: number;
@@ -318,6 +363,7 @@ export interface BackupManifest {
   kind: string;
   includes_models: boolean;
   counts: BackupCounts;
+  entries?: BackupEntryMeta[];
 }
 
 export interface BackupCreatedReceipt {
@@ -338,6 +384,7 @@ export interface RestorePreflightReport {
 }
 
 export interface DeleteAllImpact {
+  generation_id: string;
   topics: number;
   chapters: number;
   lessons: number;
@@ -360,7 +407,14 @@ export function formatBytesLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} GB`;
 }
 
-function formatRelativeTimeVi(tsMs?: number | null): string {
+function formatRelativeTime(tsMs: number | null | undefined, locale: Locale): string {
+  if (locale === 'en') {
+    if (!tsMs) return 'Not opened recently';
+    const seconds = Math.max(0,Math.floor((Date.now()-tsMs)/1000));
+    if (seconds < 60) return 'Just now';
+    const [count,unit] = seconds < 3600 ? [Math.floor(seconds/60),'minute'] : seconds < 86400 ? [Math.floor(seconds/3600),'hour'] : [Math.floor(seconds/86400),'day'];
+    return `${count} ${unit}${count === 1 ? '' : 's'} ago`;
+  }
   if (!tsMs) return 'Chưa mở gần đây';
   const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
   if (diffSec < 60) return 'Vừa xong';
@@ -514,7 +568,7 @@ export function mapSessionFlashcardItem(item: SessionItemView, chapterLabel = 'C
     tpl === 'F-T02'
       ? String(p.term ?? p.front_prompt ?? '')
       : tpl === 'F-T03'
-        ? String(p.text ?? p.cloze_text ?? p.front_prompt ?? '')
+        ? String(p.text ?? p.cloze_text ?? p.front_prompt ?? '').replace(/\{\{blank:[^}]+\}\}/g, '[_____]')
         : String(p.question ?? p.front_prompt ?? '');
 
   let backAnswer = '';
@@ -524,16 +578,11 @@ export function mapSessionFlashcardItem(item: SessionItemView, chapterLabel = 'C
   } else if (tpl === 'F-T02') {
     backAnswer = String(p.definition ?? p.back_answer ?? '');
   } else {
-    const blanks = Array.isArray(p.blanks) ? (p.blanks as Array<Record<string, unknown>>) : [];
-    backAnswer = blanks.map((b) => String(b.answer ?? '')).filter(Boolean).join(', ');
+    const blanks = readFlashcardClozeBlanks(p.blanks);
+    backAnswer = blanks.map(({ answer }) => answer).filter(Boolean).join(', ');
     if (backAnswer && typeof p.text === 'string') {
-      let sent = p.text;
-      for (const b of blanks) {
-        if (b.id && b.answer) {
-          sent = sent.replace(`{{blank:${String(b.id)}}}`, String(b.answer));
-        }
-      }
-      fullSentence = sent;
+      const answers = new Map(blanks.map(({ id, answer }) => [id, answer]));
+      fullSentence = p.text.replace(/\{\{blank:([^}]+)\}\}/g, (marker, id: string) => answers.get(id.trim()) || marker);
     }
   }
 
@@ -552,10 +601,10 @@ export function mapSessionFlashcardItem(item: SessionItemView, chapterLabel = 'C
     locked: !item.first_revealed && item.phase === 'front',
     sampleIntervals: item.quote
       ? {
-          again: item.quote.again_label,
-          hard: item.quote.hard_label,
-          good: item.quote.good_label,
-          easy: item.quote.easy_label,
+          again: item.quote.again?.display_label ?? '',
+          hard: item.quote.hard?.display_label ?? '',
+          good: item.quote.good?.display_label ?? '',
+          easy: item.quote.easy?.display_label ?? '',
         }
       : undefined,
   };
@@ -595,7 +644,7 @@ export function mapSessionQaItem(item: SessionItemView, chapterLabel = 'Chương
   };
 }
 
-export function mapSessionGameRound(item: SessionItemView): GameRoundData {
+export function mapSessionGameRound(item: SessionItemView, preserveOrder = false): GameRoundData {
   const p = item.public_payload ?? {};
   const tpl = ((item.item_kind || (p.template_id as string)) || 'G-T01') as GameTemplateId;
   const roundLabel = `Vòng ${item.ordinal + 1}`;
@@ -606,13 +655,14 @@ export function mapSessionGameRound(item: SessionItemView): GameRoundData {
       text: String(s.text ?? s.title ?? ''),
       correctIndex: idx,
     }));
-    // Ensure displayed initial list is rotated if > 1 step so it never starts pre-solved
-    const shuffled = steps.length > 1 ? [...steps.slice(1), steps[0]] : steps;
+    // Backend already shuffles non-identity during active play in Tauri runtime;
+    // only rotate in non-Tauri preview/harness mode when not preserving canonical order.
+    const displayed = !preserveOrder && !isTauriRuntime() && steps.length > 1 ? [...steps.slice(1), steps[0]] : steps;
     return {
       templateId: 'G-T02',
       roundLabel,
       instruction: String(p.note ?? 'Sắp xếp các bước theo đúng trình tự.'),
-      steps: shuffled,
+      steps: displayed,
     };
   }
   if (tpl === 'G-T03') {
@@ -637,6 +687,7 @@ export function mapSessionGameRound(item: SessionItemView): GameRoundData {
     const mapping = (p.mapping as Record<string, string>) ?? {};
     return {
       templateId: 'G-T04',
+      reusePolicy: p.reuse_policy === 'reusable' ? 'reusable' : 'single_use',
       roundLabel,
       sentenceParts: parts.length >= blankIds.length + 1 ? parts : [sent, ''],
       blanks: blankIds.map((bid) => ({
@@ -650,6 +701,13 @@ export function mapSessionGameRound(item: SessionItemView): GameRoundData {
           }))
         : [],
       explanation: String(p.explanation ?? ''),
+    };
+  }
+  if (Array.isArray(p.left_items) && Array.isArray(p.right_items)) {
+    return { templateId: 'G-T01', roundLabel,
+      pairs: (p.left_items as Array<{id:string;text:string}>).map(row => ({id:row.id,left:row.text,right:''})),
+      matching: { rightItems:(p.right_items as Array<{id:string;text:string}>).map(row => ({id:row.id,right:row.text})),
+        matched:(p.matched_pairs ?? {}) as Record<string,string>, missCount:Number(p.miss_count ?? 0), lastCorrect:typeof p.last_correct === 'boolean' ? p.last_correct : null },
     };
   }
   // Default G-T01 Matching
@@ -667,7 +725,80 @@ export function mapSessionGameRound(item: SessionItemView): GameRoundData {
   };
 }
 
-export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem {
+function mergeLibraryCompletion(owner: Record<string, unknown>, rp: Record<string, unknown>): Record<string, unknown> {
+  const rawPayload = {...owner};
+  if (rawPayload.sentence == null && (rp.sentence || rp.text)) rawPayload.sentence = rp.sentence ?? rp.text;
+  if (rawPayload.reuse_policy === undefined || rawPayload.reuse_policy === null) rawPayload.reuse_policy = rp.reuse_policy;
+  if (Array.isArray(rp.blanks)) {
+    if (typeof rp.blanks[0] === 'string') {
+      if (rawPayload.blanks === undefined || rawPayload.blanks === null) rawPayload.blanks = rp.blanks;
+      if (rawPayload.word_bank == null && rp.word_bank) rawPayload.word_bank = rp.word_bank;
+      if (rawPayload.mapping == null && rp.mapping) rawPayload.mapping = rp.mapping;
+    } else {
+      const refBlanks = rp.blanks as Array<Record<string, unknown>>;
+      if (rawPayload.blanks === undefined || rawPayload.blanks === null) rawPayload.blanks = refBlanks.map((b, idx) => String(b.id ?? `b${idx + 1}`));
+      const tokens = refBlanks.map((b, idx) => {
+        const ans = Array.isArray(b.accepted_answers) ? String(b.accepted_answers[0] ?? '') : String(b.answer ?? '');
+        return { id: `tok-${String(b.id ?? `b${idx + 1}`)}`, text: ans };
+      });
+      const bank = Array.isArray(rawPayload.word_bank) ? rawPayload.word_bank as Array<{id:string;text:string}> : tokens;
+      const normalization = (rp.normalization ?? {}) as Record<string,boolean>;
+      const normalize = (value: string) => {
+        let result = value.normalize('NFC');
+        if (normalization.trim !== false) result = result.trim();
+        if (normalization.collapse_whitespace !== false) result = result.replace(/\s+/g,' ');
+        return normalization.case_insensitive !== false ? result.toLowerCase() : result;
+      };
+      const candidates = refBlanks.map(blank => {
+        const accepted = Array.isArray(blank.accepted_answers) ? blank.accepted_answers.map(String) : [];
+        return bank.flatMap((token,index) => accepted.some(answer => normalize(answer) === normalize(token.text)) ? [index] : []);
+      });
+      const assigned: Array<number | undefined> = candidates.map(() => undefined);
+      const owners: Array<number | undefined> = bank.map(() => undefined);
+      for (let start=0;start<candidates.length;start++) {
+        if (rawPayload.reuse_policy === 'reusable') { assigned[start]=candidates[start][0]; continue; }
+        const queue=[start], seen=new Set([start]), previous=new Map<number,number>();
+        let free: number | undefined;
+        search: for (let head=0;head<queue.length;head++) {
+          const blank=queue[head];
+          for (const token of candidates[blank]) {
+            if (previous.has(token)) continue;
+            previous.set(token,blank);
+            const owner=owners[token];
+            if (owner === undefined) { free=token;break search; }
+            if (!seen.has(owner)) {seen.add(owner);queue.push(owner);}
+          }
+        }
+        while (free !== undefined) {
+          const blank=previous.get(free)!; const old=assigned[blank];
+          assigned[blank]=free;owners[free]=blank;free=old;
+        }
+      }
+      rawPayload.word_bank = bank;
+      if (rawPayload.mapping == null) rawPayload.mapping = Object.fromEntries(refBlanks.map((blank,index) => [String(blank.id),assigned[index] === undefined ? '' : bank[assigned[index]!].id]));
+    }
+  }
+  if (rawPayload.explanation == null && rp.explanation) rawPayload.explanation = rp.explanation;
+  return rawPayload;
+}
+
+function resolveLibraryCompletion(entity: EntityNodeProjection, entities: EntityNodeProjection[]): Record<string, unknown> {
+  const chain: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  let current: EntityNodeProjection | undefined = entity;
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    const payload: Record<string, unknown> = {...(current.payload ?? {})};
+    chain.push(payload);
+    if (current.template_id !== 'G-T04' || typeof payload.cloze_ref !== 'string') break;
+    current = entities.find(candidate => candidate.id === payload.cloze_ref);
+  }
+  let resolved = chain.pop() ?? {};
+  while (chain.length) resolved = mergeLibraryCompletion(chain.pop()!, resolved);
+  return resolved;
+}
+
+export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Locale = 'vi'): TopicItem {
   const entities = proj.entities ?? [];
   const chapterNodes = entities
     .filter((e) => e.kind === 'chapter')
@@ -684,7 +815,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
   const fcCountByChapter = new Map<string, number>();
   const qaCountByChapter = new Map<string, number>();
   const gameCountByChapter = new Map<string, number>();
-  const games: GameRoundData[] = [];
+  const games: Array<GameRoundData & { entityId?: string; chapterId?: string; practiceEligible?: boolean }> = [];
 
   for (const e of entities) {
     if (e.kind === 'lesson' && e.parent_id) {
@@ -712,23 +843,24 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
         tpl === 'F-T02'
           ? String(p.term ?? p.front_prompt ?? e.title)
           : tpl === 'F-T03'
-            ? String(p.text ?? p.cloze_text ?? p.front_prompt ?? e.title)
+            ? String(p.text ?? p.cloze_text ?? p.front_prompt ?? e.title).replace(/\{\{blank:[^}]+\}\}/g, '[_____]')
             : String(p.question ?? p.front_prompt ?? e.title);
+      const clozeBlanks = tpl === 'F-T03' ? readFlashcardClozeBlanks(p.blanks) : undefined;
       let backAnswer = '';
       if (tpl === 'F-T01') backAnswer = String(p.answer ?? p.back_answer ?? '');
       else if (tpl === 'F-T02') backAnswer = String(p.definition ?? p.back_answer ?? '');
-      else {
-        const blanks = Array.isArray(p.blanks) ? (p.blanks as Array<Record<string, unknown>>) : [];
-        backAnswer = blanks.map((b) => String(b.answer ?? '')).filter(Boolean).join(', ');
-      }
+      else if (clozeBlanks) backAnswer = clozeBlanks.map(({ answer }) => answer).filter(Boolean).join(', ');
       flashcards.push({
         id: e.id,
         chapterId: chId,
         lessonTitle: (e.parent_id && lessonTitleById.get(e.parent_id)) || e.title || 'Flashcard',
         templateId: tpl,
         frontPrompt,
+        practiceEligible: e.practice_eligible === true,
+        locked: e.practice_eligible === false,
         term: (p.term as string) || undefined,
         clozeText: (p.text as string) || (p.cloze_text as string) || undefined,
+        clozeBlanks,
         backAnswer,
         explanation: (p.explanation as string) || (p.example as string) || undefined,
         distinction: (p.distinction as string) || undefined,
@@ -743,6 +875,8 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
         chapterId: chId,
         lessonTitle: (e.parent_id && lessonTitleById.get(e.parent_id)) || e.title || 'Q&A',
         templateId: tpl,
+        practiceEligible: e.practice_eligible === true,
+        locked: e.practice_eligible === false,
         question: String(p.question ?? p.statement ?? p.text ?? p.sentence ?? e.title),
         options: Array.isArray(p.options)
           ? (p.options as Array<Record<string, unknown>>).map((opt, idx) => ({
@@ -776,21 +910,42 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
     } else if (e.kind === 'game_content' || e.kind === 'game') {
       const chId = (e.parent_id && lessonToChapter.get(e.parent_id)) || e.parent_id || chapterNodes[0]?.id || '';
       gameCountByChapter.set(chId, (gameCountByChapter.get(chId) ?? 0) + 1);
-      games.push(
-        mapSessionGameRound({
-          id: e.id,
-          ordinal: games.length,
-          entity_id: e.id,
-          revision_id: e.current_revision_id ?? '',
-          item_kind: e.template_id ?? 'G-T01',
-          phase: 'ready',
-          assisted: false,
-          skip_count: 0,
-          first_revealed: false,
-          public_payload: e.payload ?? {},
-          quote: null,
-        }),
-      );
+      const rawPayload = { ...(e.payload ?? {}) };
+      if (e.template_id === 'G-T03' && typeof rawPayload.question_ref === 'string') {
+        const refEntity = proj.entities.find((x) => x.id === rawPayload.question_ref);
+        if (refEntity?.payload) {
+          const rp = refEntity.payload;
+          if (!rawPayload.question && rp.question) rawPayload.question = rp.question;
+          if ((!Array.isArray(rawPayload.options) || rawPayload.options.length === 0) && Array.isArray(rp.options)) {
+            rawPayload.options = rp.options;
+          }
+          if (!rawPayload.correct_id && rp.correct_id) rawPayload.correct_id = rp.correct_id;
+          if (!rawPayload.explanation && rp.explanation) rawPayload.explanation = rp.explanation;
+        }
+      } else if (e.template_id === 'G-T04') {
+        Object.assign(rawPayload,resolveLibraryCompletion(e,proj.entities));
+      }
+      games.push({
+        ...mapSessionGameRound(
+          {
+            id: e.id,
+            ordinal: games.length,
+            entity_id: e.id,
+            revision_id: e.current_revision_id ?? '',
+            item_kind: e.template_id ?? 'G-T01',
+            phase: 'ready',
+            assisted: false,
+            skip_count: 0,
+            first_revealed: false,
+            public_payload: rawPayload,
+            quote: null,
+          },
+          true,
+        ),
+        entityId: e.id,
+        chapterId: chId,
+        practiceEligible: e.practice_eligible === true,
+      });
     }
   }
 
@@ -800,14 +955,17 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
       const rawSlides = (slidesByLesson.get(les.id) ?? []).sort((a, b) => a.sort_order - b.sort_order);
       const slides: SlideItem[] = rawSlides.map((sl, sIdx) => ({
         id: sl.id,
+        revisionId: sl.current_revision_id ?? undefined,
+        required: sl.status === 'valid',
         order: sIdx + 1,
         title: sl.title,
         templateId: ((sl.template_id as SlideTemplateId) || 'S-T02'),
-        seen: sl.completed,
+        seen: sl.completed || les.completed,
         payload: mapSlidePayload(sl),
       }));
       return {
         id: les.id,
+        revisionId: les.current_revision_id ?? undefined,
         chapterId: ch.id,
         order: lIdx + 1,
         title: les.title,
@@ -822,7 +980,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
       ? (mapSlidePayload(summaryNode) as SlidePayloadSummary)
       : {
           templateId: 'S-T08',
-          eyebrow: `Tổng kết Chương ${idx + 1}`,
+          eyebrow: locale === 'en' ? `Chapter ${idx + 1} summary` : `Tổng kết Chương ${idx + 1}`,
           title: ch.title,
           keyPoints: lessons.slice(0, 4).map((l, i) => ({
             id: `kp-${i}`,
@@ -842,6 +1000,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
       order: idx + 1,
       title: ch.title,
       lessons,
+      summaryEntityId: summaryNode?.id,
       summaryCompleted,
       summarySlide,
       practiceUnlocked,
@@ -867,7 +1026,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
 
   const issues: ReviewIssueItem[] = (proj.issues ?? []).map((iss) => ({
     id: iss.id,
-    kind: (['lesson', 'qa', 'flashcard', 'proposal'].includes(iss.kind)
+    kind: (['lesson', 'qa', 'flashcard', 'game', 'proposal', 'source'].includes(iss.kind)
       ? iss.kind
       : 'proposal') as ReviewIssueItem['kind'],
     title: iss.title,
@@ -902,9 +1061,9 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
     completedLessons: proj.completed_lessons,
     validLessons: proj.valid_lessons,
     readiness,
-    quickActionLabel,
-    lastAccessLabel: formatRelativeTimeVi(proj.last_access_at),
-    currentChapterLabel: currentCh ? `Chương ${currentCh.order} · ${currentCh.title}` : 'Chưa có chương',
+    quickActionLabel: translateUi(quickActionLabel,locale),
+    lastAccessLabel: formatRelativeTime(proj.last_access_at,locale),
+    currentChapterLabel: currentCh ? `${locale === 'en' ? 'Chapter' : 'Chương'} ${currentCh.order} · ${currentCh.title}` : translateUi('Chưa có chương',locale),
     sources,
     chapters,
     flashcards,
@@ -914,15 +1073,17 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection): TopicItem 
   };
 }
 
-export function mapTaskJobViewToTaskJobItem(job: TaskJobView): TaskJobItem {
+export function mapTaskJobViewToTaskJobItem(job: TaskJobView, locale: Locale = 'vi'): TaskJobItem {
   const statusMap: Record<string, TaskJobItem['status']> = {
     queued: 'queued',
+    waiting_resource: 'queued',
     preparing: 'running',
     extracting: 'running',
     ocr: 'running',
     analyzing: 'running',
     validating: 'running',
     committing: 'running',
+    cancelling: 'running',
     running: 'running',
     completed: 'success',
     partial: 'partial',
@@ -935,15 +1096,21 @@ export function mapTaskJobViewToTaskJobItem(job: TaskJobView): TaskJobItem {
   };
   const stageLabels: Record<string, string> = {
     queued: 'Đang chờ trong hàng đợi',
+    waiting_resource: 'Đang chờ tài nguyên hệ thống',
     preparing: 'Đang chuẩn bị tệp',
     extracting: 'Đang trích xuất nội dung',
     ocr: 'Đang nhận dạng văn bản (OCR)',
     analyzing: 'Đang tách cấu trúc chương/bài',
+    validating: 'Đang kiểm tra tính hợp lệ',
     committing: 'Đang lưu kiến thức',
+    cancelling: 'Đang hủy tác vụ',
+    waiting_duplicate: 'Chờ xử lý tệp trùng lặp',
+    waiting_password: 'Chờ nhập mật khẩu PDF',
     completed: 'Hoàn thành',
     partial: 'Hoàn tất (có mục cần rà soát)',
     skipped: 'Đã bỏ qua',
     cancelled: 'Đã hủy',
+    interrupted: 'Đã gián đoạn',
   };
   const pct =
     job.total_units && job.total_units > 0
@@ -951,22 +1118,33 @@ export function mapTaskJobViewToTaskJobItem(job: TaskJobView): TaskJobItem {
       : job.state === 'completed'
         ? 100
         : null;
+  const resolvedStageLabel = locale === 'en' && (job.error_code || job.error_message)
+    ? formatDomainError({code:job.error_code ?? 'UNKNOWN_ERROR',message_key:'',retryable:false},undefined,locale)
+    : job.error_message || translateUi((job.state === 'interrupted' ? stageLabels.interrupted : undefined) || stageLabels[job.stage] || job.stage,locale);
   return {
     id: job.id,
     filename: job.filename,
-    stageLabel: job.error_message || stageLabels[job.stage] || job.stage,
+    stageLabel: resolvedStageLabel,
     status: statusMap[job.state] ?? 'queued',
+    state: job.state,
+    jobVersion: job.job_version,
     progressPercent: pct,
     detailLabel: job.duplicate_existing_topic
-      ? `Trùng với: ${job.duplicate_existing_topic}`
+      ? `${locale === 'en' ? 'Duplicate of:' : 'Trùng với:'} ${job.duplicate_existing_topic}`
       : undefined,
     topicId: job.published_topic_ids[0],
+    errorCode: job.error_code ?? null,
   };
 }
 
 // =========================================================================
 // Typed Command Wrappers (All Tauri Commands, camelCase arg keys!)
 // =========================================================================
+
+export interface SettingsSnapshot {
+  values: Record<string, unknown>;
+  data_revision: number;
+}
 
 export const ipcCommands = {
   // Dashboard & Search
@@ -988,33 +1166,50 @@ export const ipcCommands = {
     invokeUnwrap<TaskJobView>('resolve_duplicate', { jobId, decision, applyRemaining }),
   submitPdfPassword: (jobId: string, password: string | null, skip = false) =>
     invokeUnwrap<TaskJobView>('submit_pdf_password', { jobId, password, skip }, { includeGeneration: false }),
+  retryImportJob: (jobId: string, expectedJobVersion: number) =>
+    invokeUnwrap<TaskJobView>('retry_import_job', { jobId, expectedJobVersion }),
   cancelJob: (jobId: string) =>
     invokeUnwrap<TaskJobView>('cancel_job', { jobId }, { includeGeneration: false }),
   hideTaskReceipt: (jobId: string) =>
     invokeUnwrap<boolean>('hide_task_receipt', { jobId }, { includeGeneration: false }),
-  reprocessDocument: (topicId: string, sourceVersionId?: string | null) =>
-    invokeUnwrap<string[]>('reprocess_document', { topicId, sourceVersionId: sourceVersionId ?? null }),
+  reprocessDocument: (topicId: string, sourceVersionId?: string | null, password: string | null = null) =>
+    invokeUnwrap<string[]>('reprocess_document', { topicId, sourceVersionId: sourceVersionId ?? null, password }),
 
   // Library, Editor, Review & Source Viewer
   listFolders: () => invokeUnwrap<FolderProjection[]>('list_folders'),
   createFolder: (name: string) => invokeUnwrap<FolderProjection>('create_folder', { name }),
-  renameFolder: (folderId: string, name: string) =>
-    invokeUnwrap<FolderProjection>('rename_folder', { folderId, name }),
+  renameFolder: (folderId: string, name: string, expectedMetadataRev?: number | null) =>
+    invokeUnwrap<FolderProjection>('rename_folder', {
+      folderId,
+      name,
+      expectedMetadataRev: expectedMetadataRev ?? null,
+    }),
   deleteFolder: (folderId: string) => invokeUnwrap<string[]>('delete_folder', { folderId }),
   getLibrarySnapshot: (folderId?: string | null, query?: string | null) =>
     invokeUnwrap<TopicProjection[]>('get_library_snapshot', {
       folderId: folderId ?? null,
       query: query ?? null,
     }),
-  getTopicDetail: (topicId: string) => invokeUnwrap<TopicProjection>('get_topic_detail', { topicId }),
+  getTopicDetail: (topicId: string, options?: { forEditor?: boolean }) =>
+    invokeUnwrap<TopicProjection>('get_topic_detail', { topicId, ...(options?.forEditor ? { forEditor: true } : {}) }),
   createTopic: (title: string, description: string, folderId?: string | null) =>
     invokeUnwrap<TopicProjection>('create_topic', {
       title,
       description,
       folderId: folderId ?? null,
     }),
-  updateTopicMetadata: (topicId: string, title: string, description: string) =>
-    invokeUnwrap<TopicProjection>('update_topic_metadata', { topicId, title, description }),
+  updateTopicMetadata: (
+    topicId: string,
+    title: string,
+    description: string,
+    expectedMetadataRev?: number | null,
+  ) =>
+    invokeUnwrap<TopicProjection>('update_topic_metadata', {
+      topicId,
+      title,
+      description,
+      expectedMetadataRev: expectedMetadataRev ?? null,
+    }),
   moveTopics: (topicIds: string[], destinationFolderId: string) =>
     invokeUnwrap<string[]>('move_topics', { topicIds, destinationFolderId }),
   duplicateTopic: (topicId: string, newTitle?: string | null, targetFolderId?: string | null) =>
@@ -1027,6 +1222,8 @@ export const ipcCommands = {
     invokeUnwrap<ImpactProjection>('get_delete_topics_impact', { topicIds }),
   deleteTopics: (topicIds: string[], impactToken?: string | null) =>
     invokeUnwrap<string[]>('delete_topics', { topicIds, impactToken: impactToken ?? null }),
+  loadContentDraft: (entityId: string) =>
+    invokeUnwrap<Record<string, unknown> | null>('load_content_draft', { entityId }),
   saveContentDraft: (entityId: string, payload: Record<string, unknown>) =>
     invokeUnwrap<string>('save_content_draft', { entityId, payload }),
   publishContentRevision: (entityId: string, title: string, payload: Record<string, unknown>) =>
@@ -1047,16 +1244,21 @@ export const ipcCommands = {
     invokeUnwrap<boolean>('detach_source', { topicId, sourceVersionId }),
   resolveReviewIssue: (issueId: string, action: 'apply' | 'dismiss') =>
     invokeUnwrap<boolean>('resolve_review_issue', { issueId, action }),
-  renderSourcePage: (sourceVersionId: string, page: number, scalePercent = 100) =>
-    invokeUnwrap<SourcePageRender>('render_source_page', { sourceVersionId, page, scalePercent }),
+  renderSourcePage: (sourceVersionId: string, page: number, scalePercent = 100, password: string | null = null) =>
+    invokeUnwrap<SourcePageRender>('render_source_page', { sourceVersionId, page, scalePercent, password }),
   openSourceExternal: (sourceVersionId: string) =>
     invokeUnwrap<boolean>('open_source_external', { sourceVersionId }),
+  exportSourceOriginal: (sourceVersionId: string, destPath: string) =>
+    invokeUnwrap<boolean>('export_source_original', { sourceVersionId, destPath }),
   exportKnowledge: (topicIds: string[], destPath: string) =>
     invokeUnwrap<number>('export_knowledge', { topicIds, destPath }),
 
   // Learning & Sessions
-  completeLesson: (lessonId: string, seenSlideIds: string[]) =>
-    invokeUnwrap<boolean>('complete_lesson', { lessonId, seenSlideIds }),
+  completeLesson: (
+    lessonId: string,
+    expectedLessonRevisionId: string,
+    seenSlideRevisions: { slideId: string; revisionId: string }[],
+  ) => invokeUnwrap<boolean>('complete_lesson', { lessonId, expectedLessonRevisionId, seenSlideRevisions }),
   completeChapterSummary: (chapterId: string) =>
     invokeUnwrap<boolean>('complete_chapter_summary', { chapterId }),
   startOrResumeSession: (params: {
@@ -1067,7 +1269,9 @@ export const ipcCommands = {
     submode: string;
     gameType?: string | null;
     maxCount?: number | null;
-  }) =>
+    resumeSessionId?: string | null;
+    resumeOnly?: boolean;
+  }, context?: {requestId:string;generation:string}) =>
     invokeUnwrap<SessionSnapshot>('start_or_resume_session', {
       scopeKind: params.scopeKind,
       topicId: params.topicId ?? null,
@@ -1076,28 +1280,128 @@ export const ipcCommands = {
       submode: params.submode,
       gameType: params.gameType ?? null,
       maxCount: params.maxCount ?? null,
+      resumeSessionId: params.resumeSessionId ?? null,
+      ...(params.resumeOnly ? {resumeOnly:true} : {}),
+      ...context,
     }),
-  revealFlashcard: (sessionId: string, itemId: string) =>
-    invokeUnwrap<SessionSnapshot>('reveal_flashcard', { sessionId, itemId }),
-  markItemAssisted: (sessionId: string, itemId: string) =>
-    invokeUnwrap<boolean>('mark_item_assisted', { sessionId, itemId }),
-  gradeFlashcard: (sessionId: string, itemId: string, rating: 1 | 2 | 3 | 4) =>
-    invokeUnwrap<SessionSnapshot>('grade_flashcard', { sessionId, itemId, rating }),
-  undoFlashcardGrade: (sessionId: string) =>
-    invokeUnwrap<SessionSnapshot>('undo_flashcard_grade', { sessionId }),
-  submitQaAnswer: (sessionId: string, itemId: string, answer: Record<string, unknown>) =>
-    invokeUnwrap<SessionSnapshot>('submit_qa_answer', { sessionId, itemId, answer }),
+  revealFlashcard: (
+    sessionId: string,
+    itemId: string,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('reveal_flashcard', {
+      sessionId,
+      itemId,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  markItemAssisted: (
+    sessionId: string,
+    itemId: string,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<boolean>('mark_item_assisted', {
+      sessionId,
+      itemId,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  gradeFlashcard: (
+    sessionId: string,
+    itemId: string,
+    rating: 1 | 2 | 3 | 4,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('grade_flashcard', {
+      sessionId,
+      itemId,
+      rating,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  undoFlashcardGrade: (
+    sessionId: string,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('undo_flashcard_grade', {
+      sessionId,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  submitQaAnswer: (
+    sessionId: string,
+    itemId: string,
+    answer: Record<string, unknown>,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('submit_qa_answer', {
+      sessionId,
+      itemId,
+      answer,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
   submitSelfAssessment: (
     sessionId: string,
     itemId: string,
     level: 'self_correct' | 'self_partial' | 'self_wrong',
-  ) => invokeUnwrap<SessionSnapshot>('submit_self_assessment', { sessionId, itemId, level }),
-  submitGameAction: (sessionId: string, itemId: string, action: Record<string, unknown>) =>
-    invokeUnwrap<SessionSnapshot>('submit_game_action', { sessionId, itemId, action }),
-  skipSessionItem: (sessionId: string, itemId: string) =>
-    invokeUnwrap<SessionSnapshot>('skip_session_item', { sessionId, itemId }),
-  finishOrPauseSession: (sessionId: string, finish: boolean, activeSegmentMs: number) =>
-    invokeUnwrap<SessionSnapshot>('finish_or_pause_session', { sessionId, finish, activeSegmentMs }),
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('submit_self_assessment', {
+      sessionId,
+      itemId,
+      level,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  submitGameAction: (
+    sessionId: string,
+    itemId: string,
+    action: Record<string, unknown>,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('submit_game_action', {
+      sessionId,
+      itemId,
+      action,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  skipSessionItem: (
+    sessionId: string,
+    itemId: string,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+  ) =>
+    invokeUnwrap<SessionSnapshot>('skip_session_item', {
+      sessionId,
+      itemId,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+    }),
+  finishOrPauseSession: (
+    sessionId: string,
+    finish: boolean,
+    activeSegmentMs: number,
+    leaseId?: string | null,
+    expectedSessionVersion?: number | null,
+    context?: { requestId: string; generation: string },
+  ) =>
+    invokeUnwrap<SessionSnapshot>('finish_or_pause_session', {
+      sessionId,
+      finish,
+      activeSegmentMs,
+      leaseId: leaseId ?? null,
+      expectedSessionVersion: expectedSessionVersion ?? null,
+      ...context,
+    }),
   reportContentIssue: (params: {
     entityId: string;
     reasonCode: string;
@@ -1105,7 +1409,8 @@ export const ipcCommands = {
     sessionId?: string | null;
     itemId?: string | null;
     skipCurrent?: boolean;
-  }) =>
+    timeContext?: {activeSegmentMs:number;durationBaseMs:number;leaseId:string;expectedSessionVersion:number};
+  }, context?: {requestId:string;generation:string}) =>
     invokeUnwrap<string>('report_content_issue', {
       entityId: params.entityId,
       reasonCode: params.reasonCode,
@@ -1113,15 +1418,17 @@ export const ipcCommands = {
       sessionId: params.sessionId ?? null,
       itemId: params.itemId ?? null,
       skipCurrent: params.skipCurrent ?? false,
+      ...(params.timeContext ? {timeContext:params.timeContext} : {}),
+      ...context,
     }),
 
   // Settings, AI Offline, Storage & Backup/Restore/Delete-All
-  getSettingsSnapshot: () => invokeUnwrap<Record<string, unknown>>('get_settings_snapshot'),
+  getSettingsSnapshot: () => invokeUnwrap<SettingsSnapshot>('get_settings_snapshot'),
   updateSettings: (patch: Record<string, unknown>) =>
-    invokeUnwrap<Record<string, unknown>>('update_settings', { patch }),
+    invokeUnwrap<SettingsSnapshot>('update_settings', { patch }),
   saveShortcut: (actionId: string, keys: string) =>
-    invokeUnwrap<Record<string, unknown>>('save_shortcut', { actionId, keys }),
-  resetSettings: () => invokeUnwrap<Record<string, unknown>>('reset_settings'),
+    invokeUnwrap<SettingsSnapshot>('save_shortcut', { actionId, keys }),
+  resetSettings: () => invokeUnwrap<SettingsSnapshot>('reset_settings'),
   getStorageSnapshot: () =>
     invokeUnwrap<StorageSnapshot>('get_storage_snapshot', {}, { includeGeneration: false }),
   clearCache: () => invokeUnwrap<CacheClearResult>('clear_cache', {}, { includeGeneration: false }),
@@ -1150,8 +1457,8 @@ export const ipcCommands = {
       { includeGeneration: false },
     ),
   getDeleteKnowledgeImpact: () => invokeUnwrap<DeleteAllImpact>('get_delete_knowledge_impact'),
-  deleteAllKnowledge: (typedConfirmation: string) =>
-    invokeUnwrap<string>('delete_all_knowledge', { typedConfirmation }, { includeGeneration: false }),
+  deleteAllKnowledge: (typedConfirmation: string, expectedGeneration: string) =>
+    invokeUnwrap<string>('delete_all_knowledge', { typedConfirmation, generation: expectedGeneration }),
   getModelCatalog: () => invokeUnwrap<ModelRowSnapshot[]>('get_model_catalog'),
   startModelDownload: (modelId: string) =>
     invokeUnwrap<boolean>('start_model_download', { modelId }, { includeGeneration: false }),

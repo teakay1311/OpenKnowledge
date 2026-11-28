@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { isTauriRuntime } from "../../lib/adapters/tauri-native";
   import Button from '../primitives/Button.svelte';
   import ProgressBar from '../primitives/ProgressBar.svelte';
   import StateView from '../common/StateView.svelte';
+  import { getMessages } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import type { LayoutMetrics } from '../../lib/stores/layout';
   import type { TopicItem } from '../../lib/types/domain';
 
@@ -24,8 +27,8 @@
     dueCount?: number;
     dueTopicCount?: number;
     onImport: () => void;
-    onContinueStudy: (topicId: string) => void;
-    onStartReview: () => void;
+    onContinueStudy: (topicId: string, kind: string) => void;
+    onStartReview: (actionId: string) => void;
     onOpenTopic: (topicId: string) => void;
     onViewLibrary: () => void;
     onRetry?: () => void;
@@ -46,11 +49,20 @@
     onRetry,
   }: Props = $props();
 
-  const recentTopics = $derived(topics.slice(0, 3));
+  const m = $derived(getMessages(settingsStore.values['appearance.locale']));
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
+  const showNewTopics = $derived(snapshot !== null && snapshot.recent_topics.length === 0);
+  const topicsHeading = $derived(showNewTopics ? m.dashboard.newTopics : m.dashboard.recentTopics);
+  const recentTopics = $derived.by(() => {
+    if (!snapshot) return isTauriRuntime() ? [] : topics.slice(0, 3);
+    const projections = showNewTopics ? (snapshot.new_topics ?? []) : snapshot.recent_topics;
+    return projections.map(({ id }) => topics.find((topic) => topic.id === id))
+      .filter((topic): topic is TopicItem => Boolean(topic));
+  });
   const totalValid = $derived(topics.reduce((acc, t) => acc + t.validLessons, 0));
   const totalCompleted = $derived(topics.reduce((acc, t) => acc + t.completedLessons, 0));
   const overallPercent = $derived.by(() => {
-    if (snapshot) return snapshot.progress_percent;
+    if (snapshot) return snapshot.progress_percent ?? null;
     if (totalValid === 0) return null;
     if (totalCompleted >= totalValid) return 100;
     return Math.min(99, Math.round((100 * totalCompleted) / totalValid));
@@ -71,6 +83,7 @@
         progress: 30,
         ctaLabel: 'Tiếp tục ôn →',
         actionId: 'DSH-02',
+        kind: 'StartPractice',
       };
     }
     if (variant === 'complete') {
@@ -81,6 +94,7 @@
         progress: 100,
         ctaLabel: 'Tổng ôn kiến thức →',
         actionId: 'DSH-02',
+        kind: 'TotalReview',
       };
     }
     if (snapshot) {
@@ -88,53 +102,105 @@
       const t = targetStudyTopic;
       const pct =
         t && t.validLessons > 0 ? Math.round((100 * t.completedLessons) / t.validLessons) : 0;
-      if (r.kind === 'TotalReview') {
+      if (r.action === 'open_total_review') {
         return {
-          eyebrow: 'ĐÃ HOÀN TẤT PHẦN ĐỌC',
-          title: t?.title ?? 'Tổng ôn kiến thức',
-          subtitle: `${t?.completedLessons ?? 0}/${t?.validLessons ?? 0} bài hoàn thành · Sẵn sàng tổng ôn`,
+          eyebrow: isEn ? 'READING COMPLETE' : 'ĐÃ HOÀN TẤT PHẦN ĐỌC',
+          title: t?.title ?? (isEn ? 'Total review' : 'Tổng ôn kiến thức'),
+          subtitle: isEn
+            ? `${t?.completedLessons ?? 0}/${t?.validLessons ?? 0} lessons completed · Ready for total review`
+            : `${t?.completedLessons ?? 0}/${t?.validLessons ?? 0} bài hoàn thành · Sẵn sàng tổng ôn`,
           progress: 100,
-          ctaLabel: 'Tổng ôn kiến thức →',
+          ctaLabel: isEn ? 'Total review →' : 'Tổng ôn kiến thức →',
           actionId: 'DSH-02',
+          kind: 'TotalReview',
         };
       }
-      if (r.kind === 'ResumeSession' || r.kind === 'StartPractice') {
+      if (r.action === 'resume_session' || r.action === 'start_practice') {
         return {
-          eyebrow: 'TIẾP TỤC ÔN LUYỆN',
-          title: t?.title ?? 'Ôn luyện kiến thức',
-          subtitle: `${t?.currentChapterLabel ?? 'Chương 1'} · ${(r.mode ?? 'flashcard').toUpperCase()}`,
+          eyebrow: isEn ? 'CONTINUE PRACTICE' : 'TIẾP TỤC ÔN LUYỆN',
+          title: t?.title ?? (isEn ? 'Practice session' : 'Ôn luyện kiến thức'),
+          subtitle: `${t?.currentChapterLabel ?? (isEn ? 'Chapter 1' : 'Chương 1')} · ${(r.mode ?? 'flashcard').toUpperCase()}`,
           progress: pct,
-          ctaLabel: 'Tiếp tục ôn →',
+          ctaLabel: isEn ? 'Continue practice →' : 'Tiếp tục ôn →',
           actionId: 'DSH-02',
+          kind: 'StartPractice',
         };
       }
-      if (r.kind === 'FinishSummary') {
+      if (r.action === 'start_summary') {
         return {
-          eyebrow: 'HOÀN THÀNH CHƯƠNG',
-          title: t?.title ?? 'Tổng kết chương',
-          subtitle: `${t?.currentChapterLabel ?? 'Chương 1'} · Đọc tổng kết để mở khóa ôn luyện`,
+          eyebrow: isEn ? 'FINISH CHAPTER' : 'HOÀN THÀNH CHƯƠNG',
+          title: t?.title ?? (isEn ? 'Chapter summary' : 'Tổng kết chương'),
+          subtitle: isEn
+            ? `${t?.currentChapterLabel ?? 'Chapter 1'} · Read summary to unlock practice`
+            : `${t?.currentChapterLabel ?? 'Chương 1'} · Đọc tổng kết để mở khóa ôn luyện`,
           progress: pct,
-          ctaLabel: 'Xem tổng kết →',
+          ctaLabel: isEn ? 'View summary →' : 'Xem tổng kết →',
           actionId: 'DSH-02',
+          kind: 'FinishSummary',
+        };
+      }
+      if (r.action === 'open_library_or_tasks') {
+        return {
+          eyebrow: isEn ? 'KNOWLEDGE LIBRARY' : 'THƯ VIỆN KIẾN THỨC',
+          title: t?.title ?? (isEn ? 'Preparing topic' : 'Chủ đề đang chuẩn bị'),
+          subtitle: isEn
+            ? 'Open Library to check processing progress or add lessons'
+            : 'Mở Thư viện để xem tiến trình xử lý hoặc thêm bài học',
+          progress: pct,
+          ctaLabel: isEn ? 'Open Library →' : 'Mở Thư viện →',
+          actionId: 'DSH-02',
+          kind: 'OpenLibrary',
+        };
+      }
+      if (r.action === 'pick_topic') {
+        return {
+          eyebrow: isEn ? 'SELECT TOPIC' : 'CHỌN CHỦ ĐỀ',
+          title: isEn ? 'Choose a topic to start learning' : 'Chọn chủ đề để bắt đầu học',
+          subtitle: isEn ? `${topics.length} topics available in library` : `${topics.length} chủ đề hiện có trong thư viện`,
+          progress: pct,
+          ctaLabel: isEn ? 'Choose topic →' : 'Chọn chủ đề →',
+          actionId: 'DSH-02',
+          kind: 'PickTopic',
+        };
+      }
+      if (r.action === 'import_first') {
+        return {
+          eyebrow: isEn ? 'GET STARTED' : 'BẮT ĐẦU',
+          title: isEn ? 'Import your first document' : 'Nhập tài liệu đầu tiên',
+          subtitle: isEn ? 'Add PDF, DOCX, or Markdown to create a study path' : 'Thêm PDF, DOCX hoặc Markdown để tạo lộ trình học',
+          progress: 0,
+          ctaLabel: isEn ? 'Import document →' : 'Nhập tài liệu →',
+          actionId: 'DSH-02',
+          kind: 'ImportFirst',
         };
       }
       return {
-        eyebrow: 'HỌC TIẾP',
-        title: t?.title ?? 'Bắt đầu học',
-        subtitle: t ? `${t.currentChapterLabel} · ${t.completedLessons}/${t.validLessons} bài` : 'Bắt đầu bài học',
+        eyebrow: m.dashboard.continueEyebrow,
+        title: t?.title ?? (settingsStore.values['appearance.locale'] === 'en' ? 'Start learning' : 'Bắt đầu học'),
+        subtitle: t
+          ? `${t.currentChapterLabel} · ${t.completedLessons}/${t.validLessons} ${settingsStore.values['appearance.locale'] === 'en' ? 'lessons' : 'bài'}`
+          : settingsStore.values['appearance.locale'] === 'en'
+            ? 'Start lesson'
+            : 'Bắt đầu bài học',
         progress: pct,
-        ctaLabel: 'Học tiếp →',
+        ctaLabel: m.dashboard.continueBtn,
         actionId: 'DSH-02',
+        kind: 'StartReading',
       };
     }
     const t0 = topics[0];
     return {
-      eyebrow: 'HỌC TIẾP',
-      title: t0?.title ?? 'AI & Prompt',
-      subtitle: t0 ? `${t0.currentChapterLabel} · ${t0.completedLessons}/${t0.validLessons} bài` : 'Chương 1 · Bài 3 · Slide 2/5',
-      progress: t0 && t0.validLessons > 0 ? Math.round((100 * t0.completedLessons) / t0.validLessons) : 22,
-      ctaLabel: 'Học tiếp →',
+      eyebrow: m.dashboard.continueEyebrow,
+      title: t0?.title ?? (settingsStore.values['appearance.locale'] === 'en' ? 'Start learning' : 'Bắt đầu học'),
+      subtitle: t0
+        ? `${t0.currentChapterLabel} · ${t0.completedLessons}/${t0.validLessons} ${settingsStore.values['appearance.locale'] === 'en' ? 'lessons' : 'bài'}`
+        : settingsStore.values['appearance.locale'] === 'en'
+          ? 'No learning data yet'
+          : 'Chưa có dữ liệu học tập',
+      progress: t0 && t0.validLessons > 0 ? Math.round((100 * t0.completedLessons) / t0.validLessons) : 0,
+      ctaLabel: m.dashboard.continueBtn,
       actionId: 'DSH-02',
+      kind: 'StartReading',
     };
   });
 
@@ -146,6 +212,7 @@
         subtitle: 'Đang dở · 8/24 thẻ đã đánh giá',
         ctaLabel: 'Tiếp tục ôn tập',
         actionId: 'DSH-05',
+        disabled: false,
       };
     }
     if (variant === 'complete') {
@@ -155,31 +222,53 @@
         subtitle: 'Đã hết thẻ đến hạn hôm nay',
         ctaLabel: 'Học thẻ mới',
         actionId: 'DSH-08',
+        disabled: false,
       };
     }
     if (snapshot) {
       const dr = snapshot.daily_review;
       const due = snapshot.due_count;
-      const isResume = dr.kind === 'ResumeDue' || dr.kind === 'ResumeNew' || dr.kind === 'ResumeWaiting';
-      const isLearnNew = dr.kind === 'StartNew' || dr.kind === 'ResumeNew';
-      return {
-        eyebrow: 'ÔN TẬP HÔM NAY',
-        bigNumber: `${due} thẻ`,
-        subtitle: isResume
-          ? `Đang dở · còn ${dr.remaining ?? due} thẻ trong phiên`
+      const isNone = dr.action === 'none';
+      const isResume =
+        dr.action === 'resume_due' || dr.action === 'resume_new' || dr.action === 'resume_extra';
+      const isLearnNew = dr.action === 'start_new' || dr.action === 'resume_new';
+      const isExtra = dr.action === 'start_extra' || dr.action === 'resume_extra';
+      const blocked = dr.reason === 'session_temporarily_blocked';
+      const subtitle = blocked ? (isEn ? 'This session is temporarily blocked. Keep it or finish the completed portion.' : 'Phiên đang tạm khóa. Có thể giữ lại hoặc kết thúc phần đã làm.') : isNone
+        ? (isEn ? 'Complete lessons and chapter summary to unlock review cards' : 'Hoàn thành bài học và tổng kết chương để mở khóa thẻ ôn')
+        : isResume
+          ? dr.waiting_only
+            ? (isEn ? 'Waiting for short-interval cards in session' : 'Đang chờ thẻ lặp ngắn hạn trong phiên')
+            : (isEn ? 'Unfinished review session today' : 'Phiên ôn tập đang dở hôm nay')
           : due === 0
-            ? 'Đã hết thẻ đến hạn hôm nay'
-            : `${snapshot.due_topic_count ?? dueTopicCount} chủ đề đã học`,
-        ctaLabel: isResume ? 'Tiếp tục ôn tập' : isLearnNew ? 'Học thẻ mới' : 'Bắt đầu ôn tập',
+            ? isExtra
+              ? (isEn ? 'No due cards · extra study available' : 'Đã hết thẻ đến hạn · có thể ôn thêm')
+              : (isEn ? 'No cards due today' : 'Đã hết thẻ đến hạn hôm nay')
+            : (isEn ? `${snapshot.due_topic_count ?? dueTopicCount} topics studied` : `${snapshot.due_topic_count ?? dueTopicCount} chủ đề đã học`);
+      return {
+        eyebrow: m.dashboard.reviewTodayEyebrow,
+        bigNumber: isEn ? `${due} cards` : `${due} thẻ`,
+        subtitle,
+        ctaLabel: blocked ? (isEn ? 'View blocked session' : 'Xem phiên tạm khóa') : isNone
+          ? (isEn ? 'No cards ready' : 'Chưa có thẻ sẵn sàng')
+          : isResume
+            ? m.dashboard.resumeReviewBtn
+            : isLearnNew
+              ? m.dashboard.newCardsBtn
+              : isExtra
+                ? (isEn ? 'Study extra' : 'Ôn thêm')
+                : m.dashboard.startReviewBtn,
         actionId: isResume ? 'DSH-05' : isLearnNew ? 'DSH-08' : 'DSH-04',
+        disabled: isNone,
       };
     }
     return {
-      eyebrow: 'ÔN TẬP HÔM NAY',
-      bigNumber: `${dueCount} thẻ`,
-      subtitle: `${dueTopicCount} chủ đề đã học`,
-      ctaLabel: 'Bắt đầu ôn tập',
+      eyebrow: m.dashboard.reviewTodayEyebrow,
+      bigNumber: isEn ? `${dueCount} cards` : `${dueCount} thẻ`,
+      subtitle: isEn ? `${dueTopicCount} topics studied` : `${dueTopicCount} chủ đề đã học`,
+      ctaLabel: m.dashboard.startReviewBtn,
       actionId: 'DSH-04',
+      disabled: false,
     };
   });
 </script>
@@ -193,12 +282,12 @@
 {:else}
   <div class="dsh" data-ui-id="UI-005" data-state={variant}>
     <div class="dsh__hero">
-      <h1 class="t-page-title">Không gian học tập</h1>
-      <p class="t-muted">Tiếp tục học và củng cố kiến thức.</p>
+      <h1 class="t-page-title">{m.dashboard.heading}</h1>
+      <p class="t-muted">{m.dashboard.subtitle}</p>
     </div>
 
-    <section class="dsh__section" aria-label="Học tập hôm nay">
-      <h2 class="t-section-title">Học tập hôm nay</h2>
+    <section class="dsh__section" aria-label={m.dashboard.studyToday}>
+      <h2 class="t-section-title">{m.dashboard.studyToday}</h2>
       <div class="dsh__today" class:dsh__today--stack={!layout.dashboardTwoCol}>
         <div class="k-card dsh__study-card">
           <span class="t-eyebrow">{studyCardData.eyebrow}</span>
@@ -211,7 +300,7 @@
             <Button
               variant="primary"
               actionId={studyCardData.actionId}
-              onclick={() => onContinueStudy(targetStudyTopic?.id ?? 'topic-ai-prompt')}
+              onclick={() => onContinueStudy(targetStudyTopic?.id ?? '', studyCardData.kind)}
             >
               {studyCardData.ctaLabel}
             </Button>
@@ -223,7 +312,12 @@
           <div class="dsh__due-num">{dueCardData.bigNumber}</div>
           <p class="dsh__due-sub">{dueCardData.subtitle}</p>
           <div class="dsh__card-cta">
-            <Button variant="secondary" actionId={dueCardData.actionId} onclick={onStartReview}>
+            <Button
+              variant="secondary"
+              actionId={dueCardData.actionId}
+              disabled={dueCardData.disabled}
+              onclick={() => onStartReview(dueCardData.actionId)}
+            >
               {dueCardData.ctaLabel}
             </Button>
           </div>
@@ -231,11 +325,11 @@
       </div>
     </section>
 
-    <section class="dsh__section" aria-label="Chủ đề gần đây">
+    <section class="dsh__section" aria-label={topicsHeading}>
       <div class="dsh__section-head">
-        <h2 class="t-section-title">Chủ đề gần đây</h2>
+        <h2 class="t-section-title">{topicsHeading}</h2>
         <button type="button" class="dsh__view-lib" data-action-id="DSH-07" onclick={onViewLibrary}>
-          Xem thư viện ›
+          {m.dashboard.viewLibrary}
         </button>
       </div>
       <div
@@ -254,7 +348,7 @@
             <span class="dsh__recent-title">{topic.title}</span>
             <span class="dsh__recent-meta">{topic.currentChapterLabel}</span>
             <span class="dsh__recent-count">
-              {topic.validLessons > 0 ? `${topic.completedLessons}/${topic.validLessons} bài` : '—'}
+              {topic.validLessons > 0 ? `${topic.completedLessons}/${topic.validLessons} ${isEn ? 'lessons' : 'bài'}` : '—'}
             </span>
             <ProgressBar value={pct} height={5} ariaLabel={topic.title} />
           </button>
@@ -262,20 +356,26 @@
       </div>
     </section>
 
-    <section class="dsh__section" aria-label="Tiến độ tổng thể">
-      <h2 class="t-section-title">Tiến độ tổng thể</h2>
+    <section class="dsh__section" aria-label={m.dashboard.overallProgress}>
+      <h2 class="t-section-title">{m.dashboard.overallProgress}</h2>
       <div class="k-card dsh__strip" class:dsh__strip--wrap={!layout.dashboardTwoCol}>
         <div class="dsh__strip-topics">
-          <span class="dsh__strip-num">{topics.length} chủ đề</span>
-          <span class="t-caption">Thư viện kiến thức</span>
+          <span class="dsh__strip-num">{topics.length} {settingsStore.values['appearance.locale'] === 'en' ? 'topics' : 'chủ đề'}</span>
+          <span class="t-caption">{m.library.heading}</span>
         </div>
         <div class="dsh__strip-lessons">
           <div class="dsh__strip-row">
             <span class="dsh__strip-lesson-text">
-              {totalValid > 0 ? `${totalCompleted}/${totalValid} bài hoàn thành` : 'Chưa có bài học'}
+              {totalValid > 0
+                ? settingsStore.values['appearance.locale'] === 'en'
+                  ? `${totalCompleted}/${totalValid} lessons completed`
+                  : `${totalCompleted}/${totalValid} bài hoàn thành`
+                : settingsStore.values['appearance.locale'] === 'en'
+                  ? 'No lessons yet'
+                  : 'Chưa có bài học'}
             </span>
             <span class="dsh__strip-pct">
-              {overallPercent === null ? '—' : `${overallPercent}%`}
+              {overallPercent == null ? '—' : `${overallPercent}%`}
             </span>
           </div>
           <ProgressBar value={overallPercent ?? 0} height={5} ariaLabel="Tiến độ bài hoàn thành" />

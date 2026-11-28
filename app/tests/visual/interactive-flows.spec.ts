@@ -23,13 +23,16 @@ test.describe('Real Production App E2E Interactive Flows', () => {
     await expect(page.getByRole('dialog', { name: 'Nhập tài liệu' })).toBeVisible();
     await page.keyboard.press('Escape');
 
-    // 3b. Global shortcut Ctrl/Cmd+N -> opens Create Topic modal (POP-06)
+    // 3b. Global shortcut Ctrl/Cmd+N -> opens Create Topic modal (POP-06) and restores focus on Escape (F7)
+    const libTabBtn = page.getByRole('button', { name: 'Thư viện', exact: true });
+    await libTabBtn.focus();
     await page.keyboard.press('Control+n');
     await expect(page.getByRole('dialog', { name: 'Tạo chủ đề' })).toBeVisible();
     await page.keyboard.press('Escape');
+    await expect(libTabBtn).toBeFocused();
 
-    // 4. Switch to Library tab -> Topic Detail -> SourceViewer -> Sub-tabs
-    await page.getByRole('button', { name: 'Thư viện', exact: true }).click();
+    // 4. Switch to Library tab -> Topic Detail -> SourceViewer -> Sub-tabs & Editor toolbar
+    await libTabBtn.click();
     await expect(page.getByText('Thư viện kiến thức')).toBeVisible();
     await page.getByText('AI & Prompt').first().click();
     await expect(page.getByText('Tài liệu nguồn')).toBeVisible();
@@ -42,6 +45,12 @@ test.describe('Real Production App E2E Interactive Flows', () => {
     await page.getByRole('tab', { name: /Flashcard/ }).click();
     await page.getByRole('tab', { name: /Q&A/ }).click();
     await page.getByRole('tab', { name: /Mini Game/ }).click();
+    await page.getByRole('tab', { name: /Nội dung/ }).click();
+    await page.getByRole('button', { name: /Chỉnh sửa nâng cao/ }).click();
+    await page.getByRole('button', { name: 'Sửa bài' }).first().click();
+    await page.getByRole('button', { name: 'In đậm' }).click();
+    await expect(page.locator('.ed__textarea')).toHaveValue(/\*\*chữ đậm\*\*/);
+    await page.getByRole('button', { name: '← Quay lại' }).click();
 
     // 5. Switch to Learning tab -> Slide -> Summary -> Post-Chapter -> Flashcard (verify no hidden answer leak)
     await page.getByRole('button', { name: 'Học tập', exact: true }).click();
@@ -68,6 +77,16 @@ test.describe('Real Production App E2E Interactive Flows', () => {
     const afterFlip = await page.getByTestId('flashcard-session-view').innerText();
     expect(afterFlip).toContain('Quên');
     expect(afterFlip).toContain('Tốt');
+
+    await page.getByRole('button', { name: 'Tùy chọn phiên học' }).click();
+    await page.getByText('Đánh dấu nội dung cần kiểm tra…', { exact: true }).click();
+    const report = page.getByRole('dialog', { name: 'Đánh dấu nội dung cần kiểm tra' });
+    await expect(report).toBeVisible();
+    await page.keyboard.press('2');
+    await page.keyboard.press('Space');
+    await expect(report).toBeVisible();
+    expect(await page.getByTestId('flashcard-session-view').innerText()).toBe(afterFlip);
+    await page.keyboard.press('Escape');
 
     // Enter Q&A -> select answer & check
     await page.getByRole('button', { name: /Q&A/ }).first().click();

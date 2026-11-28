@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+  import { untrack } from 'svelte';
   import Button from '../primitives/Button.svelte';
   import IconButton from '../primitives/IconButton.svelte';
   import Input from '../primitives/Input.svelte';
@@ -7,7 +10,9 @@
   import ProgressBar from '../primitives/ProgressBar.svelte';
   import StatusBadge, { type BadgeTone } from '../primitives/StatusBadge.svelte';
   import ContextMenu, { type MenuOption } from '../primitives/ContextMenu.svelte';
-  import { normalizeSearchText } from '../../lib/i18n';
+  import { getMessages, normalizeSearchText } from '../../lib/i18n';
+  import { appStore } from '../../lib/stores/app-state.svelte';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import type { LayoutMetrics } from '../../lib/stores/layout';
   import type { FolderItem, TopicItem, TopicReadiness } from '../../lib/types/domain';
 
@@ -17,6 +22,7 @@
     layout: LayoutMetrics;
     initialQuery?: string;
     initialSelectedIds?: string[];
+    selectionReset?: number;
     onOpenTopic: (topicId: string) => void;
     onQuickAction: (topic: TopicItem) => void;
     onOpenCreateTopic: () => void;
@@ -32,6 +38,7 @@
     layout,
     initialQuery = '',
     initialSelectedIds = [],
+    selectionReset = 0,
     onOpenTopic,
     onQuickAction,
     onOpenCreateTopic,
@@ -41,38 +48,73 @@
     onBulkAction,
   }: Props = $props();
 
-  let query = $state('');
-  let folderFilter = $state('all');
-  let statusFilter = $state('all');
-  let sortBy = $state('recent');
+  const m = $derived(getMessages(settingsStore.values['appearance.locale']));
+  let query = $state(appStore.libraryFilterQuery);
+  let folderFilter = $state(appStore.libraryFilterFolder);
+  let statusFilter = $state(appStore.libraryFilterStatus);
+  let sortBy = $state(appStore.librarySort);
   let selectedIds = $state<string[]>([]);
+  let lastSelectionReset = untrack(() => selectionReset);
+  $effect(() => {
+    if (selectionReset !== lastSelectionReset) { selectedIds = []; lastSelectionReset = selectionReset; }
+    const valid = new Set(topics.map(topic => topic.id));
+    const selected = untrack(() => selectedIds);
+    if (selected.some(id => !valid.has(id))) selectedIds = selected.filter(id => valid.has(id));
+  });
   let createMenuOpen = $state(false);
   let openRowMenuId = $state<string | null>(null);
 
+  let initialSelectionApplied = false;
   $effect(() => {
-    query = initialQuery;
-    selectedIds = [...initialSelectedIds];
+    if (initialQuery) query = initialQuery;
+    if (!initialSelectionApplied) {
+      selectedIds = [...initialSelectedIds];
+      initialSelectionApplied = true;
+    }
+  });
+
+  $effect(() => {
+    appStore.libraryFilterQuery = query;
+    appStore.libraryFilterFolder = folderFilter;
+    appStore.libraryFilterStatus = statusFilter;
+    appStore.librarySort = sortBy;
+  });
+
+  $effect(() => {
+    const validIds = new Set(filtered.map((t) => t.id));
+    const currentSelected = untrack(() => selectedIds);
+    const pruned = currentSelected.filter((id) => validIds.has(id));
+    if (pruned.length !== currentSelected.length) {
+      selectedIds = pruned;
+    }
+  });
+
+  $effect(() => {
+    const curFolder = untrack(() => folderFilter);
+    if (curFolder !== 'all' && !folders.some((f) => f.id === curFolder)) {
+      folderFilter = 'all';
+    }
   });
 
   const folderOptions = $derived([
-    { value: 'all', label: 'Tất cả thư mục' },
+    { value: 'all', label: t("Tất cả thư mục") },
     ...folders.map((f) => ({ value: f.id, label: f.name })),
   ]);
 
-  const statusOptions = [
-    { value: 'all', label: 'Trạng thái' },
-    { value: 'ready', label: 'Sẵn sàng học' },
-    { value: 'needs_review', label: 'Cần kiểm tra' },
-    { value: 'processing', label: 'Đang xử lý' },
-    { value: 'no_lessons', label: 'Chưa có bài học' },
-  ];
+  const statusOptions = $derived([
+    { value: 'all', label: t("Trạng thái") },
+    { value: 'ready', label: t("Sẵn sàng học") },
+    { value: 'needs_review', label: t("Cần kiểm tra") },
+    { value: 'processing', label: t("Đang xử lý") },
+    { value: 'no_lessons', label: t("Chưa có bài học") },
+  ]);
 
-  const sortOptions = [
-    { value: 'recent', label: 'Gần đây nhất' },
-    { value: 'az', label: 'Tên A–Z' },
-    { value: 'za', label: 'Tên Z–A' },
-    { value: 'progress_desc', label: 'Tiến độ cao → thấp' },
-  ];
+  const sortOptions = $derived([
+    { value: 'recent', label: t("Gần đây nhất") },
+    { value: 'az', label: t("Tên A–Z") },
+    { value: 'za', label: t("Tên Z–A") },
+    { value: 'progress_desc', label: t("Tiến độ cao → thấp") },
+  ]);
 
   const filtered = $derived.by(() => {
     const q = normalizeSearchText(query);
@@ -129,22 +171,22 @@
   }
 
   function statusMeta(readiness: TopicReadiness): { label: string; tone: BadgeTone } {
-    if (readiness === 'ready') return { label: 'Sẵn sàng học', tone: 'success' };
-    if (readiness === 'needs_review') return { label: 'Cần kiểm tra', tone: 'warning' };
-    if (readiness === 'processing') return { label: 'Đang xử lý', tone: 'neutral' };
-    return { label: 'Chưa có bài học', tone: 'neutral' };
+    if (readiness === 'ready') return { label: t("Sẵn sàng học"), tone: 'success' };
+    if (readiness === 'needs_review') return { label: t("Cần kiểm tra"), tone: 'warning' };
+    if (readiness === 'processing') return { label: t("Đang xử lý"), tone: 'neutral' };
+    return { label: t("Chưa có bài học"), tone: 'neutral' };
   }
 
   function buildTopicMenu(topic: TopicItem): MenuOption[] {
     return [
-      { id: 'open', label: 'Mở chi tiết', onSelect: () => onOpenTopic(topic.id) },
+      { id: 'open', label: t("Mở chi tiết"), onSelect: () => onOpenTopic(topic.id) },
       { id: 'study', label: topic.quickActionLabel, onSelect: () => onQuickAction(topic) },
-      { id: 'edit', label: 'Chỉnh sửa thông tin', separatorBefore: true, onSelect: () => onTopicMenuAction('edit', topic) },
-      { id: 'move', label: 'Di chuyển thư mục', onSelect: () => onTopicMenuAction('move', topic) },
-      { id: 'duplicate', label: 'Nhân bản chủ đề', onSelect: () => onTopicMenuAction('duplicate', topic) },
-      { id: 'reprocess', label: 'Tổng hợp lại', onSelect: () => onTopicMenuAction('reprocess', topic) },
-      { id: 'export', label: 'Xuất kiến thức (JSON)', onSelect: () => onTopicMenuAction('export', topic) },
-      { id: 'delete', label: 'Xóa chủ đề', destructive: true, separatorBefore: true, onSelect: () => onTopicMenuAction('delete', topic) },
+      { id: 'edit', label: t("Chỉnh sửa thông tin"), separatorBefore: true, onSelect: () => onTopicMenuAction('edit', topic) },
+      { id: 'move', label: t("Di chuyển thư mục"), onSelect: () => onTopicMenuAction('move', topic) },
+      { id: 'duplicate', label: t("Nhân bản chủ đề"), onSelect: () => onTopicMenuAction('duplicate', topic) },
+      { id: 'reprocess', label: t("Tổng hợp lại"), onSelect: () => onTopicMenuAction('reprocess', topic) },
+      { id: 'export', label: t("Xuất kiến thức (JSON)"), onSelect: () => onTopicMenuAction('export', topic) },
+      { id: 'delete', label: t("Xóa chủ đề"), destructive: true, separatorBefore: true, onSelect: () => onTopicMenuAction('delete', topic) },
     ];
   }
 </script>
@@ -152,25 +194,29 @@
 <div class="lib" data-ui-id="UI-006">
   <div class="lib__top">
     <div>
-      <h1 class="t-page-title">Thư viện kiến thức</h1>
-      <p class="t-muted">Kiến thức của bạn, sẵn sàng để học.</p>
+      <h1 class="t-page-title">{m.library.heading}</h1>
+      <p class="t-muted">{m.library.subtitle}</p>
     </div>
 
     <div class="lib__create-wrap">
       <Button
         variant="secondary"
         actionId="LIB-02"
-        onclick={() => (createMenuOpen = !createMenuOpen)}
+        onclick={(e) => {
+          e.stopPropagation();
+          openRowMenuId = null;
+          createMenuOpen = !createMenuOpen;
+        }}
       >
-        + Tạo mới
+        {m.common.createNew}
       </Button>
       {#if createMenuOpen}
         <div class="lib__menu-pop">
           <ContextMenu
             width={200}
             items={[
-              { id: 'new-topic', label: 'Chủ đề mới', shortcut: '⌘N', onSelect: onOpenCreateTopic },
-              { id: 'new-folder', label: 'Thư mục mới', onSelect: onOpenCreateFolder },
+              { id: 'new-topic', label: t("Chủ đề mới"), shortcut: '⌘N', onSelect: onOpenCreateTopic },
+              { id: 'new-folder', label: t("Thư mục mới"), onSelect: onOpenCreateFolder },
             ]}
             onClose={() => (createMenuOpen = false)}
           />
@@ -184,7 +230,7 @@
       <Input
         type="search"
         leadingIcon="search"
-        placeholder="Tìm chủ đề/tài liệu…"
+        placeholder={m.library.searchPlaceholder}
         clearable
         bind:value={query}
         actionId="LIB-03"
@@ -212,49 +258,66 @@
   </div>
 
   {#if selectedIds.length > 0}
-    <div class="lib__bulk-bar" role="region" aria-label="Thao tác nhiều chủ đề">
-      <span class="lib__bulk-count">Đã chọn {selectedIds.length} chủ đề</span>
+    <div class="lib__bulk-bar" role="region" aria-label={t("Thao tác nhiều chủ đề")}>
+      <span class="lib__bulk-count">{t("Đã chọn")} {selectedIds.length} {t("chủ đề")}</span>
       <div class="lib__bulk-actions">
-        <Button variant="secondary" size="sm" actionId="LIB-BULK.move" onclick={() => onBulkAction('move', selectedIds)}>
-          Di chuyển
+        <Button
+          variant="secondary"
+          size="sm"
+          actionId="LIB-BULK.move"
+          onclick={() => {
+            const ids = [...selectedIds];
+            onBulkAction('move', ids);
+          }}
+        >
+          {t("Di chuyển")}
         </Button>
-        <Button variant="secondary" size="sm" actionId="LIB-BULK.export" onclick={() => onBulkAction('export', selectedIds)}>
-          Xuất
+        <Button
+          variant="secondary"
+          size="sm"
+          actionId="LIB-BULK.export"
+          onclick={() => {
+            const ids = [...selectedIds];
+            selectedIds = [];
+            onBulkAction('export', ids);
+          }}
+        >
+          {t("Xuất")}
         </Button>
         <Button variant="destructive" size="sm" actionId="LIB-BULK.delete" onclick={() => onBulkAction('delete', selectedIds)}>
-          Xóa
+          {t("Xóa")}
         </Button>
         <Button variant="ghost" size="sm" actionId="LIB-BULK.clear" onclick={() => (selectedIds = [])}>
-          Bỏ chọn
+          {t("Bỏ chọn")}
         </Button>
       </div>
     </div>
   {:else}
     <div class="lib__count-bar">
-      <span class="t-caption">{topics.length} chủ đề · {totalSources} tài liệu</span>
+      <span class="t-caption">{topics.length} {t("chủ đề ·")} {totalSources} {t("tài liệu")}</span>
       <button type="button" class="lib__folder-link" data-action-id="LIB-09" onclick={onOpenFolderManager}>
-        Quản lý thư mục ›
+        {t("Quản lý thư mục ›")}
       </button>
     </div>
   {/if}
 
   {#if filtered.length === 0}
     <div class="k-card lib__no-res">
-      <h2 class="t-card-title">Không tìm thấy chủ đề phù hợp</h2>
-      <p class="t-muted">Thử thay đổi từ khóa tìm kiếm hoặc xóa bộ lọc đang áp dụng.</p>
-      <Button variant="secondary" actionId="LIB-08" onclick={clearFilters}>Xóa bộ lọc</Button>
+      <h2 class="t-card-title">{t("Không tìm thấy chủ đề phù hợp")}</h2>
+      <p class="t-muted">{t("Thử thay đổi từ khóa tìm kiếm hoặc xóa bộ lọc đang áp dụng.")}</p>
+      <Button variant="secondary" actionId="LIB-08" onclick={clearFilters}>{t("Xóa bộ lọc")}</Button>
     </div>
   {:else}
     <div class="lib__table">
       {#if layout.libraryFullColumns}
         <div class="lib__thead">
           <div class="lib__col-check">
-            <Checkbox checked={allChecked} indeterminate={someChecked} ariaLabel="Chọn tất cả" actionId="LIB-11" onchange={toggleAll} />
+            <Checkbox checked={allChecked} indeterminate={someChecked} ariaLabel={t("Chọn tất cả")} actionId="LIB-11" onchange={toggleAll} />
           </div>
-          <div>Chủ đề</div>
-          <div>Thư mục</div>
-          <div>Tiến độ</div>
-          <div>Trạng thái</div>
+          <div>{t("Chủ đề")}</div>
+          <div>{t("Thư mục")}</div>
+          <div>{t("Tiến độ")}</div>
+          <div>{t("Trạng thái")}</div>
           <div></div>
         </div>
       {/if}
@@ -270,7 +333,7 @@
           <div class="lib__col-check">
             <Checkbox
               checked={selectedIds.includes(topic.id)}
-              ariaLabel="Chọn {topic.title}"
+              ariaLabel="{t("Chọn")} {topic.title}"
               actionId="LIB-11"
               entityId={topic.id}
               onchange={() => toggleRow(topic.id)}
@@ -286,9 +349,9 @@
           >
             <span class="lib__topic-name">{topic.title}</span>
             <span class="lib__topic-sub">
-              {topic.sources.length} tài liệu{topic.chapters.length > 0 ? ` · ${topic.chapters.length} chương` : ''}
+              {topic.sources.length} {t("tài liệu")}{topic.chapters.length > 0 ? ` · ${topic.chapters.length} ${settingsStore.values['appearance.locale'] === 'en' ? 'chapters' : 'chương'}` : ''}
               {#if !layout.libraryFullColumns}
-                · {topic.folderName} · {topic.validLessons > 0 ? `${topic.completedLessons}/${topic.validLessons} bài` : '—'}
+                · {topic.folderName} · {topic.validLessons > 0 ? `${topic.completedLessons}/${topic.validLessons} ${settingsStore.values['appearance.locale'] === 'en' ? 'lessons' : 'bài'}` : '—'}
               {/if}
             </span>
           </button>
@@ -297,7 +360,7 @@
             <div class="lib__col-folder">{topic.folderName}</div>
             <div class="lib__col-prog">
               <span class="lib__prog-label">
-                {topic.validLessons > 0 ? `${topic.completedLessons}/${topic.validLessons} bài` : '—'}
+                {topic.validLessons > 0 ? `${topic.completedLessons}/${topic.validLessons} ${settingsStore.values['appearance.locale'] === 'en' ? 'lessons' : 'bài'}` : '—'}
               </span>
               <ProgressBar value={pct} height={4} ariaLabel={topic.title} />
             </div>
@@ -319,10 +382,16 @@
             <div class="lib__row-menu-wrap">
               <IconButton
                 icon="more-horizontal"
-                ariaLabel="Thao tác cho {topic.title}"
+                ariaLabel="{t("Thao tác cho")} {topic.title}"
+                ariaHaspopup="menu"
+                ariaExpanded={openRowMenuId === topic.id}
                 actionId="LIB-12"
                 entityId={topic.id}
-                onclick={() => (openRowMenuId = openRowMenuId === topic.id ? null : topic.id)}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  createMenuOpen = false;
+                  openRowMenuId = openRowMenuId === topic.id ? null : topic.id;
+                }}
               />
               {#if openRowMenuId === topic.id}
                 <div class="lib__menu-pop">
@@ -432,7 +501,7 @@
   .lib__thead,
   .lib__row {
     display: grid;
-    grid-template-columns: 44px minmax(220px, 1.8fr) 130px 130px 130px auto;
+    grid-template-columns: 44px minmax(220px, 1.8fr) 130px 130px 130px 168px;
     align-items: center;
     gap: 12px;
     padding: 0 12px;

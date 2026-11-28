@@ -6,13 +6,26 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Strict TXT extractor supporting UTF-8 (with/without BOM) and UTF-16 LE/BE BOM.
 /// Rejects invalid encodings cleanly rather than producing mojibake (Spec B §3, IV3-15).
-pub fn extract_text(path: &Path, display_name: &str) -> Result<ExtractedDocument, DomainError> {
-    let bytes = fs::read(path)
+const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_txt_bytes(path: &Path) -> Result<Vec<u8>, DomainError> {
+    let meta = fs::metadata(path)
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
-    extract_text_bytes(&bytes, display_name)
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err(DomainError::new("UNSUPPORTED_FORMAT", "Tệp văn bản vượt quá giới hạn 64 MB.", false));
+    }
+    fs::read(path).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))
 }
 
-pub fn extract_text_bytes(bytes: &[u8], display_name: &str) -> Result<ExtractedDocument, DomainError> {
+pub fn extract_text(path: &Path, display_name: &str) -> Result<ExtractedDocument, DomainError> {
+    extract_text_bytes(&read_txt_bytes(path)?, display_name)
+}
+
+pub fn read_text_for_view(path: &Path) -> Result<String, DomainError> {
+    decode_text(&read_txt_bytes(path)?)
+}
+
+fn decode_text(bytes: &[u8]) -> Result<String, DomainError> {
     if bytes.is_empty() {
         return Err(DomainError::new(
             "UNSUPPORTED_FORMAT",
@@ -41,6 +54,11 @@ pub fn extract_text_bytes(bytes: &[u8], display_name: &str) -> Result<ExtractedD
             })?
     };
 
+    Ok(decoded.replace("\r\n", "\n"))
+}
+
+pub fn extract_text_bytes(bytes: &[u8], display_name: &str) -> Result<ExtractedDocument, DomainError> {
+    let decoded = decode_text(bytes)?;
     let normalized_full = decoded.replace("\r\n", "\n");
     let mut blocks = Vec::new();
     let mut order = 0usize;
@@ -57,7 +75,13 @@ pub fn extract_text_bytes(bytes: &[u8], display_name: &str) -> Result<ExtractedD
         }
         let norm: String = trimmed.nfc().collect();
         let id = format!("txt-b{}", order);
-        let is_heading = norm.len() <= 80 && !norm.contains('\n') && !norm.ends_with('.');
+        let is_heading = norm.len() <= 80
+            && !norm.contains('\n')
+            && !norm.ends_with('.')
+            && !norm.contains(" là ")
+            && !norm.contains(" is ")
+            && !norm.contains(": ")
+            && norm.chars().any(|c| c.is_alphabetic());
         blocks.push(ExtractedBlock {
             id: id.clone(),
             order,

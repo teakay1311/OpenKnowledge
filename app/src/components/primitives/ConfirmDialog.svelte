@@ -5,6 +5,8 @@
 
   interface Props {
     title: string;
+    busy?: boolean;
+    confirmDisabled?: boolean;
     description: string;
     impactItems?: readonly string[];
     confirmLabel: string;
@@ -22,6 +24,8 @@
 
   let {
     title,
+    busy = false,
+    confirmDisabled = false,
     description,
     impactItems = [],
     confirmLabel,
@@ -48,7 +52,7 @@
   );
 </script>
 
-<ModalDialog {title} {width} {popId} {inlinePreview} onClose={onCancel}>
+<ModalDialog closeDisabled={busy} {title} {width} {popId} {inlinePreview} onClose={onCancel}>
   <p class="k-confirm__desc">{description}</p>
 
   {#if impactItems.length > 0}
@@ -70,6 +74,7 @@
 
   {#snippet footer()}
     <Button
+      disabled={busy}
       variant="secondary"
       actionId={popId ? `${popId}.cancel` : undefined}
       onclick={onCancel}
@@ -78,7 +83,7 @@
     </Button>
     <Button
       variant={destructive ? 'destructive' : 'primary'}
-      disabled={!canConfirm}
+      disabled={busy || confirmDisabled || !canConfirm}
       actionId={popId ? `${popId}.confirm` : undefined}
       onclick={onConfirm}
     >

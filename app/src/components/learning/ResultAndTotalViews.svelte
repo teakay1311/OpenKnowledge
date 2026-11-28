@@ -9,10 +9,13 @@
 
   export interface RealSessionResultSummary {
     total: number;
+    processedCount?: number;
     correct: number;
     wrong: number;
     skipped: number;
     assisted: number;
+    accuracyPercent?: number | null;
+    canUndoLast?: boolean;
     durationMinutes?: number;
     detailItems?: { id: string; text: string; correct: boolean }[];
   }
@@ -20,6 +23,7 @@
   interface Props {
     view: 'result-session' | 'result-progress' | 'total-review';
     variant?: ResultSessionVariant;
+    isPartial?: boolean;
     topic?: TopicItem;
     chapterIndex?: number;
     sessionSummary?: RealSessionResultSummary | null;
@@ -29,12 +33,14 @@
     onUndoLastCard?: () => void;
     onToggleDetail?: (open: boolean) => void;
     onBackToLearning?: () => void;
+    onNextChapter?: () => void;
     onStartPractice?: (kind: 'flashcard' | 'qa' | 'game') => void;
   }
 
   let {
     view,
     variant = 'qa',
+    isPartial = false,
     topic,
     chapterIndex = 0,
     sessionSummary = null,
@@ -44,22 +50,53 @@
     onUndoLastCard,
     onToggleDetail,
     onBackToLearning,
+    onNextChapter,
     onStartPractice,
   }: Props = $props();
 
   let detailFilter = $state<'all' | 'correct' | 'wrong'>('all');
 
+  $effect(() => {
+    void view;
+    void sessionSummary;
+    void detailOpen;
+    detailFilter = 'all';
+  });
+
   const activeChapter = $derived(topic?.chapters[chapterIndex] ?? topic?.chapters[0]);
   const chTitle = $derived(activeChapter?.title ?? 'Chương 1');
-  const chDoneLessons = $derived(activeChapter?.lessons.filter((l) => l.completed).length ?? 3);
-  const chTotalLessons = $derived(activeChapter?.lessons.length ?? 3);
+  const chDoneLessons = $derived(
+    topic ? (activeChapter?.lessons.filter((l) => l.completed).length ?? 0) : 3,
+  );
+  const chTotalLessons = $derived(topic ? (activeChapter?.lessons.length ?? 0) : 3);
   const topicDoneChapters = $derived(
     topic?.chapters.filter((c) => c.summaryCompleted && c.lessons.every((l) => l.completed)).length ?? 1,
   );
+  const eligibleFlashcards = $derived(topic?.flashcards.filter(item => item.practiceEligible === true) ?? []);
+  const eligibleQuestions = $derived(topic?.questions.filter(item => item.practiceEligible === true) ?? []);
+  const eligibleGames = $derived(topic?.games?.filter(item => item.practiceEligible === true) ?? []);
   const topicTotalChapters = $derived(topic?.chapters.length ?? 3);
+  const chFlashcardCount = $derived(
+    activeChapter
+      ? (activeChapter.flashcardCount ??
+        (topic?.flashcards.filter((f) => !f.chapterId || f.chapterId === activeChapter.id).length ?? 0))
+      : (topic?.flashcards.length ?? 0),
+  );
+  const chQaCount = $derived(
+    activeChapter
+      ? (activeChapter.qaCount ??
+        (topic?.questions.filter((q) => !q.chapterId || q.chapterId === activeChapter.id).length ?? 0))
+      : (topic?.questions.length ?? 0),
+  );
+  const chGameCount = $derived(
+    activeChapter
+      ? (activeChapter.gameCount ??
+        ((topic?.games ?? []).filter((g) => !g.chapterId || g.chapterId === activeChapter.id).length ?? 0))
+      : ((topic?.games ?? []).length ?? 0),
+  );
 
   const sessionMeta = $derived.by(() => {
-    const sub = `${topic?.title ?? 'AI & Prompt'} · ${chTitle}`;
+    const sub = `${topic?.title ?? 'Chủ đề'} · ${chTitle}`;
     if (variant === 'slide') {
       const slideDone = activeChapter?.lessons.reduce((s, l) => s + l.slideCount, 0) ?? 8;
       return {
@@ -74,15 +111,32 @@
         secondary: 'Ôn lại kiến thức',
       };
     }
+    if (variant === 'partial' || isPartial) {
+      const total = sessionSummary ? sessionSummary.total : 10;
+      const processed = sessionSummary ? (sessionSummary.processedCount ?? (sessionSummary.correct + sessionSummary.wrong)) : 6;
+      const ok = sessionSummary ? sessionSummary.correct : 4;
+      const rem = Math.max(0, total - processed);
+      return {
+        title: 'Kết quả phần đã học',
+        subtitle: sub,
+        stats: [
+          { value: `${processed}/${total}`, label: 'Đã xử lý' },
+          { value: processed > 0 ? `${ok}/${processed}` : '—', label: 'Đúng độc lập' },
+          { value: String(rem), label: 'Chưa xử lý' },
+        ],
+        primary: variant === 'flash' ? 'Tiếp tục ôn tập' : variant === 'game' ? 'Chơi lại' : 'Làm lại câu sai',
+        secondary: 'Quay về Học tập',
+      };
+    }
     if (variant === 'flash') {
-      const total = sessionSummary ? sessionSummary.total : 12;
+      const processed = sessionSummary ? (sessionSummary.processedCount ?? sessionSummary.total) : 12;
       const goodEasy = sessionSummary ? sessionSummary.correct : 9;
       const againHard = sessionSummary ? sessionSummary.wrong : 3;
       return {
         title: 'Hoàn thành phiên ghi nhớ',
         subtitle: sub,
         stats: [
-          { value: String(total), label: 'Thẻ đã đánh giá' },
+          { value: String(processed), label: 'Thẻ đã đánh giá' },
           { value: String(goodEasy), label: 'Tốt hoặc dễ' },
           { value: String(againHard), label: 'Quên hoặc khó' },
         ],
@@ -92,13 +146,14 @@
     }
     if (variant === 'game') {
       const total = sessionSummary ? sessionSummary.total : 5;
+      const processed = sessionSummary ? (sessionSummary.processedCount ?? total) : 5;
       const ok = sessionSummary ? sessionSummary.correct : 4;
       const retry = sessionSummary ? sessionSummary.wrong : 1;
       return {
         title: 'Hoàn thành trò chơi',
         subtitle: sub,
         stats: [
-          { value: `${total}/${total}`, label: 'Vòng đã chơi' },
+          { value: `${processed}/${total}`, label: 'Vòng đã chơi' },
           { value: `${ok}/${total}`, label: 'Đúng lần đầu' },
           { value: String(retry), label: 'Cần luyện lại' },
         ],
@@ -106,33 +161,19 @@
         secondary: 'Chọn trò chơi khác',
       };
     }
-    if (variant === 'partial') {
-      const total = sessionSummary ? sessionSummary.total : 10;
-      const processed = sessionSummary ? sessionSummary.correct + sessionSummary.wrong : 6;
-      const ok = sessionSummary ? sessionSummary.correct : 4;
-      const rem = Math.max(0, total - processed);
-      return {
-        title: 'Kết quả phần đã học',
-        subtitle: sub,
-        stats: [
-          { value: `${processed}/${total}`, label: 'Đã xử lý' },
-          { value: `${ok}/${Math.max(1, processed)}`, label: 'Đúng độc lập' },
-          { value: String(rem), label: 'Chưa xử lý' },
-        ],
-        primary: 'Làm lại câu sai',
-        secondary: 'Bắt đầu phiên mới',
-      };
-    }
     const total = sessionSummary ? sessionSummary.total : 10;
     const ok = sessionSummary ? sessionSummary.correct : 8;
     const wrong = sessionSummary ? sessionSummary.wrong : 2;
-    const pct = total > 0 ? Math.round((ok / total) * 100) : 0;
+    const pctLabel =
+      sessionSummary && sessionSummary.accuracyPercent !== undefined
+        ? (sessionSummary.accuracyPercent === null ? '—' : `${sessionSummary.accuracyPercent}%`)
+        : `${total > 0 ? Math.round((ok / total) * 100) : 0}%`;
     return {
       title: 'Hoàn thành kiểm tra kiến thức',
       subtitle: sub,
       stats: [
         { value: `${ok}/${total}`, label: 'Trả lời đúng' },
-        { value: `${pct}%`, label: 'Độ chính xác' },
+        { value: pctLabel, label: 'Độ chính xác' },
         { value: String(wrong), label: 'Câu cần luyện lại' },
       ],
       primary: 'Làm lại câu sai',
@@ -147,11 +188,45 @@
     { id: 'q4', text: 'Zero-shot sử dụng bao nhiêu ví dụ?', correct: false },
   ];
 
-  const detailItems = $derived(
-    sessionSummary?.detailItems && sessionSummary.detailItems.length > 0
-      ? sessionSummary.detailItems
-      : defaultDetailItems,
-  );
+  const isReadingResult = $derived(variant === 'slide' || view === 'result-progress');
+  const detailItems = $derived.by(() => {
+    if (sessionSummary?.detailItems && sessionSummary.detailItems.length > 0) {
+      return sessionSummary.detailItems;
+    }
+    if (variant === 'slide' && activeChapter?.lessons.length) {
+      return activeChapter.lessons.map((les) => ({
+        id: les.id,
+        text: `${les.title} (${les.slideCount} Slide)`,
+        correct: les.completed,
+      }));
+    }
+    if (view === 'result-progress' && topic) {
+      return topic.chapters.flatMap((ch) =>
+        ch.lessons.map((les) => ({
+          id: les.id,
+          text: `${ch.title} · ${les.title}`,
+          correct: les.completed,
+        })),
+      );
+    }
+    return topic ? [] : defaultDetailItems;
+  });
+
+  const detailPrimaryLabel = $derived.by(() => {
+    if (view === 'result-progress') return chapterIndex + 1 < (topic?.chapters.length ?? 0) ? 'Sang chương tiếp theo' : 'Tổng ôn';
+    if (variant === 'slide') return 'Học bài tiếp theo';
+    if (variant === 'flash') return 'Tiếp tục ôn tập';
+    if (variant === 'game') return 'Chơi lại';
+    return 'Làm lại các câu sai';
+  });
+
+  const availableProgressPractice = $derived.by<{ kind: 'game' | 'qa' | 'flashcard'; label: string } | null>(() => {
+    if (!topic) return { kind: 'game', label: 'Tiếp tục Mini Game' };
+    if (eligibleGames.some(item => !activeChapter || item.chapterId === activeChapter.id)) return { kind: 'game', label: 'Tiếp tục Mini Game' };
+    if (eligibleQuestions.some(item => !activeChapter || item.chapterId === activeChapter.id)) return { kind: 'qa', label: 'Tiếp tục Q&A' };
+    if (eligibleFlashcards.some(item => !activeChapter || item.chapterId === activeChapter.id)) return { kind: 'flashcard', label: 'Tiếp tục Flashcard' };
+    return null;
+  });
 
   const filteredDetails = $derived(
     detailItems.filter((item) => {
@@ -179,7 +254,7 @@
       {/each}
     </div>
 
-    {#if variant === 'flash'}
+    {#if variant === 'flash' && sessionSummary?.canUndoLast !== false}
       <div class="k-card res-undo-banner">
         <div>
           <div class="res-undo-banner__title">Hoàn tác lượt cuối</div>
@@ -199,14 +274,16 @@
 
     <div class="res-session__links">
       <Button variant="ghost" size="sm" onclick={() => onToggleDetail?.(true)}>Xem chi tiết</Button>
-      <Button variant="ghost" size="sm" onclick={onBackToLearning}>Quay về Học tập</Button>
+      {#if sessionMeta.secondary !== 'Quay về Học tập'}
+        <Button variant="ghost" size="sm" onclick={onBackToLearning}>Quay về Học tập</Button>
+      {/if}
     </div>
   </div>
 {:else if view === 'result-progress'}
   <div class="res-progress" data-testid="result-progress-view">
     <header class="res-progress__head">
       <h1 class="t-page-title">Kết quả {chTitle.toLowerCase()}</h1>
-      <p class="t-body-sm t-text-muted">{topic?.title ?? 'AI & Prompt'} · {chTitle}</p>
+      <p class="t-body-sm t-text-muted">{topic?.title ?? 'Chủ đề'} · {chTitle}</p>
     </header>
 
     <div class="res-progress__cards">
@@ -217,9 +294,9 @@
         </div>
       </div>
       <div class="k-card res-progress__kpi">
-        <div class="t-caption t-text-muted">Ôn luyện chương đã học</div>
+        <div class="t-caption t-text-muted">Hình thức ôn luyện khả dụng</div>
         <div class="res-progress__kpi-val t-tabular">
-          {(topic?.flashcards.length ? 1 : 0) + (topic?.questions.length ? 1 : 0)}/3 hình thức
+          {(chFlashcardCount > 0 ? 1 : 0) + (chQaCount > 0 ? 1 : 0) + (chGameCount > 0 ? 1 : 0)}/3 hình thức
         </div>
       </div>
     </div>
@@ -233,19 +310,19 @@
       <div class="res-progress__row">
         <span>Flashcard</span>
         <span class="t-body-sm t-text-muted">
-          {topic ? `${topic.flashcards.length} thẻ khả dụng` : '12 thẻ đã đánh giá'}
+          {topic ? (chFlashcardCount > 0 ? `${chFlashcardCount} thẻ khả dụng` : 'Chưa luyện') : '12 thẻ đã đánh giá'}
         </span>
       </div>
       <div class="res-progress__row">
         <span>Q&amp;A</span>
         <span class="t-body-sm t-text-muted">
-          {topic ? `${topic.questions.length} câu hỏi khả dụng` : '8/10 câu đúng độc lập'}
+          {topic ? (chQaCount > 0 ? `${chQaCount} câu hỏi khả dụng` : 'Chưa luyện') : '8/10 câu đúng độc lập'}
         </span>
       </div>
       <div class="res-progress__row">
         <span>Mini Game</span>
         <span class="t-body-sm t-text-muted">
-          {topic && (topic.games ?? []).length > 0 ? `${(topic.games ?? []).length} vòng khả dụng` : 'Chưa luyện'}
+          {topic && chGameCount > 0 ? `${chGameCount} vòng khả dụng` : 'Chưa luyện'}
         </span>
       </div>
     </section>
@@ -256,15 +333,31 @@
         <Button variant="ghost" onclick={() => onToggleDetail?.(true)}>Xem chi tiết</Button>
       </div>
       <div class="res-progress__footer-right">
-        <Button variant="secondary" onclick={onBackToLearning}>Sang chương tiếp theo</Button>
-        <Button variant="primary" onclick={() => onStartPractice?.('game')}>Tiếp tục Mini Game</Button>
+        <Button variant="secondary" onclick={onNextChapter ?? onBackToLearning}>Sang chương tiếp theo</Button>
+        <Button
+          variant="primary"
+          disabled={!availableProgressPractice}
+          onclick={() => {
+            if (availableProgressPractice) onStartPractice?.(availableProgressPractice.kind);
+          }}
+        >
+          {availableProgressPractice?.label ?? 'Chưa có bài ôn luyện'}
+        </Button>
       </div>
     </footer>
   </div>
 {:else}
   <div class="total-review" data-testid="total-review-view">
     <header class="total-review__head">
-      <h1 class="t-page-title">Tổng ôn {topic?.title ?? 'AI & Prompt'}</h1>
+      {#if onBackToLearning}
+        <div>
+          <Button variant="ghost" size="sm" onclick={onBackToLearning}>
+            <Icon name="arrow-left" size={14} />
+            Quay về Học tập
+          </Button>
+        </div>
+      {/if}
+      <h1 class="t-page-title">Tổng ôn {topic?.title ?? 'Chủ đề'}</h1>
       <p class="t-body-sm t-text-muted">Phạm vi: {topicDoneChapters}/{topicTotalChapters} chương đã hoàn thành phần đọc</p>
     </header>
 
@@ -315,22 +408,37 @@
     <section class="total-review__section">
       <h2 class="t-section-title">Ôn luyện</h2>
       <div class="k-card total-review__list">
-        <button type="button" class="total-review__action" onclick={() => onStartPractice?.('flashcard')}>
+        <button
+          type="button"
+          class="total-review__action"
+          disabled={Boolean(topic && eligibleFlashcards.length === 0)}
+          onclick={() => onStartPractice?.('flashcard')}
+        >
           <span>Ôn Flashcard</span>
           <span class="total-review__action-meta">
-            {topic ? `${topic.flashcards.length} thẻ` : '12 thẻ'} <Icon name="chevron-right" size={14} />
+            {topic ? `${eligibleFlashcards.length} thẻ` : '12 thẻ'} <Icon name="chevron-right" size={14} />
           </span>
         </button>
-        <button type="button" class="total-review__action total-review__row--bordered" onclick={() => onStartPractice?.('qa')}>
+        <button
+          type="button"
+          class="total-review__action total-review__row--bordered"
+          disabled={Boolean(topic && eligibleQuestions.length === 0)}
+          onclick={() => onStartPractice?.('qa')}
+        >
           <span>Kiểm tra tổng hợp</span>
           <span class="total-review__action-meta">
-            {topic ? `${topic.questions.length} câu` : '10 câu'} <Icon name="chevron-right" size={14} />
+            {topic ? `${eligibleQuestions.length} câu` : '10 câu'} <Icon name="chevron-right" size={14} />
           </span>
         </button>
-        <button type="button" class="total-review__action total-review__row--bordered" onclick={() => onStartPractice?.('game')}>
+        <button
+          type="button"
+          class="total-review__action total-review__row--bordered"
+          disabled={Boolean(topic && eligibleGames.length === 0)}
+          onclick={() => onStartPractice?.('game')}
+        >
           <span>Mini Game tổng hợp</span>
           <span class="total-review__action-meta">
-            {topic && (topic.games ?? []).length > 0 ? `${(topic.games ?? []).length} vòng` : '3 loại game'} <Icon name="chevron-right" size={14} />
+            {topic ? `${eligibleGames.length} vòng` : '3 loại game'} <Icon name="chevron-right" size={14} />
           </span>
         </button>
       </div>
@@ -343,12 +451,12 @@
     <div class="res-detail" data-testid="result-detail-panel">
       <div class="res-detail__bar">
         <span class="t-body-sm t-text-muted t-tabular">
-          Tất cả {detailItems.length} · Đúng {detailItems.filter((i) => i.correct).length} · Sai {detailItems.filter((i) => !i.correct).length}
+          Tất cả {detailItems.length} · {isReadingResult ? 'Hoàn thành' : 'Đúng'} {detailItems.filter((i) => i.correct).length} · {isReadingResult ? 'Chưa hoàn thành' : 'Sai'} {detailItems.filter((i) => !i.correct).length}
         </span>
         <div class="res-detail__filters" role="group" aria-label="Bộ lọc kết quả">
           <Button variant={detailFilter === 'all' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'all'; }}>Tất cả</Button>
-          <Button variant={detailFilter === 'correct' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'correct'; }}>Đúng</Button>
-          <Button variant={detailFilter === 'wrong' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'wrong'; }}>Sai</Button>
+          <Button variant={detailFilter === 'correct' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'correct'; }}>{isReadingResult ? 'Hoàn thành' : 'Đúng'}</Button>
+          <Button variant={detailFilter === 'wrong' ? 'secondary' : 'ghost'} size="sm" onclick={() => { detailFilter = 'wrong'; }}>{isReadingResult ? 'Chưa hoàn thành' : 'Sai'}</Button>
         </div>
       </div>
 
@@ -362,7 +470,7 @@
               <span>{item.text}</span>
             </div>
             <span class="t-caption" class:res-detail__mark--ok={item.correct} class:res-detail__mark--err={!item.correct}>
-              {item.correct ? 'Đúng · Xem lại' : 'Sai · Xem lại'}
+              {isReadingResult ? (item.correct ? 'Hoàn thành' : 'Chưa hoàn thành') : (item.correct ? 'Đúng' : 'Sai')}
             </span>
           </div>
         {/each}
@@ -370,7 +478,7 @@
 
       <footer class="res-detail__footer">
         <Button variant="secondary" onclick={() => onToggleDetail?.(false)}>Đóng</Button>
-        <Button variant="primary" onclick={onPrimaryAction}>Làm lại các câu sai</Button>
+        <Button variant="primary" onclick={view === 'result-progress' ? onNextChapter : onPrimaryAction}>{detailPrimaryLabel}</Button>
       </footer>
     </div>
   </SidePanel>

@@ -171,6 +171,7 @@ describe('Rust <-> TypeScript DTO Contracts', () => {
 
     const topic = mapTopicProjectionToTopicItem(rustTopic);
     expect(topic.chapters).toHaveLength(1);
+    expect(topic.chapters[0].summaryEntityId).toBe(rustTopic.entities.find(e => e.kind === 'summary')?.id);
     expect(topic.chapters[0].summaryCompleted).toBe(true);
     expect(topic.chapters[0].summarySlide?.templateId).toBe('S-T08');
     const slidePayload = topic.chapters[0].lessons[0].slides[0].payload;
@@ -216,18 +217,44 @@ describe('Rust <-> TypeScript DTO Contracts', () => {
       public_payload: { template_id: 'F-T01', question: 'Prompt là gì?', answer: 'Chỉ dẫn đầu vào' },
       quote: {
         quote_id: 'q-1',
+        generation_id: 'gen-1',
         card_id: 'fc-1',
-        quoted_at_ms: 1700000000000,
-        again_label: '1 phút',
-        hard_label: '6 phút',
-        good_label: '10 phút',
-        easy_label: '4 ngày',
+        recall_revision_id: 'rev-1',
+        expected_schedule_version: 0,
+        elapsed_days: 0,
+        computed_at_ms: 1700000000000,
+        again: { rating: 1, next_state: 'learning', stability: 0.5, difficulty: 5, duration_secs: 60, is_short_step: true, display_label: '1 phút' },
+        hard: { rating: 2, next_state: 'learning', stability: 1.0, difficulty: 4.5, duration_secs: 360, is_short_step: true, display_label: '6 phút' },
+        good: { rating: 3, next_state: 'learning', stability: 2.0, difficulty: 4.0, duration_secs: 600, is_short_step: true, display_label: '10 phút' },
+        easy: { rating: 4, next_state: 'review', stability: 4.0, difficulty: 3.0, duration_secs: 345600, is_short_step: false, display_label: '4 ngày' },
       },
     };
     const mappedBack = mapSessionFlashcardItem(revealed, 'Chương 1');
     expect(mappedBack.backAnswer).toBe('Chỉ dẫn đầu vào');
     expect(mappedBack.locked).toBe(false);
     expect(mappedBack.sampleIntervals?.good).toBe('10 phút');
+  });
+
+  it('expands F-T03 markers once with literal answers and leaves unanswered markers intact', () => {
+    const text = 'Ký hiệu {{blank:a}} ở đây. Màu {{blank: b }} ở cuối. Chuỗi {{blank:c}}. {{blank:d}}';
+    const front: SessionItemView = {
+      id: 'si-cloze', ordinal: 0, entity_id: 'fc-cloze', revision_id: 'rev-cloze',
+      item_kind: 'F-T03', phase: 'front', assisted: false, first_revealed: false, skip_count: 0,
+      public_payload: { template_id: 'F-T03', text },
+      quote: null,
+    };
+    const hidden = mapSessionFlashcardItem(front);
+    expect(hidden.backAnswer).toBe('');
+    expect(hidden.fullSentence).toBeUndefined();
+    expect(hidden.frontPrompt).toBe('Ký hiệu [_____] ở đây. Màu [_____] ở cuối. Chuỗi [_____]. [_____]');
+    const back = mapSessionFlashcardItem({
+      ...front, phase: 'back', first_revealed: true,
+      public_payload: {
+        ...front.public_payload,
+        blanks: [{ id: 'c', answer: '{{blank:b}}' }, { id: 'a', answer: '$&' }, { id: 'b', answer: 'xanh' }],
+      },
+    });
+    expect(back.fullSentence).toBe('Ký hiệu $& ở đây. Màu xanh ở cuối. Chuỗi {{blank:b}}. {{blank:d}}');
   });
 
   it('maps Q-T01..04 & G-T01..04 session items faithfully', () => {

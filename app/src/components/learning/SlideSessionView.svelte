@@ -7,6 +7,8 @@
 
   interface Props {
     mode?: 'slide' | 'summary';
+    lessonKey?: string;
+    stage?: HTMLElement;
     slides: SlideItem[];
     summarySlide?: SlidePayloadSummary;
     currentIndex?: number;
@@ -14,12 +16,14 @@
     compact?: boolean;
     onIndexChange?: (index: number) => void;
     onToggleNav?: (open: boolean) => void;
-    onComplete?: () => void;
+    onComplete?: (seenSlides: SlideItem[]) => void | Promise<void>;
     onOpenSource?: (sourceId: string) => void;
   }
 
   let {
     mode = 'slide',
+    lessonKey = '',
+    stage,
     slides,
     summarySlide,
     currentIndex = 1,
@@ -31,18 +35,104 @@
     onOpenSource,
   }: Props = $props();
 
-  const safeIndex = $derived(Math.max(0, Math.min(slides.length - 1, currentIndex)));
-  const activeSlide = $derived(slides[safeIndex]);
-  const activePayload = $derived(mode === 'summary' && summarySlide ? summarySlide : activeSlide?.payload);
-  const isLastSlide = $derived(mode === 'summary' || safeIndex >= slides.length - 1);
+  let completing = $state(false);
+  let visitedMap = $state<Record<string, boolean>>({});
+  let lastLessonKey: string | undefined;
+  let checkVisibleSlide: (() => void) | undefined;
+  let lastLayoutKey: string | undefined;
+  let lastViewport: HTMLElement | undefined;
+  let contentHost: HTMLDivElement | undefined = $state();
 
-  function goPrev() {
-    if (safeIndex > 0) onIndexChange?.(safeIndex - 1);
+  $effect(() => {
+    const key = lessonKey;
+    if (key !== lastLessonKey) {
+      lastLessonKey = key;
+      visitedMap = {};
+    }
+  });
+
+  const hasSlides = $derived(slides.length > 0);
+  const safeIndex = $derived(hasSlides ? Math.max(0, Math.min(slides.length - 1, currentIndex)) : 0);
+  const activeSlide = $derived(hasSlides ? slides[safeIndex] : undefined);
+  const activePayload = $derived(mode === 'summary' && summarySlide ? summarySlide : activeSlide?.payload);
+  const isLastSlide = $derived(mode === 'summary' || !hasSlides || safeIndex >= slides.length - 1);
+
+  function readKey(slide: SlideItem): string {
+    return JSON.stringify([lessonKey, slide.id, slide.revisionId]);
   }
 
-  function goNext() {
+  function wasSeen(slide: SlideItem): boolean {
+    return slide.seen || visitedMap[readKey(slide)] === true;
+  }
+
+  $effect(() => {
+    const slide = activeSlide;
+    const content = contentHost;
+    const viewport = stage ?? content;
+    if (!content || !viewport) return;
+    const key = mode === 'slide' && slide ? readKey(slide) : undefined;
+    if (lastLayoutKey !== key || lastViewport !== viewport) {
+      lastLayoutKey = key;
+      lastViewport = viewport;
+      viewport.scrollTop = 0;
+    }
+    if (!key) return;
+    const check = () => {
+      if (mode !== 'slide' || !activeSlide || readKey(activeSlide) !== key) return;
+      if (visitedMap[key] || viewport.clientHeight === 0 || content.clientHeight === 0) return;
+      const bottom = viewport.getBoundingClientRect().top + viewport.clientTop + viewport.clientHeight;
+      if (content.getBoundingClientRect().bottom <= bottom + 2) {
+        visitedMap = { ...visitedMap, [key]: true };
+      }
+    };
+    checkVisibleSlide = check;
+    const frame = requestAnimationFrame(check);
+    const observer = new ResizeObserver(check);
+    observer.observe(viewport);
+    if (content !== viewport) observer.observe(content);
+    viewport.addEventListener('scroll', check, { passive: true });
+    return () => {
+      checkVisibleSlide = undefined;
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      viewport.removeEventListener('scroll', check);
+    };
+  });
+
+  export function captureVisibleSlide() {
+    checkVisibleSlide?.();
+  }
+
+  function goPrev() {
+    captureVisibleSlide();
+    if (mode === 'summary') {
+      if (hasSlides) onIndexChange?.(slides.length - 1);
+      return;
+    }
+    if (hasSlides && safeIndex > 0) onIndexChange?.(safeIndex - 1);
+  }
+
+  export function goToFirstUnread(): boolean {
+    const firstMissing = slides.findIndex((slide) => slide.required !== false && !wasSeen(slide));
+    if (firstMissing < 0) return false;
+    onIndexChange?.(firstMissing);
+    return true;
+  }
+
+  async function goNext() {
+    if (mode === 'slide' && !hasSlides) return;
+    captureVisibleSlide();
     if (isLastSlide) {
-      onComplete?.();
+      if (mode === 'slide') {
+        if (goToFirstUnread()) return;
+      }
+      if (completing) return;
+      completing = true;
+      try {
+        await onComplete?.(slides.filter((slide) => slide.required !== false && wasSeen(slide)));
+      } finally {
+        completing = false;
+      }
     } else {
       onIndexChange?.(safeIndex + 1);
     }
@@ -50,22 +140,28 @@
 
   function slideStatusLabel(slide: SlideItem, idx: number): string {
     if (idx === safeIndex) return 'Đang xem';
-    if (slide.seen || idx < safeIndex) return 'Đã xem';
+    if (wasSeen(slide)) return 'Đã xem';
     return 'Chưa xem';
   }
 </script>
 
 <div class="slide-session" class:slide-session--compact={compact} data-testid="slide-session-view">
   {#if activePayload}
-    <SlideTemplateRenderer
-      payload={activePayload}
-      {compact}
-      onOpenSource={() => onOpenSource?.(activePayload.source?.sourceId ?? '')}
-    />
+    <div bind:this={contentHost} class="slide-session__body">
+      <SlideTemplateRenderer
+        payload={activePayload}
+        {compact}
+        onOpenSource={() => onOpenSource?.(activePayload.source?.sourceId ?? '')}
+      />
+    </div>
+  {:else if mode === 'slide' && !hasSlides}
+    <div class="k-card slide-session__empty">
+      <p class="t-body-sm t-text-muted">Bài học này chưa có slide để hiển thị.</p>
+    </div>
   {/if}
 
   <footer class="slide-session__footer">
-    <Button variant="secondary" disabled={mode === 'slide' && safeIndex === 0} onclick={goPrev}>
+    <Button variant="secondary" disabled={!hasSlides || (mode === 'slide' && safeIndex === 0)} onclick={goPrev}>
       <Icon name="arrow-left" size={14} />
       Trước
     </Button>
@@ -73,17 +169,20 @@
     <button
       type="button"
       class="slide-session__counter t-tabular"
+      disabled={mode !== 'slide' || !hasSlides}
       onclick={() => onToggleNav?.(!navOpen)}
       aria-label="Mở danh sách slide"
     >
       {#if mode === 'summary'}
         Tổng kết · 1/1
+      {:else if !hasSlides}
+        Slide 0 / 0
       {:else}
         Slide {safeIndex + 1} / {slides.length}
       {/if}
     </button>
 
-    <Button variant="primary" onclick={goNext}>
+    <Button variant="primary" disabled={completing || (mode === 'slide' && !hasSlides)} onclick={() => void goNext()}>
       {#if mode === 'summary'}
         Hoàn thành nội dung
       {:else if isLastSlide}
@@ -106,6 +205,7 @@
           class="slide-nav-row"
           class:slide-nav-row--active={idx === safeIndex}
           onclick={() => {
+            captureVisibleSlide();
             onIndexChange?.(idx);
             onToggleNav?.(false);
           }}
@@ -131,6 +231,11 @@
     display: flex;
     flex-direction: column;
     gap: 18px;
+  }
+
+  .slide-session__empty {
+    padding: 36px 24px;
+    text-align: center;
   }
 
   .slide-session__footer {

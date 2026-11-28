@@ -143,6 +143,8 @@ export type SlidePayload =
 
 export interface SlideItem {
   id: SlideId;
+  revisionId?: string;
+  required?: boolean;
   order: number;
   title: string;
   templateId: SlideTemplateId;
@@ -152,6 +154,7 @@ export interface SlideItem {
 
 export interface LessonItem {
   id: LessonId;
+  revisionId?: string;
   chapterId: ChapterId;
   order: number;
   title: string;
@@ -170,6 +173,7 @@ export interface ChapterItem {
   order: number;
   title: string;
   lessons: LessonItem[];
+  summaryEntityId?: string;
   summaryCompleted: boolean;
   summarySlide: SlidePayloadSummary;
   practiceUnlocked: boolean;
@@ -181,7 +185,13 @@ export interface ChapterItem {
   gameStatus: 'locked' | 'not_started' | 'in_progress' | 'completed' | 'unavailable';
 }
 
+export interface FlashcardBlankAnswer {
+  id: string;
+  answer: string;
+}
+
 export interface FlashcardItem {
+  practiceEligible?: boolean;
   id: string;
   chapterId: ChapterId;
   lessonTitle: string;
@@ -189,6 +199,7 @@ export interface FlashcardItem {
   frontPrompt: string;
   term?: string;
   clozeText?: string;
+  clozeBlanks?: FlashcardBlankAnswer[];
   backAnswer: string;
   explanation?: string;
   distinction?: string;
@@ -200,6 +211,7 @@ export interface FlashcardItem {
 }
 
 export interface QaItem {
+  practiceEligible?: boolean;
   id: string;
   chapterId: ChapterId;
   lessonTitle: string;
@@ -221,6 +233,7 @@ export interface GameMatchingData {
   templateId: 'G-T01';
   roundLabel: string;
   pairs: { id: string; left: string; right: string }[];
+  matching?: { rightItems: { id: string; right: string }[]; matched: Record<string,string>; missCount: number; lastCorrect: boolean | null };
 }
 
 export interface GameOrderData {
@@ -241,6 +254,7 @@ export interface GameFindData {
 
 export interface GameCompleteData {
   templateId: 'G-T04';
+  reusePolicy?: 'single_use' | 'reusable';
   roundLabel: string;
   sentenceParts: string[]; // length = blanks.length + 1
   blanks: { id: string; expectedTokenId: string }[];
@@ -257,7 +271,7 @@ export type GameRoundData =
 export interface ReviewIssueItem {
   id: string;
   targetEntityId?: string;
-  kind: 'lesson' | 'qa' | 'flashcard' | 'proposal';
+  kind: 'lesson' | 'qa' | 'flashcard' | 'game' | 'proposal' | 'source';
   title: string;
   reason: string;
   selected?: boolean;
@@ -283,7 +297,7 @@ export interface TopicItem {
   chapters: ChapterItem[];
   flashcards: FlashcardItem[];
   questions: QaItem[];
-  games?: GameRoundData[];
+  games?: Array<GameRoundData & { entityId?: string; chapterId?: string; practiceEligible?: boolean }>;
   issues: ReviewIssueItem[];
 }
 
@@ -292,9 +306,12 @@ export interface TaskJobItem {
   filename: string;
   stageLabel: string;
   status: 'queued' | 'running' | 'success' | 'partial' | 'error' | 'waiting_duplicate' | 'waiting_password';
+  state?: string;
+  jobVersion?: number;
   progressPercent: number | null;
   detailLabel?: string;
   topicId?: TopicId;
+  errorCode?: string | null;
 }
 
 export interface AiModelEntry {

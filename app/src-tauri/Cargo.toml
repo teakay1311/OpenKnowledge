@@ -2,7 +2,8 @@
 name = "knowledge-desktop"
 version = "0.1.0"
 description = "Knowledge — macOS offline-first personal learning application"
-authors = ["Knowledge Team"]
+authors = ["Nguyễn Thành Kiên (teakay1311)"]
+license = "MIT"
 edition = "2021"
 
 [lib]
@@ -39,9 +40,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "m
 futures-util = "0.3"
 sysinfo = "0.33"
 fs2 = "0.4"
+rustix = { version = "=1.1.6", features = ["fs"] }
 thiserror = "2"
 base64 = "0.22"
 llama-cpp-2 = { version = "0.1", optional = true, features = ["metal"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+opt-level = "z"

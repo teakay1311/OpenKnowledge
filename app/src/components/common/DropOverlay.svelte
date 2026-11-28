@@ -1,23 +1,28 @@
 <script lang="ts">
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+
   interface Props {
     visible: boolean;
     contentInset?: boolean;
+    sidebarCollapsed?: boolean;
   }
 
-  let { visible, contentInset = false }: Props = $props();
+  let { visible, contentInset = false, sidebarCollapsed = false }: Props = $props();
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
 </script>
 
 {#if visible}
   <div
     class="drop-overlay"
     class:drop-overlay--content={contentInset}
+    class:drop-overlay--collapsed={contentInset && sidebarCollapsed}
     data-ui-id="UI-003"
     data-state="drop"
     role="region"
-    aria-label="Vùng thả tài liệu"
+    aria-label={isEn ? 'Document drop zone' : 'Vùng thả tài liệu'}
   >
     <div class="drop-overlay__box">
-      <h2 class="drop-overlay__title">Thả tài liệu tại đây</h2>
+      <h2 class="drop-overlay__title">{isEn ? 'Drop documents here' : 'Thả tài liệu tại đây'}</h2>
       <p class="drop-overlay__desc">PDF · DOCX · Markdown · JSON · TXT</p>
     </div>
   </div>
@@ -38,6 +43,10 @@
   .drop-overlay--content {
     left: var(--sidebar-width);
     top: var(--header-height);
+  }
+
+  .drop-overlay--collapsed {
+    left: var(--sidebar-collapsed-width);
   }
 
   .drop-overlay__box {

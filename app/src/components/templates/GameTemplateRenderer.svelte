@@ -8,10 +8,11 @@
 
   interface Props {
     data: GameRoundData;
+    roundKey?: string;
     mode?: GameVisualMode;
     compact?: boolean;
-    onSubmitAction?: (action: Record<string, unknown>) => void | Promise<void>;
-    onAssist?: () => void;
+    onSubmitAction?: (action: Record<string, unknown>) => boolean | null | void | Promise<boolean | null | void>;
+    onAssist?: () => void | Promise<void>;
     onSkip?: () => void;
     onPause?: () => void;
     onFinish?: () => void;
@@ -20,6 +21,7 @@
 
   let {
     data,
+    roundKey,
     mode = 'before',
     compact = false,
     onSubmitAction,
@@ -42,23 +44,34 @@
 
   // G-T03 Find local interactive state
   let findSelectedId = $state<string | null>(null);
+  let findResolved = $state(false);
 
   // G-T04 Complete local interactive state
-  let assignedTokenId = $state<string | null>(null);
+  let assignedByBlank = $state<Record<string, string>>({});
+  let activeBlankIndex = $state(0);
   let completeChecked = $state<'idle' | 'correct' | 'wrong'>('idle');
+  let submitting = $state(false);
+
+  let lastInitKey = '';
 
   $effect(() => {
+    const roundIdentity = roundKey ?? data.templateId;
+    const changedRound = !lastInitKey.startsWith(`${roundIdentity}:`);
+    const initKey = `${roundIdentity}:${mode}`;
+    if (initKey === lastInitKey) return;
+    lastInitKey = initKey;
+    submitting = false;
     if (data.templateId === 'G-T01') {
       if (mode === 'after') {
         matchedIds = data.pairs.map((p) => p.id);
         selectedLeftId = null;
         wrongRightId = null;
-        missCount = 0;
+        if (changedRound) missCount = 0;
       } else if (mode === 'incomplete') {
         matchedIds = [data.pairs[0]?.id ?? ''];
         selectedLeftId = data.pairs[1]?.id ?? null;
         wrongRightId = null;
-        missCount = 0;
+        if (changedRound) missCount = 0;
       } else if (mode === 'wrong-retry') {
         matchedIds = [data.pairs[0]?.id ?? ''];
         selectedLeftId = data.pairs[1]?.id ?? null;
@@ -68,7 +81,7 @@
         matchedIds = [];
         selectedLeftId = data.pairs[0]?.id ?? null;
         wrongRightId = null;
-        missCount = 0;
+        if (changedRound) missCount = 0;
       }
     } else if (data.templateId === 'G-T02') {
       if (mode === 'after') {
@@ -82,44 +95,88 @@
         orderChecked = 'idle';
       }
     } else if (data.templateId === 'G-T03') {
-      if (mode === 'after') findSelectedId = data.correctId;
-      else if (mode === 'wrong-retry') findSelectedId = data.options[0]?.id ?? null;
-      else findSelectedId = null;
-    } else if (data.templateId === 'G-T04') {
       if (mode === 'after') {
-        assignedTokenId = data.blanks[0]?.expectedTokenId ?? null;
+        findSelectedId = data.correctId;
+        findResolved = true;
+      } else if (mode === 'wrong-retry') {
+        findSelectedId = data.options[0]?.id ?? null;
+        findResolved = false;
+      } else {
+        findSelectedId = null;
+        findResolved = false;
+      }
+    } else if (data.templateId === 'G-T04') {
+      activeBlankIndex = 0;
+      if (mode === 'after') {
+        const filled: Record<string, string> = {};
+        for (const blank of data.blanks) filled[blank.id] = blank.expectedTokenId;
+        assignedByBlank = filled;
         completeChecked = 'correct';
       } else if (mode === 'wrong-retry') {
-        assignedTokenId = data.wordBank[0]?.id ?? null;
+        assignedByBlank = data.blanks[0] ? { [data.blanks[0].id]: data.wordBank[0]?.id ?? '' } : {};
         completeChecked = 'wrong';
       } else {
-        assignedTokenId = null;
+        assignedByBlank = {};
         completeChecked = 'idle';
       }
     }
   });
 
-  function handleMatchRight(pairId: string) {
-    if (!selectedLeftId || matchedIds.includes(pairId)) return;
+  $effect(() => {
+    if (data.templateId === 'G-T01' && data.matching) {
+      matchedIds = Object.keys(data.matching.matched);
+      missCount = data.matching.missCount;
+    }
+  });
+
+  async function handleMatchRight(pairId: string) {
+    if (!selectedLeftId || submitting) return;
+    if (data.templateId === 'G-T01' && data.matching) {
+      if (Object.values(data.matching.matched).includes(pairId)) return;
+      submitting = true;
+      try {
+        const correct = await onSubmitAction?.({ match_pair: { left_id:selectedLeftId, right_id:pairId } });
+        if (correct === null) return;
+        if (correct) { selectedLeftId = null; wrongRightId = null; }
+        else wrongRightId = pairId;
+      } finally { submitting = false; }
+      return;
+    }
+    if (matchedIds.includes(pairId)) return;
     if (selectedLeftId === pairId) {
       const nextMatched = [...matchedIds, pairId];
+      if (data.templateId === 'G-T01' && data.pairs.length > 0 && nextMatched.length === data.pairs.length) {
+        submitting = true;
+        try {
+          const pairsObj: Record<string, string> = {};
+          for (const p of data.pairs) pairsObj[p.id] = p.id;
+          const res = await onSubmitAction?.({ pairs: pairsObj });
+          if (res === null || res === false) return;
+          matchedIds = nextMatched;
+          selectedLeftId = null;
+          wrongRightId = null;
+        } finally {
+          submitting = false;
+        }
+        return;
+      }
       matchedIds = nextMatched;
       selectedLeftId = null;
       wrongRightId = null;
-      if (data.templateId === 'G-T01' && nextMatched.length === data.pairs.length) {
-        const pairsObj: Record<string, string> = {};
-        for (const p of data.pairs) pairsObj[p.id] = p.id;
-        void onSubmitAction?.({ pairs: pairsObj });
-      }
     } else {
       wrongRightId = pairId;
       missCount += 1;
-      void onSubmitAction?.({ pairs: {} });
+      submitting = true;
+      try {
+        await onSubmitAction?.({ pairs: {} });
+      } finally {
+        submitting = false;
+      }
     }
   }
 
   function moveStep(idx: number, delta: -1 | 1) {
-    if (orderChecked === 'correct') return;
+    if (submitting || orderChecked === 'correct') return;
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= orderSteps.length) return;
     const copy = [...orderSteps];
@@ -130,26 +187,109 @@
     orderChecked = 'idle';
   }
 
-  function checkOrder() {
-    const ok = orderSteps.every((s, i) => s.correctIndex === i);
-    orderChecked = ok ? 'correct' : 'wrong';
-    void onSubmitAction?.({ step_ids: orderSteps.map((s) => s.id) });
-  }
-
-  function checkComplete() {
-    if (data.templateId !== 'G-T04') return;
-    const ok = assignedTokenId === data.blanks[0]?.expectedTokenId;
-    completeChecked = ok ? 'correct' : 'wrong';
-    if (assignedTokenId) {
-      void onSubmitAction?.({
-        assignments: { [data.blanks[0]?.id ?? 'b1']: assignedTokenId },
-      });
+  async function checkOrder() {
+    if (submitting || orderSteps.length === 0) return;
+    submitting = true;
+    try {
+      const res = await onSubmitAction?.({ step_ids: orderSteps.map((s) => s.id) });
+      if (res === null) return;
+      if (typeof res === 'boolean') {
+        orderChecked = res ? 'correct' : 'wrong';
+        return;
+      }
+      const ok = orderSteps.every((s, i) => s.correctIndex === i);
+      orderChecked = ok ? 'correct' : 'wrong';
+    } finally {
+      submitting = false;
     }
   }
 
-  const allMatched = $derived(data.templateId === 'G-T01' && matchedIds.length === data.pairs.length);
+  async function selectFindOption(optId: string) {
+    if (data.templateId !== 'G-T03' || findResolved || submitting) return;
+    submitting = true;
+    try {
+      const res = await onSubmitAction?.({ option_id: optId });
+      if (res === null) return;
+      findSelectedId = optId;
+      if (typeof res === 'boolean') {
+        findResolved = res;
+      } else {
+        findResolved = optId === data.correctId;
+      }
+    } finally {
+      submitting = false;
+    }
+  }
+
+  function assignTokenToActiveBlank(tokenId: string) {
+    if (submitting || data.templateId !== 'G-T04') return;
+    const blank = data.blanks[activeBlankIndex];
+    if (!blank) return;
+    const next: Record<string, string> = { ...assignedByBlank };
+    if (data.reusePolicy !== 'reusable') {
+      for (const [blankId, assigned] of Object.entries(next)) {
+        if (assigned === tokenId) delete next[blankId];
+      }
+    }
+    next[blank.id] = tokenId;
+    assignedByBlank = next;
+    completeChecked = 'idle';
+    const nextUnfilled = data.blanks.findIndex((b) => !next[b.id]);
+    if (nextUnfilled >= 0) activeBlankIndex = nextUnfilled;
+  }
+
+  async function checkComplete() {
+    if (data.templateId !== 'G-T04' || submitting) return;
+    submitting = true;
+    try {
+      const assignments: Record<string, string> = {};
+      for (const blank of data.blanks) {
+        const tokenId = assignedByBlank[blank.id];
+        if (tokenId) assignments[blank.id] = tokenId;
+      }
+      if (data.blanks.every((blank) => assignments[blank.id])) {
+        const backendOk = await onSubmitAction?.({ assignments });
+        if (backendOk === null) return;
+        if (typeof backendOk === 'boolean') {
+          completeChecked = backendOk ? 'correct' : 'wrong';
+          return;
+        }
+      }
+      const normalize = (text: string) => text.normalize('NFC').trim().replace(/\s+/gu,' ');
+      const bank = new Map(data.wordBank.map(token => [token.id,token.text]));
+      const used = new Set<string>();
+      const ok = data.blanks.length > 0 && data.blanks.every(blank => {
+        const id = assignments[blank.id];
+        if (!bank.has(id) || !bank.has(blank.expectedTokenId)) return false;
+        if (data.reusePolicy !== 'reusable' && used.has(id)) return false;
+        used.add(id);
+        return normalize(bank.get(id)!) === normalize(bank.get(blank.expectedTokenId)!);
+      });
+      completeChecked = ok ? 'correct' : 'wrong';
+    } finally {
+      submitting = false;
+    }
+  }
+
+  const allBlanksAssigned = $derived(
+    data.templateId === 'G-T04' &&
+      data.blanks.length > 0 &&
+      data.blanks.every((blank) => Boolean(assignedByBlank[blank.id])),
+  );
+
+  function tokenText(tokenId: string | undefined): string {
+    if (!tokenId) return '_____';
+    return data.templateId === 'G-T04'
+      ? (data.wordBank.find((w) => w.id === tokenId)?.text ?? '_____')
+      : '_____';
+  }
+
+  const allMatched = $derived(
+    data.templateId === 'G-T01' && data.pairs.length > 0 && matchedIds.length === data.pairs.length,
+  );
   const rightPairsOrder = $derived.by(() => {
     if (data.templateId !== 'G-T01') return [];
+    if (data.matching) return data.matching.rightItems;
     // Stable deterministic display order matching SVG (p2, p3, p1)
     if (data.pairs.length === 3) return [data.pairs[1], data.pairs[2], data.pairs[0]];
     return [...data.pairs].reverse();
@@ -169,7 +309,7 @@
             class="gm-tile"
             class:gm-tile--selected={selectedLeftId === pair.id && !done}
             class:gm-tile--done={done}
-            disabled={done}
+            disabled={done || submitting}
             data-action-id="GM-01"
             data-entity-id={pair.id}
             onclick={() => {
@@ -186,14 +326,14 @@
       <div class="gm-col">
         <div class="gm-col__head">ĐỊNH NGHĨA</div>
         {#each rightPairsOrder as pair (pair.id)}
-          {@const done = matchedIds.includes(pair.id)}
+          {@const done = data.matching ? Object.values(data.matching.matched).includes(pair.id) : matchedIds.includes(pair.id)}
           {@const isWrong = wrongRightId === pair.id}
           <button
             type="button"
             class="gm-tile"
             class:gm-tile--done={done}
             class:gm-tile--wrong={isWrong}
-            disabled={done}
+            disabled={done || submitting || !selectedLeftId}
             data-action-id="GM-02"
             data-entity-id={pair.id}
             onclick={() => handleMatchRight(pair.id)}
@@ -212,19 +352,28 @@
       {#if wrongRightId}
         <StatusBadge label="Chưa khớp — hãy chọn lại định nghĩa" tone="error" />
       {:else if allMatched}
-        <StatusBadge label="Đã hoàn thành 3/3 cặp" tone="success" icon="check" />
+        <StatusBadge label={`Đã hoàn thành ${matchedIds.length}/${data.pairs.length} cặp`} tone="success" icon="check" />
       {/if}
     </div>
 
     <div class="gm-controls">
       <Button
         variant="secondary"
+        disabled={allMatched || submitting}
         actionId="GM-03"
-        onclick={() => {
-          onAssist?.();
-          matchedIds = data.pairs.map((p) => p.id);
-          selectedLeftId = null;
-          wrongRightId = null;
+        onclick={async () => {
+          if (allMatched || submitting) return;
+          submitting = true;
+          try {
+            const res = await onSubmitAction?.({ reveal_answer: true });
+            if (res !== null && res !== false) {
+              matchedIds = data.pairs.map((p) => p.id);
+              selectedLeftId = null;
+              wrongRightId = null;
+            }
+          } finally {
+            submitting = false;
+          }
         }}
       >
         Hiện đáp án
@@ -250,7 +399,7 @@
               type="button"
               class="gm-arrow-btn"
               aria-label="Di chuyển lên"
-              disabled={idx === 0 || orderChecked === 'correct'}
+              disabled={submitting || idx === 0 || orderChecked === 'correct'}
               data-action-id="GO-02"
               onclick={() => moveStep(idx, -1)}
             >
@@ -260,7 +409,7 @@
               type="button"
               class="gm-arrow-btn"
               aria-label="Di chuyển xuống"
-              disabled={idx === orderSteps.length - 1 || orderChecked === 'correct'}
+              disabled={submitting || idx === orderSteps.length - 1 || orderChecked === 'correct'}
               data-action-id="GO-03"
               onclick={() => moveStep(idx, 1)}
             >
@@ -281,7 +430,7 @@
       <div class="gm-controls__left">
         <Button
           variant="secondary"
-          disabled={orderChecked === 'correct'}
+          disabled={submitting || orderChecked === 'correct'}
           actionId="GO-04"
           onclick={() => {
             orderSteps = [...data.steps];
@@ -292,11 +441,26 @@
         </Button>
         <Button
           variant="secondary"
+          disabled={orderChecked === 'correct' || submitting}
           actionId="GO-07"
-          onclick={() => {
-            onAssist?.();
-            orderSteps = [...data.steps].sort((a, b) => a.correctIndex - b.correctIndex);
-            orderChecked = 'correct';
+          onclick={async () => {
+            if (orderChecked === 'correct' || submitting) return;
+            submitting = true;
+            try {
+              await onAssist?.();
+              if (onSubmitAction) {
+                const res = await onSubmitAction({ reveal_answer: true });
+                if (res !== null && res !== false) {
+                  orderSteps = [...data.steps].sort((a, b) => a.correctIndex - b.correctIndex);
+                  orderChecked = 'correct';
+                }
+              } else {
+                orderSteps = [...data.steps].sort((a, b) => a.correctIndex - b.correctIndex);
+                orderChecked = 'correct';
+              }
+            } finally {
+              submitting = false;
+            }
           }}
         >
           Hiện đáp án
@@ -305,28 +469,24 @@
       {#if orderChecked === 'correct'}
         <Button variant="primary" actionId="GO-08" onclick={onNextRound}>Vòng tiếp theo</Button>
       {:else}
-        <Button variant="primary" actionId="GO-05" onclick={checkOrder}>Kiểm tra</Button>
+        <Button variant="primary" disabled={submitting} actionId="GO-05" onclick={() => void checkOrder()}>Kiểm tra</Button>
       {/if}
     </div>
   {:else if data.templateId === 'G-T03'}
     <h2 class="r-question">{data.question}</h2>
     <div class="gm-find-grid" class:gm-find-grid--stack={compact}>
       {#each data.options as opt (opt.id)}
-        {@const answered = findSelectedId !== null}
-        {@const isCorrect = answered && opt.id === data.correctId}
-        {@const isWrong = answered && findSelectedId === opt.id && opt.id !== data.correctId}
+        {@const isCorrect = findResolved && (opt.id === data.correctId || opt.id === findSelectedId)}
+        {@const isWrong = !findResolved && findSelectedId === opt.id}
         <button
           type="button"
           class="gm-find-tile"
           class:gm-tile--done={isCorrect}
           class:gm-tile--wrong={isWrong}
-          disabled={answered}
+          disabled={findResolved || submitting}
           data-action-id="GF-01"
           data-entity-id={opt.id}
-          onclick={() => {
-            findSelectedId = opt.id;
-            void onSubmitAction?.({ option_id: opt.id });
-          }}
+          onclick={() => void selectFindOption(opt.id)}
         >
           <span class="r-answer">{opt.text}</span>
         </button>
@@ -335,45 +495,52 @@
     {#if findSelectedId !== null}
       <div class="gm-find-fb">
         <StatusBadge
-          label={findSelectedId === data.correctId ? 'Chính xác' : 'Chưa đúng'}
-          tone={findSelectedId === data.correctId ? 'success' : 'error'}
+          label={findResolved ? 'Chính xác' : 'Chưa đúng — hãy chọn đáp án khác'}
+          tone={findResolved ? 'success' : 'error'}
         />
-        <p class="r-answer">{data.explanation}</p>
+        {#if findResolved && data.explanation}
+          <p class="r-answer">{data.explanation}</p>
+        {/if}
       </div>
     {/if}
     <div class="gm-controls">
-      <Button variant="secondary" actionId="GF-02" onclick={onSkip ?? onNextRound}>Bỏ qua</Button>
-      <Button variant="primary" disabled={findSelectedId === null} actionId="GF-05" onclick={onNextRound}>
+      <Button variant="secondary" disabled={findResolved || submitting} actionId="GF-02" onclick={onSkip ?? onNextRound}>Bỏ qua</Button>
+      <Button variant="primary" disabled={!findResolved} actionId="GF-05" onclick={onNextRound}>
         Câu tiếp theo
       </Button>
     </div>
   {:else if data.templateId === 'G-T04'}
     <div class="gm-cloze-sentence r-body">
-      <span>{data.sentenceParts[0]}</span>
-      <span
-        class="gm-blank"
-        class:gm-blank--filled={assignedTokenId !== null}
-        class:gm-tile--done={completeChecked === 'correct'}
-        class:gm-tile--wrong={completeChecked === 'wrong'}
-      >
-        {data.wordBank.find((w) => w.id === assignedTokenId)?.text ?? '_____'}
-      </span>
-      <span>{data.sentenceParts[1]}</span>
+      {#each data.blanks as blank, blankIndex (blank.id)}
+        <span>{data.sentenceParts[blankIndex] ?? ''}</span>
+        <button
+          type="button"
+          class="gm-blank"
+          class:gm-blank--filled={Boolean(assignedByBlank[blank.id])}
+          class:gm-blank--active={activeBlankIndex === blankIndex && completeChecked !== 'correct'}
+          class:gm-tile--done={completeChecked === 'correct'}
+          class:gm-tile--wrong={completeChecked === 'wrong'}
+          disabled={submitting || completeChecked === 'correct'}
+          data-action-id="GC-01"
+          onclick={() => { activeBlankIndex = blankIndex; }}
+        >
+          {tokenText(assignedByBlank[blank.id])}
+        </button>
+      {/each}
+      <span>{data.sentenceParts[data.blanks.length] ?? ''}</span>
     </div>
 
     <div class="gm-bank">
       {#each data.wordBank as token (token.id)}
+        {@const used = Object.values(assignedByBlank).includes(token.id)}
         <button
           type="button"
           class="gm-chip"
-          class:gm-chip--used={assignedTokenId === token.id}
-          disabled={completeChecked === 'correct'}
+          class:gm-chip--used={used}
+          disabled={submitting || completeChecked === 'correct'}
           data-action-id="GC-02"
           data-entity-id={token.id}
-          onclick={() => {
-            assignedTokenId = token.id;
-            completeChecked = 'idle';
-          }}
+          onclick={() => assignTokenToActiveBlank(token.id)}
         >
           {token.text}
         </button>
@@ -381,7 +548,11 @@
     </div>
 
     {#if completeChecked === 'correct'}
-      <StatusBadge label="Chính xác — {data.explanation}" tone="success" icon="check-circle" />
+      <StatusBadge
+        label={data.explanation?.trim() ? `Chính xác — ${data.explanation}` : 'Chính xác'}
+        tone="success"
+        icon="check-circle"
+      />
     {:else if completeChecked === 'wrong'}
       <StatusBadge label="Chưa đúng — hãy chọn từ khác" tone="error" icon="alert-circle" />
     {/if}
@@ -390,10 +561,25 @@
       <div class="gm-controls__left">
         <Button
           variant="secondary"
-          disabled={assignedTokenId === null || completeChecked === 'correct'}
+          disabled={submitting || Object.keys(assignedByBlank).length === 0 || completeChecked === 'correct'}
           actionId="GC-04"
           onclick={() => {
-            assignedTokenId = null;
+            const activeBlank = data.blanks[activeBlankIndex];
+            const next = { ...assignedByBlank };
+            if (activeBlank && next[activeBlank.id]) {
+              delete next[activeBlank.id];
+            } else {
+              // If activeBlankIndex auto-advanced to an empty slot, clear the last filled blank
+              for (let i = data.blanks.length - 1; i >= 0; i -= 1) {
+                const b = data.blanks[i];
+                if (next[b.id]) {
+                  delete next[b.id];
+                  activeBlankIndex = i;
+                  break;
+                }
+              }
+            }
+            assignedByBlank = next;
             completeChecked = 'idle';
           }}
         >
@@ -401,11 +587,36 @@
         </Button>
         <Button
           variant="secondary"
+          disabled={completeChecked === 'correct' || submitting}
           actionId="GC-07"
-          onclick={() => {
-            onAssist?.();
-            assignedTokenId = data.blanks[0]?.expectedTokenId ?? null;
-            completeChecked = 'correct';
+          onclick={async () => {
+            if (completeChecked === 'correct' || submitting) return;
+            submitting = true;
+            try {
+              await onAssist?.();
+              const hasExpected = data.blanks.every((b) => Boolean(b.expectedTokenId));
+              if (hasExpected) {
+                const filled: Record<string, string> = {};
+                for (const blank of data.blanks) filled[blank.id] = blank.expectedTokenId;
+                const res = await onSubmitAction?.({ assignments: filled });
+                if (res !== null && res !== false) {
+                  assignedByBlank = filled;
+                  completeChecked = 'correct';
+                }
+              } else {
+                const res = await onSubmitAction?.({ reveal_answer: true });
+                if (res !== null && res !== false) {
+                  const filled: Record<string, string> = {};
+                  for (const blank of data.blanks) {
+                    if (blank.expectedTokenId) filled[blank.id] = blank.expectedTokenId;
+                  }
+                  assignedByBlank = filled;
+                  completeChecked = 'correct';
+                }
+              }
+            } finally {
+              submitting = false;
+            }
           }}
         >
           Hiện đáp án
@@ -414,7 +625,7 @@
       {#if completeChecked === 'correct'}
         <Button variant="primary" actionId="GC-08" onclick={onNextRound}>Vòng tiếp theo</Button>
       {:else}
-        <Button variant="primary" disabled={assignedTokenId === null} actionId="GC-05" onclick={checkComplete}>
+        <Button variant="primary" disabled={!allBlanksAssigned || submitting} actionId="GC-05" onclick={() => void checkComplete()}>
           Kiểm tra
         </Button>
       {/if}
@@ -621,6 +832,11 @@
   .gm-blank--filled {
     border-style: solid;
     background: var(--active);
+  }
+
+  .gm-blank--active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--focus);
   }
 
   .gm-bank {

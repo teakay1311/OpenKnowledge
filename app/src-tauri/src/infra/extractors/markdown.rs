@@ -8,7 +8,14 @@ use unicode_normalization::UnicodeNormalization;
 /// Markdown AST extractor via `pulldown-cmark` (Spec B §3, IV3-15):
 /// Preserves headings, lists, tables, fenced code blocks as inert text, quotes, and UTF-8 byte ranges.
 /// Never fetches external images/links; raw HTML is ignored/inert.
+const MAX_MARKDOWN_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn extract_markdown(path: &Path, display_name: &str) -> Result<ExtractedDocument, DomainError> {
+    let meta = fs::metadata(path)
+        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
+    if meta.len() > MAX_MARKDOWN_BYTES {
+        return Err(DomainError::new("UNSUPPORTED_FORMAT", "Tệp Markdown vượt quá giới hạn 64 MB.", false));
+    }
     let raw = fs::read_to_string(path)
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
     extract_markdown_str(&raw, display_name)
@@ -31,6 +38,7 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
     let mut cur_list_items: Vec<String> = Vec::new();
     let mut cur_item_buf = String::new();
     let mut in_list_item = false;
+    let mut list_depth: usize = 0;
 
     let mut in_table = false;
     let mut in_table_head = false;
@@ -39,6 +47,9 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
     let mut cur_row: Vec<String> = Vec::new();
     let mut cur_cell = String::new();
     let mut in_cell = false;
+    let mut in_code_block = false;
+    let mut code_start: usize = 0;
+    let mut code_buf = String::new();
 
     for (ev, range) in parser {
         match ev {
@@ -110,57 +121,82 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
                 cur_kind = None;
             }
             Event::Start(Tag::List(start_num)) => {
-                cur_kind = Some(BlockKind::List);
-                cur_ordered = start_num.is_some();
-                cur_start = range.start;
-                cur_list_items.clear();
+                if list_depth == 0 {
+                    cur_kind = Some(BlockKind::List);
+                    cur_ordered = start_num.is_some();
+                    cur_start = range.start;
+                    cur_list_items.clear();
+                } else if in_list_item && !cur_item_buf.trim().is_empty() {
+                    let norm: String = cur_item_buf.trim().nfc().collect();
+                    cur_list_items.push(norm);
+                    cur_item_buf.clear();
+                }
+                list_depth += 1;
             }
             Event::Start(Tag::Item) => {
                 in_list_item = true;
                 cur_item_buf.clear();
             }
             Event::End(TagEnd::Item) => {
-                in_list_item = false;
                 let norm: String = cur_item_buf.trim().nfc().collect();
                 if !norm.is_empty() {
                     cur_list_items.push(norm);
                 }
+                cur_item_buf.clear();
+                if list_depth <= 1 {
+                    in_list_item = false;
+                }
             }
             Event::End(TagEnd::List(_)) => {
-                if !cur_list_items.is_empty() {
-                    let joined = cur_list_items.join("\n");
-                    let id = format!("md-b{}", order);
-                    blocks.push(ExtractedBlock {
-                        id: id.clone(),
-                        order,
-                        kind: BlockKind::List,
-                        level: None,
-                        ordered_list: cur_ordered,
-                        raw_text: joined.clone(),
-                        normalized_text: joined,
-                        list_items: cur_list_items.clone(),
-                        table_columns: Vec::new(),
-                        table_rows: Vec::new(),
-                        locator: SourceLocator::TextBlock {
-                            block_id: id,
-                            start_byte: cur_start,
-                            end_byte: range.end.min(raw.len()),
-                        },
-                        confidence: 1.0,
-                        ocr_derived: false,
-                        unresolved_reason: None,
-                    });
-                    order += 1;
+                list_depth = list_depth.saturating_sub(1);
+                if list_depth == 0 {
+                    in_list_item = false;
+                    if !cur_list_items.is_empty() {
+                        let joined = cur_list_items.join("\n");
+                        let id = format!("md-b{}", order);
+                        blocks.push(ExtractedBlock {
+                            id: id.clone(),
+                            order,
+                            kind: BlockKind::List,
+                            level: None,
+                            ordered_list: cur_ordered,
+                            raw_text: joined.clone(),
+                            normalized_text: joined,
+                            list_items: cur_list_items.clone(),
+                            table_columns: Vec::new(),
+                            table_rows: Vec::new(),
+                            locator: SourceLocator::TextBlock {
+                                block_id: id,
+                                start_byte: cur_start,
+                                end_byte: range.end.min(raw.len()),
+                            },
+                            confidence: 1.0,
+                            ocr_derived: false,
+                            unresolved_reason: None,
+                        });
+                        order += 1;
+                    }
+                    cur_kind = None;
                 }
-                cur_kind = None;
             }
             Event::Start(Tag::CodeBlock(_)) => {
-                cur_kind = Some(BlockKind::Code);
-                cur_start = range.start;
-                cur_buf.clear();
+                if in_list_item && !cur_item_buf.trim().is_empty() {
+                    let norm: String = cur_item_buf.trim().nfc().collect();
+                    if !norm.is_empty() {
+                        cur_list_items.push(norm);
+                    }
+                    cur_item_buf.clear();
+                }
+                in_code_block = true;
+                code_start = range.start;
+                code_buf.clear();
+                if !in_list_item && cur_kind.is_none() {
+                    cur_kind = Some(BlockKind::Code);
+                }
             }
             Event::End(TagEnd::CodeBlock) => {
-                let norm: String = cur_buf.trim_end().nfc().collect();
+                in_code_block = false;
+                let norm: String = code_buf.trim_end().nfc().collect();
                 if !norm.is_empty() {
                     let id = format!("md-b{}", order);
                     blocks.push(ExtractedBlock {
@@ -176,7 +212,7 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
                         table_rows: Vec::new(),
                         locator: SourceLocator::TextBlock {
                             block_id: id,
-                            start_byte: cur_start,
+                            start_byte: code_start,
                             end_byte: range.end.min(raw.len()),
                         },
                         confidence: 1.0,
@@ -185,7 +221,10 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
                     });
                     order += 1;
                 }
-                cur_kind = None;
+                code_buf.clear();
+                if !in_list_item && cur_kind == Some(BlockKind::Code) {
+                    cur_kind = None;
+                }
             }
             Event::Start(Tag::Table(_)) => {
                 in_table = true;
@@ -261,6 +300,8 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
             Event::Text(t) | Event::Code(t) => {
                 if in_cell {
                     cur_cell.push_str(&t);
+                } else if in_code_block {
+                    code_buf.push_str(&t);
                 } else if in_list_item {
                     cur_item_buf.push_str(&t);
                 } else if cur_kind.is_some() {
@@ -268,7 +309,9 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
-                if in_list_item {
+                if in_code_block {
+                    code_buf.push('\n');
+                } else if in_list_item {
                     cur_item_buf.push(' ');
                 } else if cur_kind == Some(BlockKind::Code) {
                     cur_buf.push('\n');

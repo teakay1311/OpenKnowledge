@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import SidePanel from '../primitives/SidePanel.svelte';
   import Button from '../primitives/Button.svelte';
   import IconButton from '../primitives/IconButton.svelte';
@@ -16,21 +19,21 @@
   let { folders, onAddFolder, onRenameFolder, onDeleteFolder, onClose }: Props = $props();
 </script>
 
-<SidePanel title="Quản lý thư mục" width={360} uiId="UI-007" {onClose}>
+<SidePanel title={t("Quản lý thư mục")} width={360} uiId="UI-007" {onClose}>
   <div class="fm-list">
     {#each folders as folder (folder.id)}
       <div class="fm-row">
         <Icon name="folder" size={16} />
         <div class="fm-row__info">
           <span class="fm-row__name">{folder.name}</span>
-          <span class="t-caption">{folder.topicCount} chủ đề</span>
+          <span class="t-caption">{folder.topicCount} {t("chủ đề")}</span>
         </div>
         {#if !folder.isSystem}
           <div class="fm-row__actions">
             <IconButton
               icon="pencil"
               size={16}
-              ariaLabel="Đổi tên {folder.name}"
+              ariaLabel="{t("Đổi tên")} {folder.name}"
               actionId="UI-007.rename-folder"
               entityId={folder.id}
               onclick={() => onRenameFolder(folder)}
@@ -38,14 +41,14 @@
             <IconButton
               icon="trash"
               size={16}
-              ariaLabel="Xóa {folder.name}"
+              ariaLabel="{t("Xóa")} {folder.name}"
               actionId="UI-007.delete-folder"
               entityId={folder.id}
               onclick={() => onDeleteFolder(folder)}
             />
           </div>
         {:else}
-          <span class="t-caption">Mặc định</span>
+          <span class="t-caption">{t("Mặc định")}</span>
         {/if}
       </div>
     {/each}
@@ -53,9 +56,9 @@
 
   {#snippet footer()}
     <Button variant="secondary" actionId="UI-007.add-folder" onclick={onAddFolder}>
-      + Thêm thư mục
+      {t("+ Thêm thư mục")}
     </Button>
-    <Button variant="primary" actionId="UI-007.close" onclick={onClose}>Đóng</Button>
+    <Button variant="primary" actionId="UI-007.close" onclick={onClose}>{t("Đóng")}</Button>
   {/snippet}
 </SidePanel>
 

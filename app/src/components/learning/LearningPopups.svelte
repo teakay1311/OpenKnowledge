@@ -18,12 +18,17 @@
 
   interface Props {
     spec: LearningPopupSpec | null;
+    busy?: boolean;
+    pendingAction?: string | null;
+    reportLocked?: boolean;
     inlinePreview?: boolean;
     chapterLabel?: string;
+    topicTitle?: string;
     lessonChecklist?: { title: string; done: boolean }[];
     processedCount?: number;
     totalCount?: number;
     contextLabel?: string;
+    sessionMode?: 'flashcard' | 'qa' | 'game';
     onClose?: () => void;
     onConfirm?: (action?: string) => void;
     onReport?: (payload: { reason: string; note: string; skipCurrent: boolean }) => void;
@@ -32,12 +37,17 @@
 
   let {
     spec,
+    busy = false,
+    pendingAction = null,
+    reportLocked = false,
     inlinePreview = false,
     chapterLabel = 'Chương 1',
+    topicTitle = 'AI & Prompt',
     lessonChecklist,
     processedCount = 6,
     totalCount = 10,
     contextLabel = 'Chương 1 · Flashcard',
+    sessionMode = 'qa',
     onClose,
     onConfirm,
     onReport,
@@ -52,6 +62,17 @@
   let optType = $state('auto');
   let optShuffle = $state(true);
 
+  $effect(() => {
+    void spec;
+    reportReason = 'incorrect';
+    reportNote = '';
+    reportSkipCurrent = true;
+    optScope = 'learned';
+    optCount = 'auto-10';
+    optType = 'auto';
+    optShuffle = true;
+  });
+
   const reportReasons = [
     { id: 'incorrect', label: 'Kiến thức không chính xác' },
     { id: 'bad-answer', label: 'Đáp án không hợp lý' },
@@ -61,7 +82,7 @@
   ];
 
   function popupTitle(s: LearningPopupSpec | null): string {
-    if (s === 'POP-23') return 'Học xong chương để mở Q&A';
+    if (s === 'POP-23') return 'Học xong chương để mở ôn luyện';
     if (s === 'POP-24') return 'Kết thúc phiên học?';
     if (s === 'POP-25') return 'Bắt đầu lại phiên?';
     if (s === 'POP-26') return 'Đánh dấu nội dung cần kiểm tra';
@@ -81,7 +102,7 @@
 </script>
 
 {#if spec}
-  <ModalDialog title={popupTitle(spec)} width={popupWidth(spec)} {inlinePreview} onClose={() => onClose?.()}>
+  <ModalDialog closeDisabled={busy || Boolean(pendingAction)} title={popupTitle(spec)} width={popupWidth(spec)} {inlinePreview} onClose={() => onClose?.()}>
     {#if spec === 'POP-23'}
       <div class="lp-stack" data-testid="popup-pop-23">
         <p class="t-body-sm t-text-muted lp-p">
@@ -107,11 +128,11 @@
         <p class="t-body-sm t-text-muted lp-p">
           Bạn đã xử lý {processedCount}/{totalCount} mục. Kết quả đã lưu được giữ nguyên.
         </p>
-        <button type="button" class="lp-choice" onclick={() => onConfirm?.('save-resume')}>
+        <button type="button" class="lp-choice" disabled={busy || Boolean(pendingAction && pendingAction !== 'save-resume')} onclick={() => onConfirm?.('save-resume')}>
           <span class="lp-choice__title">Lưu và học tiếp sau</span>
           <span class="t-caption t-text-muted">Giữ nguyên phiên và hàng đợi.</span>
         </button>
-        <button type="button" class="lp-choice" onclick={() => onConfirm?.('finish-now')}>
+        <button type="button" class="lp-choice" disabled={busy || Boolean(pendingAction && pendingAction !== 'finish-now')} onclick={() => onConfirm?.('finish-now')}>
           <span class="lp-choice__title">Kết thúc phiên</span>
           <span class="t-caption t-text-muted">Chốt kết quả phần đã hoàn thành.</span>
         </button>
@@ -123,6 +144,7 @@
     {:else if spec === 'POP-26'}
       <div class="lp-stack" data-testid="popup-pop-26">
         <div class="t-caption t-text-muted">{contextLabel}</div>
+        <fieldset class="lp-stack lp-report-fields" disabled={busy || reportLocked}>
         <div class="lp-radios">
           {#each reportReasons as r}
             <Radio
@@ -141,6 +163,7 @@
           placeholder="Mô tả ngắn gọn vấn đề cần kiểm tra…"
         />
         <Checkbox bind:checked={reportSkipCurrent} label="Bỏ qua nội dung này trong phiên hiện tại" />
+        </fieldset>
       </div>
     {:else if spec === 'POP-27'}
       <div class="lp-stack" data-testid="popup-pop-27">
@@ -153,36 +176,37 @@
       </div>
     {:else if spec === 'POP-28'}
       <div class="lp-stack" data-testid="popup-pop-28">
-        <div class="t-caption t-text-muted">Q&amp;A · AI &amp; Prompt</div>
+        <div class="t-caption t-text-muted">{contextLabel || `Luyện tập · ${topicTitle}`}</div>
         <Select
           label="Phạm vi kiến thức"
           bind:value={optScope}
           options={[
             { value: 'learned', label: 'Các chương đã học' },
-            { value: 'ch-1', label: 'Chỉ Chương 1' },
+            { value: 'ch-1', label: `Chỉ ${chapterLabel}` },
             { value: 'wrong', label: 'Chỉ các câu đã làm sai' },
           ]}
         />
         <Select
-          label="Số câu hỏi"
+          label={sessionMode === 'game' ? 'Số vòng chơi' : sessionMode === 'flashcard' ? 'Số thẻ' : 'Số câu hỏi'}
           bind:value={optCount}
           options={[
             { value: 'auto-10', label: 'Tự động · tối đa 10' },
-            { value: '5', label: '5 câu hỏi' },
-            { value: '20', label: '20 câu hỏi' },
+            { value: '5', label: sessionMode === 'game' ? '5 vòng' : sessionMode === 'flashcard' ? '5 thẻ' : '5 câu hỏi' },
+            { value: '20', label: sessionMode === 'game' ? '20 vòng' : sessionMode === 'flashcard' ? '20 thẻ' : '20 câu hỏi' },
           ]}
         />
-        <Select
-          label="Loại câu hỏi"
-          bind:value={optType}
-          options={[
-            { value: 'auto', label: 'Tự động' },
-            { value: 'mcq', label: 'Trắc nghiệm' },
-            { value: 'tf', label: 'Đúng / Sai' },
-            { value: 'cloze', label: 'Điền từ' },
-          ]}
-        />
-        <Checkbox bind:checked={optShuffle} label="Xáo trộn câu hỏi" />
+        {#if sessionMode === 'qa'}
+          <Select
+            label="Loại câu hỏi"
+            bind:value={optType}
+            options={[
+              { value: 'auto', label: 'Tự động' },
+              { value: 'mcq', label: 'Trắc nghiệm' },
+              { value: 'tf', label: 'Đúng / Sai' },
+              { value: 'cloze', label: 'Điền từ' },
+            ]}
+          />
+        {/if}
       </div>
     {:else if spec === 'POP-29'}
       <p class="t-body-sm t-text-muted lp-p" data-testid="popup-pop-29">
@@ -202,20 +226,22 @@
         <Button variant="secondary" onclick={onClose}>Đóng</Button>
         <Button variant="primary" onclick={() => onConfirm?.('continue')}>Tiếp tục học</Button>
       {:else if spec === 'POP-24'}
-        <Button variant="primary" onclick={onClose}>Tiếp tục học</Button>
+        <Button variant="primary" disabled={busy || Boolean(pendingAction)} onclick={onClose}>Tiếp tục học</Button>
       {:else if spec === 'POP-25'}
         <Button variant="secondary" onclick={onClose}>Hủy</Button>
         <Button variant="primary" onclick={() => onConfirm?.('restart')}>Bắt đầu lại</Button>
       {:else if spec === 'POP-26'}
-        <Button variant="secondary" onclick={onClose}>Hủy</Button>
+        <Button variant="secondary" disabled={busy || reportLocked} onclick={onClose}>Hủy</Button>
         <Button
           variant="primary"
+          disabled={busy}
           onclick={() => {
-            onReport?.({ reason: reportReason, note: reportNote, skipCurrent: reportSkipCurrent });
+            if (busy) return;
+            if (!reportLocked) onReport?.({ reason: reportReason, note: reportNote, skipCurrent: reportSkipCurrent });
             onConfirm?.(reportSkipCurrent ? 'skip-and-report' : 'save-flag');
           }}
         >
-          Lưu đánh dấu
+          {reportLocked && !busy ? 'Thử lại' : 'Lưu đánh dấu'}
         </Button>
       {:else if spec === 'POP-27'}
         <Button variant="ghost" onclick={onClose}>Về</Button>
@@ -256,6 +282,8 @@
 {/if}
 
 <style>
+  .lp-report-fields { border:0; padding:0; margin:0; min-width:0; }
+
   .lp-stack {
     display: flex;
     flex-direction: column;

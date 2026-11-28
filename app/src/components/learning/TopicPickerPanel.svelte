@@ -15,12 +15,16 @@
   let { open, topics, selectedTopicId, inlinePreview = false, onSelect, onClose }: Props = $props();
   let query = $state('');
 
+  $effect(() => {
+    if (!open) query = '';
+  });
+
   const filtered = $derived(
     topics.filter((t) => t.title.toLowerCase().includes(query.trim().toLowerCase())),
   );
 
   function topicSummary(topic: TopicItem): string {
-    const chCount = topic.chapters.length || 3;
+    const chCount = topic.chapters.length;
     const doneCh = topic.chapters.filter((c) => c.summaryCompleted).length;
     if (topic.completedLessons === 0) {
       return `${chCount} chương · Chưa học`;

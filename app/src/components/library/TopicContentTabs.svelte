@@ -1,11 +1,13 @@
 <script lang="ts">
+  import { translateUi, normalizeSearchText } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import Button from '../primitives/Button.svelte';
   import Select from '../primitives/Select.svelte';
   import Input from '../primitives/Input.svelte';
   import StatusBadge from '../primitives/StatusBadge.svelte';
   import SlideTemplateRenderer from '../templates/SlideTemplateRenderer.svelte';
-  import { TEMPLATE_SLIDE_SAMPLES } from '../../lib/fixtures/app.fixture';
-  import type { SlidePayload, SlideTemplateId, TopicItem } from '../../lib/types/domain';
+  import type { GameTemplateId, SlidePayload, SlideTemplateId, TopicItem } from '../../lib/types/domain';
 
   export type ContentTabKey = 'slides' | 'flashcards' | 'qa' | 'games';
 
@@ -14,25 +16,43 @@
     topic: TopicItem;
     advanced?: boolean;
     onStartStudy: () => void;
-    onOpenPopup: (popId: string) => void;
-    onOpenEditor?: () => void;
+    onStartPractice?: (kind: 'slide' | 'flashcard' | 'qa' | 'game', gameType?: GameTemplateId) => void;
+    onOpenPopup: (popId: string, targetEntityId?: string | null) => void;
+    onEditSlide?: (slideId: string) => void;
+    onAddSlide?: (lessonId?: string) => void;
   }
 
-  let { tab, topic, advanced = false, onStartStudy, onOpenPopup, onOpenEditor }: Props = $props();
+  let { tab, topic, advanced = false, onStartStudy, onStartPractice, onOpenPopup, onEditSlide, onAddSlide }: Props = $props();
 
   let selectedSlideIdx = $state(0);
   let chapterFilter = $state('all');
   let typeFilter = $state('all');
   let search = $state('');
   let previewCardId = $state<string | null>(null);
+  let lastTab: ContentTabKey | null = null;
+
+  $effect(() => {
+    if (lastTab !== null && tab !== lastTab) {
+      typeFilter = 'all';
+      search = '';
+      previewCardId = null;
+    }
+    lastTab = tab;
+  });
+
+  $effect(() => {
+    if (chapterFilter !== 'all' && !topic.chapters.some((c) => c.id === chapterFilter)) {
+      chapterFilter = 'all';
+    }
+  });
 
   const chapterOptions = $derived([
-    { value: 'all', label: 'Tất cả chương' },
+    { value: 'all', label: t("Tất cả chương") },
     ...topic.chapters.map((c) => ({ value: c.id, label: c.title })),
   ]);
 
   const realSlides = $derived.by(() => {
-    const list: { id: string; order: number; title: string; templateId: SlideTemplateId; payload: SlidePayload }[] = [];
+    const list: { id: string; lessonId: string; order: number; title: string; templateId: SlideTemplateId; payload: SlidePayload }[] = [];
     let ord = 1;
     for (const ch of topic.chapters) {
       if (chapterFilter !== 'all' && ch.id !== chapterFilter) continue;
@@ -40,6 +60,7 @@
         for (const sl of les.slides) {
           list.push({
             id: sl.id,
+            lessonId: les.id,
             order: ord++,
             title: sl.title,
             templateId: sl.templateId,
@@ -51,27 +72,37 @@
     return list;
   });
 
-  const sampleSlides = $derived(
-    realSlides.length > 0
-      ? realSlides
-      : [
-          { id: 'sl-1', order: 1, title: 'Tổng quan Prompt', templateId: 'S-T01' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T01'] },
-          { id: 'sl-2', order: 2, title: 'Context là gì?', templateId: 'S-T02' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T02'] },
-          { id: 'sl-3', order: 3, title: 'Nguyên tắc viết Prompt', templateId: 'S-T03' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T03'] },
-          { id: 'sl-4', order: 4, title: 'Zero-shot và Few-shot', templateId: 'S-T04' as const, payload: TEMPLATE_SLIDE_SAMPLES['S-T04'] },
-        ],
+  const sampleSlides = $derived(realSlides);
+
+  const activeSlide = $derived(sampleSlides[selectedSlideIdx] ?? null);
+
+  $effect(() => {
+    if (selectedSlideIdx > sampleSlides.length - 1) selectedSlideIdx = 0;
+  });
+
+  const anyChapterUnlocked = $derived(
+    topic.chapters.length === 0 || topic.chapters.some((c) => c.practiceUnlocked),
   );
 
-  const activeSlidePayload = $derived(
-    sampleSlides[selectedSlideIdx]?.payload ?? TEMPLATE_SLIDE_SAMPLES['S-T03'],
-  );
+  function isChapterUnlocked(chapterId?: string | null, lessonTitle?: string): boolean {
+    if (topic.chapters.length === 0) return true;
+    if (chapterId) {
+      const ch = topic.chapters.find((c) => c.id === chapterId);
+      if (ch) return ch.practiceUnlocked;
+    }
+    if (lessonTitle) {
+      const ch = topic.chapters.find((c) => c.lessons.some((l) => l.title === lessonTitle));
+      if (ch) return ch.practiceUnlocked;
+    }
+    return anyChapterUnlocked;
+  }
 
   const filteredFlashcards = $derived(
     topic.flashcards.filter((fc) => {
       if (typeFilter !== 'all' && fc.templateId !== typeFilter) return false;
       if (search.trim()) {
-        const q = search.trim().toLowerCase();
-        return fc.frontPrompt.toLowerCase().includes(q) || fc.backAnswer.toLowerCase().includes(q);
+        const q = normalizeSearchText(search);
+        return normalizeSearchText(fc.frontPrompt).includes(q) || normalizeSearchText(fc.backAnswer).includes(q);
       }
       return true;
     }),
@@ -81,31 +112,35 @@
     topic.questions.filter((qItem) => {
       if (typeFilter !== 'all' && qItem.templateId !== typeFilter) return false;
       if (search.trim()) {
-        return qItem.question.toLowerCase().includes(search.trim().toLowerCase());
+        return normalizeSearchText(qItem.question).includes(normalizeSearchText(search));
       }
       return true;
     }),
   );
 
   const gameRows = $derived.by(() => {
-    const games = topic.games ?? [];
+    const allGames = topic.games ?? [];
+    const games =
+      chapterFilter === 'all'
+        ? allGames
+        : allGames.filter((g) => !g.chapterId || g.chapterId === chapterFilter);
     if (games.length > 0) {
       const c1 = games.filter((g) => g.templateId === 'G-T01').length;
       const c2 = games.filter((g) => g.templateId === 'G-T02').length;
       const c3 = games.filter((g) => g.templateId === 'G-T03').length;
       const c4 = games.filter((g) => g.templateId === 'G-T04').length;
       return [
-        { id: 'G-T01', name: 'Ghép cặp', count: c1 > 0 ? `${c1} bộ khả dụng` : 'Chưa có bộ ghép cặp', status: c1 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c1 > 0 },
-        { id: 'G-T02', name: 'Sắp xếp quy trình', count: c2 > 0 ? `${c2} bộ trình tự` : 'Chưa có bộ sắp xếp', status: c2 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c2 > 0 },
-        { id: 'G-T03', name: 'Tìm đáp án', count: c3 > 0 ? `${c3} câu hỏi` : 'Chưa có câu tìm đáp án', status: c3 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c3 > 0 },
-        { id: 'G-T04', name: 'Hoàn thiện kiến thức', count: c4 > 0 ? `${c4} câu hoàn thiện` : 'Chưa đủ dữ liệu điền từ', status: c4 > 0 ? 'Khả dụng' : 'Thiếu dữ liệu', playable: c4 > 0 },
+        { id: 'G-T01' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T01'), entityId: games.find((g) => g.templateId === 'G-T01')?.entityId ?? null, name: t("Ghép cặp"), count: c1 > 0 ? `${c1} bộ khả dụng` : t("Chưa có bộ ghép cặp"), status: c1 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c1 > 0 },
+        { id: 'G-T02' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T02'), entityId: games.find((g) => g.templateId === 'G-T02')?.entityId ?? null, name: t("Sắp xếp quy trình"), count: c2 > 0 ? `${c2} bộ trình tự` : t("Chưa có bộ sắp xếp"), status: c2 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c2 > 0 },
+        { id: 'G-T03' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T03'), entityId: games.find((g) => g.templateId === 'G-T03')?.entityId ?? null, name: t("Tìm đáp án"), count: c3 > 0 ? `${c3} câu hỏi` : t("Chưa có câu tìm đáp án"), status: c3 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c3 > 0 },
+        { id: 'G-T04' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T04'), entityId: games.find((g) => g.templateId === 'G-T04')?.entityId ?? null, name: t("Hoàn thiện kiến thức"), count: c4 > 0 ? `${c4} câu hoàn thiện` : t("Chưa đủ dữ liệu điền từ"), status: c4 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c4 > 0 },
       ];
     }
     return [
-      { id: 'G-T01', name: 'Ghép cặp', count: '3 bộ · 12 cặp', status: 'Khả dụng', playable: true },
-      { id: 'G-T02', name: 'Sắp xếp quy trình', count: '2 bộ · 6 bước', status: 'Khả dụng', playable: true },
-      { id: 'G-T03', name: 'Tìm đáp án', count: '10 câu liên kết Q&A', status: 'Khả dụng', playable: true },
-      { id: 'G-T04', name: 'Hoàn thiện kiến thức', count: 'Chưa đủ dữ liệu điền từ', status: 'Thiếu dữ liệu', playable: false },
+      { id: 'G-T01' as GameTemplateId, matches: [], entityId: null, name: t("Ghép cặp"), count: t("Chưa có bộ ghép cặp"), status: t("Thiếu dữ liệu"), playable: false },
+      { id: 'G-T02' as GameTemplateId, matches: [], entityId: null, name: t("Sắp xếp quy trình"), count: t("Chưa có bộ sắp xếp"), status: t("Thiếu dữ liệu"), playable: false },
+      { id: 'G-T03' as GameTemplateId, matches: [], entityId: null, name: t("Tìm đáp án"), count: t("Chưa có câu tìm đáp án"), status: t("Thiếu dữ liệu"), playable: false },
+      { id: 'G-T04' as GameTemplateId, matches: [], entityId: null, name: t("Hoàn thiện kiến thức"), count: t("Chưa đủ dữ liệu điền từ"), status: t("Thiếu dữ liệu"), playable: false },
     ];
   });
 </script>
@@ -115,68 +150,75 @@
     <div class="ct-bar">
       <div class="ct-bar__left">
         <Select bind:value={chapterFilter} options={chapterOptions} compact />
-        <span class="t-caption">{sampleSlides.length} Slide hợp lệ</span>
+        <span class="t-caption">{sampleSlides.length} {t("Slide hợp lệ")}</span>
       </div>
       <div class="ct-bar__right">
         {#if advanced}
-          <Button variant="secondary" size="sm" actionId="UI-011.add" onclick={onOpenEditor}>+ Thêm Slide</Button>
-          <Button variant="secondary" size="sm" actionId="UI-011.template" onclick={() => onOpenPopup('POP-13')}>
-            Đổi template
+          <Button variant="secondary" size="sm" actionId="UI-011.add" onclick={() => onAddSlide?.(sampleSlides[selectedSlideIdx]?.lessonId || undefined)}>{t("+ Thêm Slide")}</Button>
+          <Button variant="secondary" size="sm" actionId="UI-011.template" disabled={!activeSlide} onclick={() => onOpenPopup('POP-13', activeSlide?.id ?? null)}>
+            {t("Đổi template")}
           </Button>
-          <Button variant="secondary" size="sm" actionId="UI-011.edit" onclick={onOpenEditor}>Chỉnh sửa</Button>
+          <Button variant="secondary" size="sm" actionId="UI-011.edit" disabled={!activeSlide} onclick={() => onEditSlide?.(activeSlide?.id ?? '')}>{t("Chỉnh sửa")}</Button>
         {:else}
-          <Button variant="primary" size="sm" actionId="UI-011.study" onclick={onStartStudy}>Học bài →</Button>
+          <Button variant="primary" size="sm" actionId="UI-011.study" onclick={() => (onStartPractice ? onStartPractice('slide') : onStartStudy())}>{t("Học bài →")}</Button>
         {/if}
       </div>
     </div>
 
-    <div class="ct-slide-split">
-      <div class="ct-thumbs">
-        {#each sampleSlides as sl, idx (sl.id)}
-          <button
-            type="button"
-            class="ct-thumb"
-            class:ct-thumb--active={idx === selectedSlideIdx}
-            onclick={() => (selectedSlideIdx = idx)}
-          >
-            <span class="ct-thumb__num">{sl.order}</span>
-            <div class="ct-thumb__meta">
-              <span class="ct-thumb__title">{sl.title}</span>
-              <span class="t-caption">{sl.templateId}</span>
-            </div>
-          </button>
-        {/each}
+    {#if activeSlide}
+      <div class="ct-slide-split">
+        <div class="ct-thumbs">
+          {#each sampleSlides as sl, idx (sl.id)}
+            <button
+              type="button"
+              class="ct-thumb"
+              class:ct-thumb--active={idx === selectedSlideIdx}
+              onclick={() => (selectedSlideIdx = idx)}
+            >
+              <span class="ct-thumb__num">{sl.order}</span>
+              <div class="ct-thumb__meta">
+                <span class="ct-thumb__title">{sl.title}</span>
+                <span class="t-caption">{sl.templateId}</span>
+              </div>
+            </button>
+          {/each}
+        </div>
+        <div class="ct-preview">
+          <SlideTemplateRenderer payload={activeSlide.payload} compact />
+        </div>
       </div>
-      <div class="ct-preview">
-        <SlideTemplateRenderer payload={activeSlidePayload} compact />
+    {:else}
+      <div class="ct-empty">
+        <p class="t-card-title">{t("Chưa có Slide")}</p>
+        <p class="t-caption">{t("Thêm Slide đầu tiên để bắt đầu biên soạn nội dung bài học.")}</p>
       </div>
-    </div>
+    {/if}
   </section>
 {:else if tab === 'flashcards'}
   <section class="ct-wrap" data-ui-id="UI-012" data-state={advanced ? 'advanced' : 'default'}>
     <div class="ct-bar">
       <div class="ct-bar__left">
-        <Input type="search" leadingIcon="search" placeholder="Tìm Flashcard…" bind:value={search} />
+        <Input type="search" leadingIcon="search" placeholder={t("Tìm Flashcard…")} bind:value={search} />
         <Select
           bind:value={typeFilter}
           compact
           options={[
-            { value: 'all', label: 'Tất cả loại' },
-            { value: 'F-T01', label: 'Hỏi đáp' },
-            { value: 'F-T02', label: 'Thuật ngữ' },
-            { value: 'F-T03', label: 'Điền khuyết' },
+            { value: 'all', label: t("Tất cả loại") },
+            { value: 'F-T01', label: t("Hỏi đáp") },
+            { value: 'F-T02', label: t("Thuật ngữ") },
+            { value: 'F-T03', label: t("Điền khuyết") },
           ]}
         />
       </div>
       <div class="ct-bar__right">
         {#if advanced}
-          <StatusBadge label="Chế độ biên tập (không ghi FSRS)" tone="info" />
+          <StatusBadge label={t("Chế độ biên tập (không ghi FSRS)")} tone="info" />
           <Button variant="primary" size="sm" actionId="UI-012.add" onclick={() => onOpenPopup('POP-14')}>
-            + Thêm Flashcard
+            {t("+ Thêm Flashcard")}
           </Button>
         {:else}
-          <Button variant="secondary" size="sm" actionId="UI-012.practice" onclick={onStartStudy}>
-            Ôn Flashcard
+          <Button variant="secondary" size="sm" actionId="UI-012.practice" onclick={() => (onStartPractice ? onStartPractice('flashcard') : onStartStudy())}>
+            {t("Ôn Flashcard")}
           </Button>
         {/if}
       </div>
@@ -184,17 +226,18 @@
 
     <div class="ct-list">
       {#each filteredFlashcards as fc (fc.id)}
+        {@const unlocked = isChapterUnlocked(fc.chapterId, fc.lessonTitle)}
         <div class="ct-row">
           <div class="ct-row__main">
             <span class="ct-row__title">{fc.frontPrompt}</span>
             <span class="t-caption">
-              {fc.lessonTitle} · {fc.templateId} · {advanced ? `Đáp án: ${fc.backAnswer}` : 'Đáp án ẩn khi chưa mở khóa chương'}
+              {fc.lessonTitle} · {fc.templateId} · {advanced ? `${t("Đáp án:")} ${fc.backAnswer}` : unlocked ? t("Đáp án hiện khi ôn tập") : t("Đáp án ẩn khi chưa mở khóa chương")}
             </span>
           </div>
           <div class="ct-row__actions">
             {#if advanced}
-              <Button variant="secondary" size="sm" actionId="UI-012.edit" onclick={() => onOpenPopup('POP-14')}>
-                Chỉnh sửa
+              <Button variant="secondary" size="sm" actionId="UI-012.edit" onclick={() => onOpenPopup('POP-14', fc.id)}>
+                {t("Chỉnh sửa")}
               </Button>
             {:else}
               <Button
@@ -203,7 +246,7 @@
                 actionId="UI-012.preview"
                 onclick={() => (previewCardId = previewCardId === fc.id ? null : fc.id)}
               >
-                {previewCardId === fc.id ? 'Ẩn xem trước' : 'Xem metadata'}
+                {previewCardId === fc.id ? t("Ẩn xem trước") : t("Xem metadata")}
               </Button>
             {/if}
           </div>
@@ -211,7 +254,9 @@
         {#if previewCardId === fc.id && !advanced}
           <div class="ct-meta-note">
             <span class="t-caption">
-              Mục ôn chưa mở khóa ở luồng học chính thức — chỉ hiển thị metadata & nguồn tham chiếu ({fc.source?.filename} · {fc.source?.locationLabel}). Không chấm điểm trong xem trước.
+              {unlocked
+                ? t("Xem trước metadata trong Thư viện")
+                : t("Mục ôn chưa mở khóa ở luồng học chính thức — chỉ hiển thị metadata")}{#if fc.source?.filename} {t("& nguồn tham chiếu (")}{fc.source.filename}{#if fc.source.locationLabel} · {fc.source.locationLabel}{/if}){/if}{t(". Không chấm điểm trong xem trước.")}
             </span>
           </div>
         {/if}
@@ -222,28 +267,28 @@
   <section class="ct-wrap" data-ui-id="UI-013" data-state={advanced ? 'advanced' : 'default'}>
     <div class="ct-bar">
       <div class="ct-bar__left">
-        <Input type="search" leadingIcon="search" placeholder="Tìm câu hỏi Q&A…" bind:value={search} />
+        <Input type="search" leadingIcon="search" placeholder={t("Tìm câu hỏi Q&A…")} bind:value={search} />
         <Select
           bind:value={typeFilter}
           compact
           options={[
-            { value: 'all', label: 'Tất cả dạng' },
-            { value: 'Q-T01', label: 'Trắc nghiệm' },
-            { value: 'Q-T02', label: 'Đúng / Sai' },
-            { value: 'Q-T03', label: 'Tự luận' },
-            { value: 'Q-T04', label: 'Điền từ' },
+            { value: 'all', label: t("Tất cả dạng") },
+            { value: 'Q-T01', label: t("Trắc nghiệm") },
+            { value: 'Q-T02', label: t("Đúng / Sai") },
+            { value: 'Q-T03', label: t("Tự luận") },
+            { value: 'Q-T04', label: t("Điền từ") },
           ]}
         />
       </div>
       <div class="ct-bar__right">
         {#if advanced}
-          <StatusBadge label="Biên tập Q&A (không tính điểm)" tone="info" />
+          <StatusBadge label={t("Biên tập Q&A (không tính điểm)")} tone="info" />
           <Button variant="primary" size="sm" actionId="UI-013.add" onclick={() => onOpenPopup('POP-15')}>
-            + Thêm câu hỏi
+            {t("+ Thêm câu hỏi")}
           </Button>
         {:else}
-          <Button variant="secondary" size="sm" actionId="UI-013.practice" onclick={onStartStudy}>
-            Bắt đầu Q&A
+          <Button variant="secondary" size="sm" actionId="UI-013.practice" onclick={() => (onStartPractice ? onStartPractice('qa') : onStartStudy())}>
+            {t("Bắt đầu Q&A")}
           </Button>
         {/if}
       </div>
@@ -251,20 +296,21 @@
 
     <div class="ct-list">
       {#each filteredQuestions as q (q.id)}
+        {@const unlocked = isChapterUnlocked(q.chapterId, q.lessonTitle)}
         <div class="ct-row">
           <div class="ct-row__main">
             <span class="ct-row__title">{q.question}</span>
             <span class="t-caption">
-              {q.lessonTitle} · {q.templateId} · Nguồn: {q.source?.filename} ({q.source?.locationLabel})
+              {q.lessonTitle} · {q.templateId}{#if q.source?.filename} {t("· Nguồn:")} {q.source.filename}{#if q.source.locationLabel} ({q.source.locationLabel}){/if}{/if}
             </span>
           </div>
           <div class="ct-row__actions">
             {#if advanced}
-              <Button variant="secondary" size="sm" actionId="UI-013.edit" onclick={() => onOpenPopup('POP-15')}>
-                Chỉnh sửa
+              <Button variant="secondary" size="sm" actionId="UI-013.edit" onclick={() => onOpenPopup('POP-15', q.id)}>
+                {t("Chỉnh sửa")}
               </Button>
             {:else}
-              <StatusBadge label="Chưa mở khóa chương" tone="neutral" />
+              <StatusBadge label={unlocked ? t("Sẵn sàng ôn") : t("Chưa mở khóa chương")} tone={unlocked ? 'success' : 'neutral'} />
             {/if}
           </div>
         </div>
@@ -276,10 +322,15 @@
     <div class="ct-bar">
       <div class="ct-bar__left">
         <Select bind:value={chapterFilter} options={chapterOptions} compact />
-        <span class="t-caption">Dữ liệu tái sử dụng từ kiến thức & Q&A hợp lệ</span>
+        <span class="t-caption">{t("Dữ liệu tái sử dụng từ kiến thức & Q&A hợp lệ")}</span>
       </div>
       {#if advanced}
-        <StatusBadge label="Quản lý bộ dữ liệu Mini Game" tone="info" />
+        <div class="ct-bar__right">
+          <StatusBadge label={t("Quản lý bộ dữ liệu Mini Game")} tone="info" />
+          <Button variant="primary" size="sm" actionId="UI-014.add" onclick={() => onOpenPopup('POP-16')}>
+            {t("+ Thêm Mini Game")}
+          </Button>
+        </div>
       {/if}
     </div>
 
@@ -293,18 +344,43 @@
           <div class="ct-row__actions">
             <StatusBadge label={g.status} tone={g.playable ? 'success' : 'neutral'} subtle />
             {#if advanced}
-              <Button variant="secondary" size="sm" actionId="UI-014.edit" onclick={() => onOpenPopup('POP-16')}>
-                Chỉnh sửa dữ liệu
-              </Button>
+              {#if g.matches.length > 1}
+                {#each g.matches as round, rIdx (round.entityId ?? rIdx)}
+                  <Button variant="secondary" size="sm" actionId="UI-014.edit" onclick={() => onOpenPopup('POP-16', round.entityId ?? null)}>
+                    {t("Sửa vòng")} {rIdx + 1}
+                  </Button>
+                {/each}
+              {:else}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  actionId="UI-014.edit"
+                  onclick={() =>
+                    onOpenPopup(
+                      g.entityId
+                        ? 'POP-16'
+                        : g.id === 'G-T02'
+                          ? 'POP-16-order'
+                          : g.id === 'G-T03'
+                            ? 'POP-16-find'
+                            : g.id === 'G-T04'
+                              ? 'POP-16-complete'
+                              : 'POP-16',
+                      g.entityId ?? null,
+                    )}
+                >
+                  {t("Chỉnh sửa dữ liệu")}
+                </Button>
+              {/if}
             {:else}
               <Button
                 variant="secondary"
                 size="sm"
                 disabled={!g.playable}
                 actionId="UI-014.play"
-                onclick={onStartStudy}
+                onclick={() => (onStartPractice ? onStartPractice('game', g.id) : onStartStudy())}
               >
-                {g.playable ? 'Mở trong Học tập' : 'Không khả dụng'}
+                {g.playable ? t("Mở trong Học tập") : t("Không khả dụng")}
               </Button>
             {/if}
           </div>
@@ -342,6 +418,22 @@
     grid-template-columns: 200px minmax(0, 1fr);
     gap: 16px;
     align-items: start;
+  }
+
+  @media (max-width: 900px) {
+    .ct-slide-split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .ct-empty {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 32px 24px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-card);
+    text-align: center;
   }
 
   .ct-thumbs {
@@ -406,6 +498,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 14px;
     min-height: 64px;
     padding: 12px 16px;
@@ -420,6 +513,7 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+    flex: 1 1 220px;
     min-width: 0;
   }
 
@@ -432,8 +526,11 @@
   .ct-row__actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 10px;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    max-width: 100%;
   }
 
   .ct-meta-note {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { settingsStore, UI_SCALE_STEPS, READING_SCALE_STEPS } from '../../lib/stores/settings.svelte';
-  import { SHORTCUT_CATALOG, type ShortcutEntry } from '../../lib/stores/shortcuts.svelte';
+  import { getShortcutLabel, SHORTCUT_CATALOG, type ShortcutEntry } from '../../lib/stores/shortcuts.svelte';
   import type { UiScale, ReadingScale, SidebarPref } from '../../lib/stores/layout';
   import AccordionSection from '../primitives/AccordionSection.svelte';
   import Button from '../primitives/Button.svelte';
@@ -16,6 +16,7 @@
   interface Props {
     compact?: boolean;
     initialAccordion?: GeneralAccordionKey;
+    accordionNonce?: number;
     showScalePreview?: boolean;
     notificationPermissionDenied?: boolean;
     onEditShortcut?: (entry: ShortcutEntry) => void;
@@ -28,6 +29,7 @@
   let {
     compact = false,
     initialAccordion = 'none',
+    accordionNonce = 0,
     showScalePreview = false,
     notificationPermissionDenied = false,
     onEditShortcut,
@@ -41,6 +43,7 @@
   let shortcutQuery = $state('');
 
   $effect(() => {
+    void accordionNonce;
     openAccordion = initialAccordion;
   });
 
@@ -48,11 +51,13 @@
     openAccordion = openAccordion === key ? 'none' : key;
   }
 
-  const themeOptions = [
-    { value: 'light', label: 'Sáng' },
-    { value: 'dark', label: 'Tối' },
-    { value: 'system', label: 'Hệ thống' },
-  ];
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
+
+  const themeOptions = $derived([
+    { value: 'light', label: isEn ? 'Light' : 'Sáng' },
+    { value: 'dark', label: isEn ? 'Dark' : 'Tối' },
+    { value: 'system', label: isEn ? 'System' : 'Hệ thống' },
+  ]);
 
   const localeOptions = [
     { value: 'vi', label: 'Tiếng Việt' },
@@ -66,7 +71,9 @@
     SHORTCUT_CATALOG.filter((s) => {
       const q = shortcutQuery.trim().toLowerCase();
       if (!q) return true;
-      return s.label.toLowerCase().includes(q) || s.defaultKeys.toLowerCase().includes(q);
+      const effectiveKeys = settingsStore.values['shortcuts.overrides'][s.id] ?? s.defaultKeys;
+      const localized = getShortcutLabel(s, settingsStore.values['appearance.locale']);
+      return localized.toLowerCase().includes(q) || s.label.toLowerCase().includes(q) || effectiveKeys.toLowerCase().includes(q);
     }),
   );
 
@@ -83,19 +90,19 @@
 
 <div class="set-section" data-testid="settings-general">
   <header class="set-head">
-    <h1 class="t-page-title">Chung</h1>
-    <p class="t-body-sm t-text-muted">Cá nhân hóa trải nghiệm sử dụng.</p>
+    <h1 class="t-page-title">{isEn ? 'General' : 'Chung'}</h1>
+    <p class="t-body-sm t-text-muted">{isEn ? 'Personalize your experience.' : 'Cá nhân hóa trải nghiệm sử dụng.'}</p>
   </header>
 
   <section class="set-group">
-    <h2 class="set-group__title">Giao diện và hiển thị</h2>
+    <h2 class="set-group__title">{isEn ? 'Appearance & display' : 'Giao diện và hiển thị'}</h2>
     <div class="k-card set-card">
       <div class="set-row">
-        <span class="set-row__label">Giao diện</span>
+        <span class="set-row__label">{isEn ? 'Theme' : 'Giao diện'}</span>
         {#if compact}
           <div class="set-control-sm">
             <Select
-              ariaLabel="Giao diện"
+              ariaLabel={isEn ? 'Theme' : 'Giao diện'}
               value={settingsStore.values['appearance.theme']}
               options={themeOptions}
               onchange={(val) => updateSetting('appearance.theme', val as 'light' | 'dark' | 'system')}
@@ -103,7 +110,7 @@
           </div>
         {:else}
           <SegmentedControl
-            ariaLabel="Giao diện"
+            ariaLabel={isEn ? 'Theme' : 'Giao diện'}
             value={settingsStore.values['appearance.theme']}
             options={themeOptions}
             onchange={(val) => updateSetting('appearance.theme', val as 'light' | 'dark' | 'system')}
@@ -112,10 +119,10 @@
       </div>
 
       <div class="set-row set-row--bordered">
-        <span class="set-row__label">Ngôn ngữ</span>
+        <span class="set-row__label">{isEn ? 'Language' : 'Ngôn ngữ'}</span>
         <div class="set-control-sm">
           <Select
-            ariaLabel="Ngôn ngữ"
+            ariaLabel={isEn ? 'Language' : 'Ngôn ngữ'}
             value={settingsStore.values['appearance.locale']}
             options={localeOptions}
             onchange={(val) => updateSetting('appearance.locale', val as 'vi' | 'en')}
@@ -124,10 +131,10 @@
       </div>
 
       <div class="set-row set-row--bordered">
-        <span class="set-row__label">Kích thước giao diện</span>
+        <span class="set-row__label">{isEn ? 'Interface scale' : 'Kích thước giao diện'}</span>
         <div class="set-control-xs">
           <Select
-            ariaLabel="Kích thước giao diện"
+            ariaLabel={isEn ? 'Interface scale' : 'Kích thước giao diện'}
             value={String(settingsStore.values['appearance.ui_scale'])}
             options={uiScaleOptions}
             onchange={(val) => updateSetting('appearance.ui_scale', Number(val) as UiScale)}
@@ -136,10 +143,10 @@
       </div>
 
       <div class="set-row set-row--bordered">
-        <span class="set-row__label">Kích thước nội dung học</span>
+        <span class="set-row__label">{isEn ? 'Reading content scale' : 'Kích thước nội dung học'}</span>
         <div class="set-control-xs">
           <Select
-            ariaLabel="Kích thước nội dung học"
+            ariaLabel={isEn ? 'Reading content scale' : 'Kích thước nội dung học'}
             value={String(settingsStore.values['appearance.reading_scale'])}
             options={readingScaleOptions}
             onchange={(val) => updateSetting('appearance.reading_scale', Number(val) as ReadingScale)}
@@ -150,7 +157,7 @@
       {#if previewVisible}
         <div class="scale-preview" data-testid="scale-preview-card">
           <div class="scale-preview__top">
-            <span class="t-eyebrow">MINH HỌA KÍCH THƯỚC NỘI DUNG</span>
+            <span class="t-eyebrow">{isEn ? 'CONTENT SCALE PREVIEW' : 'MINH HỌA KÍCH THƯỚC NỘI DUNG'}</span>
             <Button
               variant="ghost"
               size="sm"
@@ -159,39 +166,39 @@
                 onSettingsChanged?.();
               }}
             >
-              Hoàn nguyên
+              {isEn ? 'Revert' : 'Hoàn nguyên'}
             </Button>
           </div>
-          <div class="scale-preview__title">Prompt là gì?</div>
-          <div class="scale-preview__body">Chỉ dẫn cung cấp cho mô hình AI.</div>
+          <div class="scale-preview__title">{isEn ? 'What is a Prompt?' : 'Prompt là gì?'}</div>
+          <div class="scale-preview__body">{isEn ? 'Instructions provided to an AI model.' : 'Chỉ dẫn cung cấp cho mô hình AI.'}</div>
         </div>
       {/if}
     </div>
   </section>
 
   <section class="set-group">
-    <h2 class="set-group__title">Trải nghiệm sử dụng</h2>
+    <h2 class="set-group__title">{isEn ? 'Experience' : 'Trải nghiệm sử dụng'}</h2>
     <div class="set-accordions">
       <AccordionSection
-        title="Âm thanh"
-        summary={settingsStore.values['audio.enabled'] ? 'Bật' : 'Tắt'}
+        title={isEn ? 'Sound' : 'Âm thanh'}
+        summary={settingsStore.values['audio.enabled'] ? (isEn ? 'On' : 'Bật') : (isEn ? 'Off' : 'Tắt')}
         expanded={openAccordion === 'sound'}
         ontoggle={() => toggleAccordion('sound')}
       >
         <div class="acc-body">
           <div class="acc-row">
-            <span>Bật âm thanh ứng dụng</span>
+            <span>{isEn ? 'Enable app sounds' : 'Bật âm thanh ứng dụng'}</span>
             <Toggle
-              ariaLabel="Bật âm thanh ứng dụng"
+              ariaLabel={isEn ? 'Enable app sounds' : 'Bật âm thanh ứng dụng'}
               checked={settingsStore.values['audio.enabled']}
               onchange={(v) => updateSetting('audio.enabled', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Âm lượng</span>
+            <span>{isEn ? 'Volume' : 'Âm lượng'}</span>
             <div class="acc-slider">
               <Slider
-                ariaLabel="Âm lượng"
+                ariaLabel={isEn ? 'Volume' : 'Âm lượng'}
                 value={settingsStore.values['audio.volume']}
                 min={0}
                 max={100}
@@ -201,37 +208,37 @@
             </div>
           </div>
           <div class="acc-row">
-            <span>Nghe thử</span>
-            <Button variant="secondary" size="sm" onclick={onPlaySoundSample}>Phát âm mẫu</Button>
+            <span>{isEn ? 'Preview' : 'Nghe thử'}</span>
+            <Button variant="secondary" size="sm" onclick={onPlaySoundSample}>{isEn ? 'Play sample' : 'Phát âm mẫu'}</Button>
           </div>
           <div class="acc-checks">
             <Checkbox
-              label="Trả lời đúng"
+              label={isEn ? 'Correct answer' : 'Trả lời đúng'}
               checked={settingsStore.values['audio.events.correct']}
               onchange={(v) => updateSetting('audio.events.correct', v)}
             />
             <Checkbox
-              label="Trả lời sai"
+              label={isEn ? 'Wrong answer' : 'Trả lời sai'}
               checked={settingsStore.values['audio.events.wrong']}
               onchange={(v) => updateSetting('audio.events.wrong', v)}
             />
             <Checkbox
-              label="Lật Flashcard"
+              label={isEn ? 'Flip flashcard' : 'Lật Flashcard'}
               checked={settingsStore.values['audio.events.flip']}
               onchange={(v) => updateSetting('audio.events.flip', v)}
             />
             <Checkbox
-              label="Tương tác Mini Game"
+              label={isEn ? 'Mini Game interaction' : 'Tương tác Mini Game'}
               checked={settingsStore.values['audio.events.game']}
               onchange={(v) => updateSetting('audio.events.game', v)}
             />
             <Checkbox
-              label="Hoàn thành phiên"
+              label={isEn ? 'Session complete' : 'Hoàn thành phiên'}
               checked={settingsStore.values['audio.events.complete']}
               onchange={(v) => updateSetting('audio.events.complete', v)}
             />
             <Checkbox
-              label="Hoàn tất tác vụ"
+              label={isEn ? 'Task finished' : 'Hoàn tất tác vụ'}
               checked={settingsStore.values['audio.events.task']}
               onchange={(v) => updateSetting('audio.events.task', v)}
             />
@@ -240,8 +247,8 @@
       </AccordionSection>
 
       <AccordionSection
-        title="Thông báo"
-        summary={settingsStore.values['notification.enabled'] ? 'Bật' : 'Tắt'}
+        title={isEn ? 'Notifications' : 'Thông báo'}
+        summary={settingsStore.values['notification.enabled'] ? (isEn ? 'On' : 'Bật') : (isEn ? 'Off' : 'Tắt')}
         expanded={openAccordion === 'notifications'}
         ontoggle={() => toggleAccordion('notifications')}
       >
@@ -249,52 +256,52 @@
           {#if notificationPermissionDenied}
             <div class="perm-banner" data-testid="notification-permission-denied">
               <div class="perm-banner__text">
-                <div class="perm-banner__title">Thông báo chưa được cấp quyền</div>
-                <div class="t-caption t-text-muted">Bật quyền trong Cài đặt hệ thống macOS.</div>
+                <div class="perm-banner__title">{isEn ? 'Notifications not permitted' : 'Thông báo chưa được cấp quyền'}</div>
+                <div class="t-caption t-text-muted">{isEn ? 'Enable permission in macOS System Settings.' : 'Bật quyền trong Cài đặt hệ thống macOS.'}</div>
               </div>
               <Button variant="secondary" size="sm" onclick={onRequestNotificationPerm}>
-                Mở Cài đặt hệ thống
+                {isEn ? 'Open System Settings' : 'Mở Cài đặt hệ thống'}
               </Button>
             </div>
           {/if}
           <div class="acc-row">
-            <span>Thông báo macOS</span>
+            <span>{isEn ? 'macOS notifications' : 'Thông báo macOS'}</span>
             <Toggle
-              ariaLabel="Thông báo macOS"
+              ariaLabel={isEn ? 'macOS notifications' : 'Thông báo macOS'}
               checked={settingsStore.values['notification.enabled']}
               onchange={(v) => updateSetting('notification.enabled', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Nhắc ôn tập hằng ngày</span>
+            <span>{isEn ? 'Daily review reminder' : 'Nhắc ôn tập hằng ngày'}</span>
             <Toggle
-              ariaLabel="Nhắc ôn tập hằng ngày"
+              ariaLabel={isEn ? 'Daily review reminder' : 'Nhắc ôn tập hằng ngày'}
               checked={settingsStore.values['notification.daily_review']}
               onchange={(v) => updateSetting('notification.daily_review', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Thời gian nhắc</span>
+            <span>{isEn ? 'Reminder time' : 'Thời gian nhắc'}</span>
             <input
               type="time"
               class="time-input"
-              aria-label="Thời gian nhắc"
+              aria-label={isEn ? 'Reminder time' : 'Thời gian nhắc'}
               value={settingsStore.values['notification.reminder_local_time']}
               onchange={(e) => updateSetting('notification.reminder_local_time', e.currentTarget.value)}
             />
           </div>
           <div class="acc-row">
-            <span>Thông báo hoàn tất tác vụ</span>
+            <span>{isEn ? 'Task completion alerts' : 'Thông báo hoàn tất tác vụ'}</span>
             <Toggle
-              ariaLabel="Thông báo hoàn tất tác vụ"
+              ariaLabel={isEn ? 'Task completion alerts' : 'Thông báo hoàn tất tác vụ'}
               checked={settingsStore.values['notification.task_completion']}
               onchange={(v) => updateSetting('notification.task_completion', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Không làm phiền khi học</span>
+            <span>{isEn ? 'Quiet while learning' : 'Không làm phiền khi học'}</span>
             <Toggle
-              ariaLabel="Không làm phiền khi học"
+              ariaLabel={isEn ? 'Quiet while learning' : 'Không làm phiền khi học'}
               checked={settingsStore.values['notification.quiet_while_learning']}
               onchange={(v) => updateSetting('notification.quiet_while_learning', v)}
             />
@@ -303,8 +310,8 @@
       </AccordionSection>
 
       <AccordionSection
-        title="Phím tắt"
-        summary="Quản lý"
+        title={isEn ? 'Shortcuts' : 'Phím tắt'}
+        summary={isEn ? 'Manage' : 'Quản lý'}
         expanded={openAccordion === 'shortcuts'}
         ontoggle={() => toggleAccordion('shortcuts')}
       >
@@ -315,24 +322,24 @@
               <input
                 type="text"
                 bind:value={shortcutQuery}
-                placeholder="Tìm phím tắt..."
-                aria-label="Tìm phím tắt"
+                placeholder={isEn ? 'Search shortcuts...' : 'Tìm phím tắt...'}
+                aria-label={isEn ? 'Search shortcuts' : 'Tìm phím tắt'}
               />
             </div>
-            <Button variant="ghost" size="sm" onclick={onResetShortcuts}>Đặt lại mặc định</Button>
+            <Button variant="ghost" size="sm" onclick={onResetShortcuts}>{isEn ? 'Reset defaults' : 'Đặt lại mặc định'}</Button>
           </div>
 
           <div class="shortcut-list">
             {#each filteredShortcuts as entry (entry.id)}
               {@const boundKeys = settingsStore.values['shortcuts.overrides'][entry.id] ?? entry.defaultKeys}
               <div class="shortcut-row">
-                <span class="shortcut-row__label">{entry.label}</span>
+                <span class="shortcut-row__label">{getShortcutLabel(entry, settingsStore.values['appearance.locale'])}</span>
                 <div class="shortcut-row__right">
                   <kbd class="shortcut-kbd">{boundKeys}</kbd>
                   {#if entry.editable}
-                    <Button variant="ghost" size="sm" onclick={() => onEditShortcut?.(entry)}>Sửa</Button>
+                    <Button variant="ghost" size="sm" onclick={() => onEditShortcut?.(entry)}>{isEn ? 'Edit' : 'Sửa'}</Button>
                   {:else}
-                    <span class="shortcut-fixed">Cố định</span>
+                    <span class="shortcut-fixed">{isEn ? 'Fixed' : 'Cố định'}</span>
                   {/if}
                 </div>
               </div>
@@ -342,83 +349,83 @@
       </AccordionSection>
 
       <AccordionSection
-        title="Tùy chọn nâng cao"
+        title={isEn ? 'Advanced' : 'Tùy chọn nâng cao'}
         expanded={openAccordion === 'advanced'}
         ontoggle={() => toggleAccordion('advanced')}
       >
         <div class="acc-body">
           <div class="acc-row">
-            <span>Chế độ hiệu năng</span>
+            <span>{isEn ? 'Performance mode' : 'Chế độ hiệu năng'}</span>
             <div class="set-control-sm">
               <Select
-                ariaLabel="Chế độ hiệu năng"
+                ariaLabel={isEn ? 'Performance mode' : 'Chế độ hiệu năng'}
                 value={settingsStore.values['advanced.performance']}
                 options={[
-                  { value: 'auto', label: 'Tự động' },
-                  { value: 'normal', label: 'Chuẩn' },
-                  { value: 'low', label: 'Tiết kiệm' },
+                  { value: 'auto', label: isEn ? 'Auto' : 'Tự động' },
+                  { value: 'normal', label: isEn ? 'Standard' : 'Chuẩn' },
+                  { value: 'low', label: isEn ? 'Power saver' : 'Tiết kiệm' },
                 ]}
                 onchange={(v) => updateSetting('advanced.performance', v as 'auto' | 'low' | 'normal')}
               />
             </div>
           </div>
           <div class="acc-row">
-            <span>Giảm chuyển động</span>
+            <span>{isEn ? 'Reduce motion' : 'Giảm chuyển động'}</span>
             <div class="set-control-sm">
               <Select
-                ariaLabel="Giảm chuyển động"
+                ariaLabel={isEn ? 'Reduce motion' : 'Giảm chuyển động'}
                 value={settingsStore.values['advanced.motion']}
                 options={[
-                  { value: 'system', label: 'Theo hệ thống' },
-                  { value: 'reduce', label: 'Luôn giảm' },
+                  { value: 'system', label: isEn ? 'Follow system' : 'Theo hệ thống' },
+                  { value: 'reduce', label: isEn ? 'Always reduce' : 'Luôn giảm' },
                 ]}
                 onchange={(v) => updateSetting('advanced.motion', v as 'system' | 'reduce')}
               />
             </div>
           </div>
           <div class="acc-row">
-            <span>Sidebar</span>
+            <span>{isEn ? 'Sidebar' : 'Sidebar'}</span>
             <div class="set-control-sm">
               <Select
                 ariaLabel="Sidebar"
                 value={settingsStore.values['advanced.sidebar']}
                 options={[
-                  { value: 'auto', label: 'Tự động' },
-                  { value: 'expanded', label: 'Luôn mở' },
-                  { value: 'collapsed', label: 'Thu gọn' },
+                  { value: 'auto', label: isEn ? 'Auto' : 'Tự động' },
+                  { value: 'expanded', label: isEn ? 'Always expanded' : 'Luôn mở' },
+                  { value: 'collapsed', label: isEn ? 'Collapsed' : 'Thu gọn' },
                 ]}
                 onchange={(v) => updateSetting('advanced.sidebar', v as SidebarPref)}
               />
             </div>
           </div>
           <div class="acc-row">
-            <span>Ghi nhớ vị trí cửa sổ</span>
+            <span>{isEn ? 'Remember window position' : 'Ghi nhớ vị trí cửa sổ'}</span>
             <Toggle
-              ariaLabel="Ghi nhớ vị trí cửa sổ"
+              ariaLabel={isEn ? 'Remember window position' : 'Ghi nhớ vị trí cửa sổ'}
               checked={settingsStore.values['advanced.remember_window']}
               onchange={(v) => updateSetting('advanced.remember_window', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Ưu tiên học tiếp</span>
+            <span>{isEn ? 'Prefer resuming sessions' : 'Ưu tiên học tiếp'}</span>
             <Toggle
-              ariaLabel="Ưu tiên học tiếp"
+              ariaLabel={isEn ? 'Prefer resuming sessions' : 'Ưu tiên học tiếp'}
               checked={settingsStore.values['advanced.prefer_resume']}
               onchange={(v) => updateSetting('advanced.prefer_resume', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Chế độ tập trung</span>
+            <span>{isEn ? 'Focus mode on entry' : 'Chế độ tập trung'}</span>
             <Toggle
-              ariaLabel="Chế độ tập trung"
+              ariaLabel={isEn ? 'Focus mode on entry' : 'Chế độ tập trung'}
               checked={settingsStore.values['advanced.focus_on_entry']}
               onchange={(v) => updateSetting('advanced.focus_on_entry', v)}
             />
           </div>
           <div class="acc-row">
-            <span>Hiện lịch ôn Flashcard</span>
+            <span>{isEn ? 'Show Flashcard review intervals' : 'Hiện lịch ôn Flashcard'}</span>
             <Toggle
-              ariaLabel="Hiện lịch ôn Flashcard"
+              ariaLabel={isEn ? 'Show Flashcard review intervals' : 'Hiện lịch ôn Flashcard'}
               checked={settingsStore.values['advanced.show_fsrs_intervals']}
               onchange={(v) => updateSetting('advanced.show_fsrs_intervals', v)}
             />

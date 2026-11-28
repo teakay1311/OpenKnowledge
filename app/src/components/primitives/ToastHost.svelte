@@ -60,7 +60,7 @@
   .k-toast-host {
     position: fixed;
     right: 20px;
-    bottom: 20px;
+    top: 64px;
     display: flex;
     flex-direction: column;
     gap: 10px;

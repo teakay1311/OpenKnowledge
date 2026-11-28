@@ -8,14 +8,15 @@
     showFourGames?: boolean;
     chapterLabel?: string;
     roundData?: GameRoundData;
+    roundKey?: string;
     visualMode?: GameVisualMode;
     compact?: boolean;
     gameCounts?: Partial<Record<GameTemplateId, number>>;
     roundIndex?: number;
     totalRounds?: number;
     onSelectGame?: (templateId: GameTemplateId) => void;
-    onSubmitAction?: (action: Record<string, unknown>) => void | Promise<void>;
-    onAssist?: () => void;
+    onSubmitAction?: (action: Record<string, unknown>) => boolean | null | void | Promise<boolean | null | void>;
+    onAssist?: () => void | Promise<void>;
     onSkip?: () => void;
     onPause?: () => void;
     onFinish?: () => void;
@@ -27,6 +28,7 @@
     showFourGames = false,
     chapterLabel = 'Chương 1',
     roundData,
+    roundKey,
     visualMode = 'before',
     compact = false,
     gameCounts,
@@ -85,10 +87,13 @@
 
     <div class="game-select__grid" class:game-select__grid--four={showFourGames}>
       {#each visibleGames as g}
+        {@const count = gameCounts?.[g.id]}
+        {@const unavailable = typeof count === 'number' && count <= 0}
         <button
           type="button"
           class="k-card game-card"
-          onclick={() => onSelectGame?.(g.id)}
+          disabled={unavailable}
+          onclick={() => !unavailable && onSelectGame?.(g.id)}
         >
           <div class="game-card__preview" aria-hidden="true">
             {#if g.id === 'G-T01'}
@@ -130,6 +135,7 @@
     {/if}
     <GameTemplateRenderer
       data={roundData}
+      {roundKey}
       mode={visualMode}
       {compact}
       {onSubmitAction}
@@ -139,6 +145,10 @@
       {onFinish}
       {onNextRound}
     />
+  </div>
+{:else}
+  <div class="game-select" data-testid="game-empty-view">
+    <p class="t-body-sm t-text-muted">Chưa có vòng chơi khả dụng cho trò chơi này.</p>
   </div>
 {/if}
 

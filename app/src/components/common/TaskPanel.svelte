@@ -1,6 +1,7 @@
 <script lang="ts">
   import ProgressBar from '../primitives/ProgressBar.svelte';
   import StatusBadge from '../primitives/StatusBadge.svelte';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import type { TaskJobItem } from '../../lib/types/domain';
 
   interface Props {
@@ -12,6 +13,9 @@
     onCancelRemaining: () => void;
     onOpenTopic: (topicId: string) => void;
     onOpenDetails: (job: TaskJobItem) => void;
+    onRetryJob?: (job: TaskJobItem) => void;
+    onResolveWaiting?: (jobId: string) => void;
+    onDismissCompleted?: () => void;
   }
 
   let {
@@ -23,14 +27,26 @@
     onCancelRemaining,
     onOpenTopic,
     onOpenDetails,
+    onRetryJob,
+    onResolveWaiting,
+    onDismissCompleted,
   }: Props = $props();
 
-  const runningCount = $derived(jobs.filter((j) => j.status === 'running' || j.status === 'queued').length);
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
+  const runningCount = $derived(
+    jobs.filter(
+      (j) =>
+        j.status === 'running' ||
+        j.status === 'queued' ||
+        j.status === 'waiting_duplicate' ||
+        j.status === 'waiting_password',
+    ).length,
+  );
   const doneCount = $derived(jobs.filter((j) => j.status === 'success' || j.status === 'partial').length);
   const heading = $derived(
     runningCount > 0
-      ? `Đang chuẩn bị kiến thức · ${doneCount}/${jobs.length}`
-      : `Kết quả tác vụ nhập · ${doneCount}/${jobs.length}`,
+      ? (isEn ? `Preparing knowledge · ${doneCount}/${jobs.length}` : `Đang chuẩn bị kiến thức · ${doneCount}/${jobs.length}`)
+      : (isEn ? `Import results · ${doneCount}/${jobs.length}` : `Kết quả tác vụ nhập · ${doneCount}/${jobs.length}`),
   );
 </script>
 
@@ -43,14 +59,26 @@
   >
     <div class="tp-header">
       <span class="tp-title">{heading}</span>
-      <button
-        type="button"
-        class="tp-collapse"
-        data-action-id="UI-004.toggle"
-        onclick={onToggleExpand}
-      >
-        {expanded ? 'Thu gọn' : 'Mở rộng'}
-      </button>
+      <div class="tp-header__actions">
+        {#if runningCount === 0 && onDismissCompleted}
+          <button
+            type="button"
+            class="tp-collapse"
+            data-action-id="UI-004.dismiss-completed"
+            onclick={onDismissCompleted}
+          >
+            {isEn ? 'Close' : 'Đóng'}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="tp-collapse"
+          data-action-id="UI-004.toggle"
+          onclick={onToggleExpand}
+        >
+          {expanded ? (isEn ? 'Collapse' : 'Thu gọn') : (isEn ? 'Expand' : 'Mở rộng')}
+        </button>
+      </div>
     </div>
 
     {#if expanded}
@@ -63,7 +91,7 @@
                 <span class="tp-row__stage">{job.stageLabel}</span>
               {:else if job.status === 'success'}
                 <StatusBadge label={job.stageLabel} tone="success" subtle />
-              {:else if job.status === 'partial'}
+              {:else if job.status === 'partial' || job.status === 'waiting_duplicate' || job.status === 'waiting_password'}
                 <StatusBadge label={job.stageLabel} tone="warning" subtle />
               {:else if job.status === 'error'}
                 <StatusBadge label={job.stageLabel} tone="error" subtle />
@@ -87,7 +115,30 @@
                   data-entity-id={job.id}
                   onclick={() => onCancelJob(job.id)}
                 >
-                  Hủy
+                  {isEn ? 'Cancel' : 'Hủy'}
+                </button>
+              </div>
+            {:else if job.status === 'waiting_duplicate' || job.status === 'waiting_password'}
+              <div class="tp-row__actions">
+                {#if onResolveWaiting}
+                  <button
+                    type="button"
+                    class="tp-link tp-link--accent"
+                    data-action-id="UI-004.resolve-waiting"
+                    data-entity-id={job.id}
+                    onclick={() => onResolveWaiting(job.id)}
+                  >
+                    {isEn ? 'Resolve' : 'Xử lý'}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="tp-link"
+                  data-action-id="UI-004.cancel-job"
+                  data-entity-id={job.id}
+                  onclick={() => onCancelJob(job.id)}
+                >
+                  {isEn ? 'Cancel' : 'Hủy'}
                 </button>
               </div>
             {:else if job.status === 'success' && job.topicId}
@@ -99,11 +150,22 @@
                   data-entity-id={job.id}
                   onclick={() => job.topicId && onOpenTopic(job.topicId)}
                 >
-                  Mở
+                  {isEn ? 'Open' : 'Mở'}
                 </button>
               </div>
             {:else if job.status === 'partial' || job.status === 'error'}
               <div class="tp-row__actions">
+                {#if onRetryJob && (job.state === 'interrupted' || job.state === 'failed')}
+                  <button
+                    type="button"
+                    class="tp-link tp-link--accent"
+                    data-action-id="UI-004.retry-job"
+                    data-entity-id={job.id}
+                    onclick={() => onRetryJob(job)}
+                  >
+                    {job.state === 'interrupted' ? (isEn ? 'Resume' : 'Tiếp tục') : (isEn ? 'Retry' : 'Thử lại')}
+                  </button>
+                {/if}
                 <button
                   type="button"
                   class="tp-link"
@@ -111,7 +173,7 @@
                   data-entity-id={job.id}
                   onclick={() => onOpenDetails(job)}
                 >
-                  Chi tiết
+                  {isEn ? 'Details' : 'Chi tiết'}
                 </button>
               </div>
             {/if}
@@ -127,7 +189,7 @@
             data-action-id="UI-004.cancel-remaining"
             onclick={onCancelRemaining}
           >
-            Hủy phần còn lại
+            {isEn ? 'Cancel remaining' : 'Hủy phần còn lại'}
           </button>
         </div>
       {/if}
@@ -138,6 +200,9 @@
 <style>
   .tp-card {
     width: min(400px, calc(100vw - 32px));
+    max-height: min(60vh, 460px);
+    display: flex;
+    flex-direction: column;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
@@ -160,6 +225,12 @@
     border-bottom: 1px solid var(--border);
   }
 
+  .tp-header__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+
   .tp-title {
     font-size: var(--text-body-sm);
     font-weight: 600;
@@ -177,6 +248,8 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    overflow-y: auto;
+    min-height: 0;
   }
 
   .tp-row {
@@ -225,6 +298,8 @@
   }
 
   .tp-row__actions {
+    gap: 12px;
+    align-items: center;
     display: flex;
     justify-content: flex-end;
   }

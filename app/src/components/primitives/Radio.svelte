@@ -29,7 +29,10 @@
     {checked}
     {disabled}
     data-action-id={actionId}
-    onchange={() => onchange?.()}
+    onchange={(e) => {
+      onchange?.();
+      e.currentTarget.checked = checked;
+    }}
   />
   <span class="k-radio-dot" class:k-radio-dot--checked={checked} aria-hidden="true"></span>
   <span class="k-radio-row__label">{label}</span>

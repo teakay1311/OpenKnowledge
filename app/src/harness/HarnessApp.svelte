@@ -599,7 +599,7 @@
           selectedOptionId="b"
           selectedBoolean={true}
           freeText="Context cung cấp thông tin nền giúp mô hình hiểu rõ yêu cầu."
-          clozeAnswer="Context"
+          clozeAnswers={{ b1: 'Context' }}
         />
       {:else}
         <QaSessionView

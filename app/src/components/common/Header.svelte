@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import IconButton from '../primitives/IconButton.svelte';
+  import { getMessages } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
 
   interface Props {
     title: string;
@@ -9,14 +11,15 @@
   }
 
   let { title, onToggleSidebar, actions }: Props = $props();
+  const m = $derived(getMessages(settingsStore.values['appearance.locale']));
 </script>
 
 <header class="k-header" data-tauri-drag-region>
   <div class="k-header__left">
     <IconButton
       icon="panel-left"
-      ariaLabel="Ẩn/hiện thanh bên"
-      title="Ẩn/hiện thanh bên (⌘B)"
+      ariaLabel={m.nav.toggleSidebar}
+      title={`${m.nav.toggleSidebar} (⌘B)`}
       actionId="UI-001.toggle-sidebar"
       onclick={onToggleSidebar}
     />

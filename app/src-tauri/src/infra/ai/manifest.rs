@@ -77,12 +77,27 @@ pub fn find_model_manifest(model_id: &str) -> Option<&'static ModelManifestEntry
 
 pub fn is_allowed_download_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "huggingface.co"
+    let prod_ok = h == "huggingface.co"
         || h.ends_with(".huggingface.co")
         || h == "hf.co"
         || h.ends_with(".hf.co")
-        || h.ends_with(".xethub.hf.co")
-        || h.ends_with(".cloudfront.net")
-        || h == "127.0.0.1" // permitted for unit test local HTTP fixtures only
-        || h == "localhost"
+        || h.ends_with(".xethub.hf.co");
+    if prod_ok {
+        return true;
+    }
+    cfg!(test) && (h == "127.0.0.1" || h == "localhost")
+}
+
+pub fn is_allowed_download_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !is_allowed_download_host(host) {
+        return false;
+    }
+    let scheme = url.scheme();
+    if scheme == "https" {
+        return true;
+    }
+    cfg!(test) && scheme == "http" && (host == "127.0.0.1" || host == "localhost")
 }

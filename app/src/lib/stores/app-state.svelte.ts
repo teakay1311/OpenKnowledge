@@ -44,6 +44,8 @@ function createAppStore() {
   let dashboardSnapshot = $state<DashboardSnapshot | null>(null);
   let activeSession = $state<SessionSnapshot | null>(null);
   let hydrated = $state(!native);
+  let hydrateError = $state<string | null>(null);
+  let generationSeq = $state(0);
 
   // Library view state (preserved across tab switches per §7.2)
   let selectedTopicId = $state<string | null>(null);
@@ -56,7 +58,7 @@ function createAppStore() {
   let librarySort = $state('recent');
   let sourceViewerOpen = $state(false);
   let activeSourceVersionId = $state<string | null>(null);
-  let activeSourceFilename = $state<string>('Prompt.pdf');
+  let activeSourceFilename = $state<string>('');
   let activeSourcePage = $state<number>(1);
   let reviewPanelOpen = $state(false);
   let folderManagerOpen = $state(false);
@@ -95,42 +97,88 @@ function createAppStore() {
   const selectedTopic = $derived(topics.find((t) => t.id === selectedTopicId) ?? null);
   const learningTopic = $derived(topics.find((t) => t.id === learningTopicId) ?? topics[0] ?? null);
 
+  let hydrateSeq = 0;
+  const detailSeq = new Map<string,number>();
+  const detailApplied = new Map<string,number>();
+  let detailClock = 0;
+
+
   async function hydrateAll(): Promise<void> {
     if (!isTauriRuntime()) return;
-    try {
-      const [rawFolders, rawTopics, dash] = await Promise.all([
-        ipcCommands.listFolders(),
-        ipcCommands.getLibrarySnapshot(),
-        ipcCommands.getDashboardSnapshot(),
-      ]);
-      folders = rawFolders.map(mapFolderProjectionToFolderItem);
-      topics = rawTopics.map(mapTopicProjectionToTopicItem);
-      dashboardSnapshot = dash;
-
-      if (selectedTopicId && !topics.some((t) => t.id === selectedTopicId)) {
-        selectedTopicId = null;
-      }
-      if (!learningTopicId || !topics.some((t) => t.id === learningTopicId)) {
-        learningTopicId = topics[0]?.id ?? '';
-      }
-      hydrated = true;
-    } catch {
-      hydrated = true;
+    const seq = ++hydrateSeq;
+    const startedDetailClock = detailClock;
+    const results = await Promise.allSettled([
+      ipcCommands.listFolders(),
+      ipcCommands.getLibrarySnapshot(),
+      ipcCommands.getDashboardSnapshot(),
+    ]);
+    if (seq !== hydrateSeq) return;
+    const errors: string[] = [];
+    if (results[0].status === 'fulfilled') {
+      folders = results[0].value.map(mapFolderProjectionToFolderItem);
+    } else {
+      errors.push(results[0].reason instanceof Error ? results[0].reason.message : String(results[0].reason));
     }
+    if (results[1].status === 'fulfilled') {
+      const current = new Map(topics.map(topic => [topic.id,topic]));
+      const freshDetails = topics.filter(topic => (detailApplied.get(topic.id) ?? 0) > startedDetailClock);
+      const snapshotIds = new Set(results[1].value.map(proj => proj.id));
+      topics = [
+        ...freshDetails.filter(topic => !snapshotIds.has(topic.id)),
+        ...results[1].value.map(proj =>
+          (detailApplied.get(proj.id) ?? 0) > startedDetailClock && current.has(proj.id)
+            ? current.get(proj.id)! : mapTopicProjectionToTopicItem(proj,settingsStore.values['appearance.locale'])),
+      ];
+    } else {
+      errors.push(results[1].reason instanceof Error ? results[1].reason.message : String(results[1].reason));
+    }
+    if (results[2].status === 'fulfilled') {
+      dashboardSnapshot = results[2].value;
+    } else {
+      errors.push(results[2].reason instanceof Error ? results[2].reason.message : String(results[2].reason));
+    }
+
+    if (selectedTopicId && !topics.some((t) => t.id === selectedTopicId)) {
+      selectedTopicId = null;
+      libraryEditorLessonId = null;
+      reviewPanelOpen = false;
+      sourceViewerOpen = false;
+    }
+    if (!learningTopicId || !topics.some((t) => t.id === learningTopicId)) {
+      const prevLearningId = learningTopicId;
+      learningTopicId = topics[0]?.id ?? '';
+      if (prevLearningId && prevLearningId !== learningTopicId) {
+        learningChapterIndex = 0;
+        learningLessonIndex = 0;
+        if (learningMode !== 'none') {
+          exitLearningSession();
+        }
+      } else if (topics.length === 0 && learningMode !== 'none') {
+        exitLearningSession();
+      }
+    }
+    hydrateError = errors.length > 0 ? errors[0] : null;
+    hydrated = true;
     void tasksStore.hydrateFromBackend(false);
   }
 
   async function refreshTopicDetail(topicId: string): Promise<TopicItem | null> {
     if (!isTauriRuntime()) return topics.find((t) => t.id === topicId) ?? null;
+    const seq = hydrateSeq;
+    const request = (detailSeq.get(topicId) ?? 0) + 1;
+    detailSeq.set(topicId,request);
     try {
       const proj = await ipcCommands.getTopicDetail(topicId);
-      const mapped = mapTopicProjectionToTopicItem(proj);
+      // Discard stale response if a newer hydration/reset happened while in flight (M-36)
+      if (seq !== hydrateSeq || detailSeq.get(topicId) !== request) return null;
+      const mapped = mapTopicProjectionToTopicItem(proj,settingsStore.values['appearance.locale']);
+      detailApplied.set(topicId,++detailClock);
       const idx = topics.findIndex((t) => t.id === topicId);
       if (idx >= 0) {
         const copy = [...topics];
         copy[idx] = mapped;
         topics = copy;
-      } else {
+      } else if (selectedTopicId === topicId) {
         topics = [mapped, ...topics];
       }
       return mapped;
@@ -140,11 +188,24 @@ function createAppStore() {
   }
 
   function resetAfterGenerationChange() {
+    generationSeq += 1;
+    hydrateSeq++;
+    detailSeq.clear(); detailApplied.clear(); detailClock = 0;
+    topics = [];
+    folders = [];
+    dashboardSnapshot = null;
+    hydrated = false;
+    hydrateError = null;
+    tasksStore.resetAfterGenerationChange();
     selectedTopicId = null;
     libraryEditorLessonId = null;
     sourceViewerOpen = false;
     reviewPanelOpen = false;
+    folderManagerOpen = false;
     learningMode = 'none';
+    learningFocusMode = false;
+    learningChapterIndex = 0;
+    learningLessonIndex = 0;
     activeSession = null;
     learningTopicId = '';
     activeTab = 'dashboard';
@@ -157,11 +218,23 @@ function createAppStore() {
   }
 
   function setTab(tab: MainTab) {
+    if (tab === 'learning' && activeTab === 'learning' && learningMode === 'total-review') {
+      learningMode = 'none';
+    }
     activeTab = tab;
     overlaySidebarOpen = false;
   }
 
   function toggleSidebar() {
+    if (inLearningSession) {
+      if (learningFocusMode) {
+        learningFocusMode = false;
+        learningOutlineOpen = true;
+      } else {
+        learningOutlineOpen = !learningOutlineOpen;
+      }
+      return;
+    }
     if (layout.sidebarMode === 'overlay') {
       overlaySidebarOpen = !overlaySidebarOpen;
       return;
@@ -197,6 +270,16 @@ function createAppStore() {
     if (topicId) learningTopicId = topicId;
     activeTab = 'learning';
     learningMode = mode;
+    resultDetailOpen = false;
+    if (
+      settingsStore.values['advanced.focus_on_entry'] &&
+      mode !== 'none' &&
+      !mode.startsWith('result-') &&
+      mode !== 'total-review' &&
+      mode !== 'post-chapter'
+    ) {
+      learningFocusMode = true;
+    }
     slideNavOpen = false;
     fcProgressOpen = false;
     qaNavOpen = false;
@@ -214,6 +297,7 @@ function createAppStore() {
     slideNavOpen = false;
     fcProgressOpen = false;
     qaNavOpen = false;
+    resultDetailOpen = false;
   }
 
   return {
@@ -229,6 +313,9 @@ function createAppStore() {
     get activeSession() { return activeSession; },
     set activeSession(v: SessionSnapshot | null) { activeSession = v; },
     get hydrated() { return hydrated; },
+    get hydrateError() { return hydrateError; },
+    get generationSeq() { return generationSeq; },
+    set hydrateError(v: string | null) { hydrateError = v; },
     get selectedTopicId() { return selectedTopicId; },
     get selectedTopic() { return selectedTopic; },
     get librarySubTab() { return librarySubTab; },

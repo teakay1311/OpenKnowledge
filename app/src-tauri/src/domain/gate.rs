@@ -22,6 +22,7 @@ pub struct ChapterGateSnapshot {
     pub current_read_complete: bool,
     pub missing_lesson_ids: Vec<Id>,
     pub summary_missing: bool,
+    pub summary_unavailable: bool,
     pub summary_id: Option<Id>,
     /// Map of KU ID -> learned compatible revision ID
     pub learned_ku_revisions: HashMap<Id, Id>,
@@ -99,17 +100,32 @@ pub fn evaluate_learning_gate(input: &GateEvaluationInput) -> GateDecision {
             };
         };
 
+        if ch.summary_unavailable {
+            return GateDecision::Unavailable {
+                reason: "chapter_summary_unavailable".into(),
+                affected_ids: vec![ch.summary_id.clone().unwrap_or_else(|| ch_id.clone())],
+            };
+        }
         if !ch.ever_read_complete {
+            let mut ch_missing = false;
             for lid in &ch.missing_lesson_ids {
+                ch_missing = true;
                 if !missing_ids.contains(lid) {
                     missing_ids.push(lid.clone());
                 }
             }
             if ch.summary_missing {
+                ch_missing = true;
                 let sid = ch.summary_id.clone().unwrap_or_else(|| ch_id.clone());
                 if !missing_ids.contains(&sid) {
                     missing_ids.push(sid);
                 }
+            }
+            if !ch_missing {
+                return GateDecision::Unavailable {
+                    reason: "chapter_incomplete_no_lessons".to_string(),
+                    affected_ids: vec![ch_id.clone()],
+                };
             }
         }
         for (ku_id, rev) in &ch.learned_ku_revisions {
@@ -158,6 +174,7 @@ mod tests {
                 current_read_complete: false,
                 missing_lesson_ids: vec![],
                 summary_missing: true,
+                summary_unavailable: false,
                 summary_id: Some("sum-1".into()),
                 learned_ku_revisions: HashMap::new(),
             },
@@ -188,6 +205,7 @@ mod tests {
                 current_read_complete: false, // updated chapter has a new unread lesson
                 missing_lesson_ids: vec!["les-new".into()],
                 summary_missing: false,
+                summary_unavailable: false,
                 summary_id: Some("sum-1".into()),
                 learned_ku_revisions: learned,
             },
@@ -248,4 +266,26 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn unavailable_summary_blocks_even_prior_completion_but_not_standalone_practice() {
+        for ever_complete in [false,true] {
+            let mut input = GateEvaluationInput {
+                item_id: "card".into(), item_status: NodeStatus::Valid, item_deleted: false,
+                topic_kind: TopicKind::Structured, required_chapter_ids: vec!["chapter".into()],
+                dependencies: vec![], impacted_ku_ids: HashSet::new(),
+                chapters: HashMap::from([("chapter".into(), ChapterGateSnapshot {
+                    chapter_id:"chapter".into(), ever_read_complete:ever_complete,
+                    current_read_complete:false, missing_lesson_ids:vec![],
+                    summary_missing:true, summary_unavailable:true, summary_id:Some("summary".into()),
+                    learned_ku_revisions:HashMap::new(),
+                })]),
+            };
+            assert_eq!(evaluate_learning_gate(&input),GateDecision::Unavailable {
+                reason:"chapter_summary_unavailable".into(), affected_ids:vec!["summary".into()],
+            });
+            input.topic_kind=TopicKind::StandalonePractice;
+            assert_eq!(evaluate_learning_gate(&input),GateDecision::Eligible);
+        }
+    }
+
 }

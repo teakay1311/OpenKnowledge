@@ -9,6 +9,7 @@ use domain::types::IpcResult;
 use ipc::AppServices;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 
@@ -80,8 +81,14 @@ fn close_settings_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn sync_settings_broadcast(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
-    app.emit("knowledge://settings-sync", payload)
+fn sync_settings_broadcast(
+    app: AppHandle, svc: State<'_, AppServices>, payload: serde_json::Value, generation: String,
+) -> Result<(), String> {
+    let meta = svc.boot.db.current_meta().map_err(|error| error.code)?;
+    if meta.generation_id != generation {
+        return Err("STALE_GENERATION".into());
+    }
+    app.emit("knowledge://settings-sync", serde_json::json!({ "values": payload, "generation": generation }))
         .map_err(|err| err.to_string())
 }
 
@@ -132,14 +139,111 @@ pub fn run() {
                 .path()
                 .app_cache_dir()
                 .map_err(|e| format!("failed to resolve app_cache_dir: {e}"))?;
-            let bootstrap = Arc::new(
-                AppBootstrap::start(&data_dir, &cache_dir)
-                    .map_err(|e| format!("bootstrap failed ({}): {}", e.code, e.message_key))?,
-            );
+            let bootstrap = match AppBootstrap::start(&data_dir, &cache_dir) {
+                Ok(boot) => Arc::new(boot),
+                Err(error) if error.code == "RESTORE_RECOVERY_REQUIRED" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message("Không thể mở dữ liệu hiện có. Dữ liệu cần được khôi phục trước khi tiếp tục.")
+                        .title("Cần khôi phục dữ liệu")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+                Err(error) => return Err(format!("bootstrap failed ({}): {}", error.code, error.message_key).into()),
+            };
             let services = AppServices::new(bootstrap);
             let bg_settings = services.settings.clone();
             let bg_handle = app.handle().clone();
+            let remember_win = services
+                .settings
+                .get_settings_snapshot(None)
+                .ok()
+                .and_then(|s| s.get("advanced.remember_window").and_then(|v| v.as_bool()))
+                .unwrap_or(true);
             app.manage(services);
+
+            let win_state_path = data_dir.join("window_state.json");
+            if remember_win {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    if let Ok(raw) = std::fs::read_to_string(&win_state_path) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            let monitors = main_win.available_monitors().unwrap_or_default();
+                            let win_w = v.get("width").and_then(|x| x.as_u64()).map(|w| w as u32);
+                            let win_h = v.get("height").and_then(|x| x.as_u64()).map(|h| h as u32);
+                            let pos_xy = (
+                                v.get("x").and_then(|x| x.as_i64()),
+                                v.get("y").and_then(|y| y.as_i64()),
+                            );
+                            if let (Some(x), Some(y)) = pos_xy {
+                                let w_i = win_w.unwrap_or(1280) as i64;
+                                let h_i = win_h.unwrap_or(800) as i64;
+                                let matching_mon = monitors.iter().find(|m| {
+                                    let mp = m.position();
+                                    let ms = m.size();
+                                    let mx0 = mp.x as i64;
+                                    let my0 = mp.y as i64;
+                                    let mx1 = mx0 + ms.width as i64;
+                                    let my1 = my0 + ms.height as i64;
+                                    x < mx1 && (x + w_i) > mx0 && y < my1 && (y + h_i) > my0
+                                });
+                                if let Some(mon) = matching_mon {
+                                    let mp = mon.position();
+                                    let ms = mon.size();
+                                    let scale = mon.scale_factor().max(1.0);
+                                    let min_w = (760.0 * scale).round() as u32;
+                                    let min_h = (520.0 * scale).round() as u32;
+                                    let clamped_size = match (win_w, win_h) {
+                                        (Some(w), Some(h)) => Some((
+                                            w.clamp(min_w, ms.width.max(min_w)),
+                                            h.clamp(min_h, ms.height.max(min_h)),
+                                        )),
+                                        _ => None,
+                                    };
+                                    let eff_w = clamped_size.map(|(w, _)| w as i64).unwrap_or(w_i.min(ms.width as i64));
+                                    let eff_h = clamped_size.map(|(_, h)| h as i64).unwrap_or(h_i.min(ms.height as i64));
+                                    let mx0 = mp.x as i64;
+                                    let my0 = mp.y as i64;
+                                    let mx1 = mx0 + ms.width as i64;
+                                    let my1 = my0 + ms.height as i64;
+                                    let clamped_x = x.clamp(mx0, (mx1 - eff_w).max(mx0));
+                                    let clamped_y = y.clamp(my0, (my1 - eff_h).max(my0));
+                                    // Position first so macOS resolves backing scale factor on target display before sizing
+                                    let _ = main_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                                        clamped_x as i32,
+                                        clamped_y as i32,
+                                    )));
+                                    if let Some((w, h)) = clamped_size {
+                                        let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(w, h)));
+                                    }
+                                } else {
+                                    let scale = main_win.scale_factor().unwrap_or(1.0).max(1.0);
+                                    let min_w = (760.0 * scale).round() as u32;
+                                    let min_h = (520.0 * scale).round() as u32;
+                                    if let (Some(w), Some(h)) = (win_w, win_h) {
+                                        let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                                            w.max(min_w),
+                                            h.max(min_h),
+                                        )));
+                                    }
+                                    let _ = main_win.center();
+                                }
+                            } else if let (Some(w), Some(h)) = (win_w, win_h) {
+                                let scale = main_win.scale_factor().unwrap_or(1.0).max(1.0);
+                                let min_w = (760.0 * scale).round() as u32;
+                                let min_h = (520.0 * scale).round() as u32;
+                                let _ = main_win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                                    w.max(min_w),
+                                    h.max(min_h),
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
 
             // Background scheduler for auto-backup retention & daily review reminders (60s cadence)
             tauri::async_runtime::spawn(async move {
@@ -147,8 +251,28 @@ pub fn run() {
                 interval.tick().await; // skip immediate boot tick
                 loop {
                     interval.tick().await;
-                    if let Some((title, body)) = bg_settings.run_scheduled_tick() {
-                        let _ = bg_handle.notification().builder().title(&title).body(&body).show();
+                    let tick_settings = bg_settings.clone();
+                    let tick_res = tokio::task::spawn_blocking(move || tick_settings.run_scheduled_tick())
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some((nid, gen_id, title, body)) = tick_res {
+                        let granted = matches!(
+                            bg_handle.notification().permission_state(),
+                            Ok(tauri_plugin_notification::PermissionState::Granted)
+                        );
+                        let outcome = if !granted {
+                            "discarded"
+                        } else if bg_handle.notification().builder().title(&title).body(&body).show().is_ok() {
+                            "delivered"
+                        } else {
+                            "deferred"
+                        };
+                        let fin_settings = bg_settings.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            fin_settings.finalize_notification_in_generation(&nid, Some(&gen_id), outcome);
+                        })
+                        .await;
                     }
                 }
             });
@@ -156,6 +280,66 @@ pub fn run() {
             let app_menu = menu::build_app_menu(app.handle())?;
             app.set_menu(app_menu)?;
             Ok(())
+        })
+        .on_window_event({
+            let win_write_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let win_write_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+            move |win, event| {
+                if win.label() != "main" {
+                    return;
+                }
+                if matches!(
+                    event,
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) | tauri::WindowEvent::CloseRequested { .. }
+                ) {
+                    let Some(svc) = win.try_state::<AppServices>() else {
+                        return;
+                    };
+                    if !svc.boot.remember_window.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if let (Ok(sz), Ok(pos)) = (win.inner_size(), win.outer_position()) {
+                        let scale = win.scale_factor().unwrap_or(1.0).max(1.0);
+                        let min_w = (760.0 * scale).round() as u32;
+                        let min_h = (520.0 * scale).round() as u32;
+                        if sz.width >= min_w && sz.height >= min_h {
+                            let seq = win_write_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            let seq_ref = win_write_seq.clone();
+                            let lock_ref = win_write_lock.clone();
+                            let data_dir = svc.boot.data_dir.clone();
+                            let width = sz.width;
+                            let height = sz.height;
+                            let x = pos.x;
+                            let y = pos.y;
+                            let is_closing = matches!(event, tauri::WindowEvent::CloseRequested { .. });
+                            let write_fn = move || {
+                                let _guard = lock_ref.lock();
+                                if seq_ref.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                                    return;
+                                }
+                                let state_path = data_dir.join("window_state.json");
+                                let tmp_path = data_dir.join(format!("window_state.{}.tmp", uuid::Uuid::new_v4()));
+                                let json = serde_json::json!({
+                                    "width": width,
+                                    "height": height,
+                                    "x": x,
+                                    "y": y
+                                });
+                                if let Ok(bytes) = serde_json::to_vec(&json) {
+                                    if std::fs::write(&tmp_path, bytes).is_ok() {
+                                        let _ = std::fs::rename(&tmp_path, &state_path);
+                                    }
+                                }
+                            };
+                            if is_closing {
+                                write_fn();
+                            } else {
+                                tauri::async_runtime::spawn_blocking(write_fn);
+                            }
+                        }
+                    }
+                }
+            }
         })
         .on_menu_event(|app, event| {
             menu::handle_menu_event(app, event.id().as_ref());
@@ -176,6 +360,7 @@ pub fn run() {
             ipc::get_task_snapshot,
             ipc::resolve_duplicate,
             ipc::submit_pdf_password,
+            ipc::retry_import_job,
             ipc::cancel_job,
             ipc::hide_task_receipt,
             ipc::reprocess_document,
@@ -191,6 +376,7 @@ pub fn run() {
             ipc::duplicate_topic,
             ipc::get_delete_topics_impact,
             ipc::delete_topics,
+            ipc::load_content_draft,
             ipc::save_content_draft,
             ipc::publish_content_revision,
             ipc::detach_source,
@@ -199,6 +385,7 @@ pub fn run() {
             ipc::export_knowledge,
             ipc::create_practice_entity,
             ipc::open_source_external,
+            ipc::export_source_original,
             ipc::complete_lesson,
             ipc::complete_chapter_summary,
             ipc::start_or_resume_session,

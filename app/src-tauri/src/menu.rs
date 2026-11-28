@@ -29,9 +29,9 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> 
         ],
     )?;
 
-    // 2. File menu
-    let file_new_topic = MenuItem::with_id(app, "file.new_topic", "Tạo chủ đề mới", true, Some("CmdOrCtrl+N"))?;
-    let file_import = MenuItem::with_id(app, "file.import", "Nhập tài liệu…", true, Some("CmdOrCtrl+O"))?;
+    // 2. File menu (customizable shortcuts are handled by frontend so overrides work cleanly)
+    let file_new_topic = MenuItem::with_id(app, "file.new_topic", "Tạo chủ đề mới", true, None::<&str>)?;
+    let file_import = MenuItem::with_id(app, "file.import", "Nhập tài liệu…", true, None::<&str>)?;
     let file_save = MenuItem::with_id(app, "file.save", "Lưu bản nháp", true, Some("CmdOrCtrl+S"))?;
     let file_export = MenuItem::with_id(app, "file.export", "Xuất kiến thức…", true, None::<&str>)?;
     let file_backup = MenuItem::with_id(app, "file.backup", "Sao lưu dữ liệu…", true, None::<&str>)?;
@@ -71,11 +71,11 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> 
         ],
     )?;
 
-    // 4. View menu
-    let view_dashboard = MenuItem::with_id(app, "view.dashboard", "Tổng quan", true, Some("CmdOrCtrl+1"))?;
-    let view_library = MenuItem::with_id(app, "view.library", "Thư viện", true, Some("CmdOrCtrl+2"))?;
-    let view_learning = MenuItem::with_id(app, "view.learning", "Học tập", true, Some("CmdOrCtrl+3"))?;
-    let view_toggle_sidebar = MenuItem::with_id(app, "view.toggle_sidebar", "Hiện/ẩn thanh bên", true, Some("CmdOrCtrl+B"))?;
+    // 4. View menu (customizable navigation/sidebar shortcuts handled by frontend)
+    let view_dashboard = MenuItem::with_id(app, "view.dashboard", "Tổng quan", true, None::<&str>)?;
+    let view_library = MenuItem::with_id(app, "view.library", "Thư viện", true, None::<&str>)?;
+    let view_learning = MenuItem::with_id(app, "view.learning", "Học tập", true, None::<&str>)?;
+    let view_toggle_sidebar = MenuItem::with_id(app, "view.toggle_sidebar", "Hiện/ẩn thanh bên", true, None::<&str>)?;
     let view_zoom_in = MenuItem::with_id(app, "view.zoom_in", "Phóng to", true, Some("CmdOrCtrl+="))?;
     let view_zoom_out = MenuItem::with_id(app, "view.zoom_out", "Thu nhỏ", true, Some("CmdOrCtrl+-"))?;
     let view_zoom_reset = MenuItem::with_id(app, "view.zoom_reset", "Khôi phục kích thước", true, Some("CmdOrCtrl+0"))?;
@@ -158,7 +158,22 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
             }
         }
         action => {
-            let _ = app.emit(MENU_EVENT_NAME, action.to_string());
+            if let Some(win) = app.get_webview_window("main") {
+                let is_accel_action = matches!(
+                    action,
+                    "edit.find" | "file.save" | "view.zoom_in" | "view.zoom_out" | "view.zoom_reset"
+                );
+                if is_accel_action {
+                    if win.is_focused().unwrap_or(false) {
+                        let _ = win.emit(MENU_EVENT_NAME, action.to_string());
+                    }
+                } else {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                    let _ = win.emit(MENU_EVENT_NAME, action.to_string());
+                }
+            }
         }
     }
 }

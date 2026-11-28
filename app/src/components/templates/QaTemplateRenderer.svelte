@@ -21,14 +21,14 @@
     selectedOptionId?: string | null;
     selectedBoolean?: boolean | null;
     freeText?: string;
-    clozeAnswer?: string;
+    clozeAnswers?: Record<string, string>;
     selfRating?: 'correct' | 'partial' | 'wrong' | null;
     onSelectOption?: (id: string) => void;
     onSelectBoolean?: (val: boolean) => void;
     onFreeTextChange?: (val: string) => void;
-    onClozeChange?: (val: string) => void;
-    onCheck?: () => void;
-    onSelfRate?: (level: 'correct' | 'partial' | 'wrong') => void;
+    onClozeChange?: (blankId: string, val: string) => void;
+    onCheck?: () => void | Promise<void>;
+    onSelfRate?: (level: 'correct' | 'partial' | 'wrong') => void | Promise<void>;
     onPrev?: () => void;
     onSkip?: () => void;
     onNext?: () => void;
@@ -41,7 +41,7 @@
     selectedOptionId = null,
     selectedBoolean = null,
     freeText = '',
-    clozeAnswer = '',
+    clozeAnswers = {},
     selfRating = null,
     onSelectOption,
     onSelectBoolean,
@@ -66,11 +66,67 @@
     phase === 'after-correct' || phase === 'after-wrong' || phase === 'self-compare',
   );
 
+  let submitting = $state(false);
+
+  async function handleCheckClick() {
+    if (submitting) return;
+    submitting = true;
+    try {
+      await onCheck?.();
+    } finally {
+      submitting = false;
+    }
+  }
+
+  async function handleSelfRateClick(level: 'correct' | 'partial' | 'wrong') {
+    if (submitting) return;
+    submitting = true;
+    try {
+      await onSelfRate?.(level);
+    } finally {
+      submitting = false;
+    }
+  }
+
+  const displayHeading = $derived(
+    item.templateId === 'Q-T04' &&
+      (!item.question || item.question === item.clozeSentence || /\{\{blank:[^}]+\}\}/.test(item.question))
+      ? 'Điền từ thích hợp vào ô trống'
+      : item.question,
+  );
+
+  const clozeBlankIds = $derived((item.clozeBlanks ?? []).map((b) => b.id));
+
   const canCheck = $derived.by(() => {
     if (item.templateId === 'Q-T01') return selectedOptionId !== null;
     if (item.templateId === 'Q-T02') return selectedBoolean !== null;
     if (item.templateId === 'Q-T03') return freeText.trim().length > 0;
-    return clozeAnswer.trim().length > 0;
+    return clozeBlankIds.length > 0 && clozeBlankIds.every((id) => (clozeAnswers[id] ?? '').trim().length > 0);
+  });
+
+  type ClozeSegment = { key: string; text?: string; blankId?: string; order?: number };
+  const clozeSegments = $derived.by<ClozeSegment[]>(() => {
+    const raw = item.clozeSentence ?? '';
+    const chunks = raw.split(/(\{\{blank:[^}]+\}\})/g).filter((part) => part.length > 0);
+    let blankOrder = 0;
+    const segments: ClozeSegment[] = [];
+    for (let i = 0; i < chunks.length; i += 1) {
+      const match = chunks[i].match(/^\{\{blank:([^}]+)\}\}$/);
+      if (match) {
+        const blankId = item.clozeBlanks?.[blankOrder]?.id ?? match[1];
+        blankOrder += 1;
+        segments.push({ key: `blank-${blankId}-${i}`, blankId, order: blankOrder });
+      } else {
+        segments.push({ key: `text-${i}`, text: chunks[i] });
+      }
+    }
+    if (blankOrder === 0) {
+      for (const blank of item.clozeBlanks ?? []) {
+        blankOrder += 1;
+        segments.push({ key: `blank-fallback-${blank.id}`, blankId: blank.id, order: blankOrder });
+      }
+    }
+    return segments;
   });
 </script>
 
@@ -84,7 +140,7 @@
     {/if}
   </div>
 
-  <h2 class="r-question">{item.question}</h2>
+  <h2 class="r-question">{displayHeading}</h2>
 
   {#if item.templateId === 'Q-T01' && item.options}
     <div class="qa-options" role="radiogroup" aria-label={item.question}>
@@ -145,15 +201,25 @@
     />
   {:else if item.templateId === 'Q-T04'}
     <div class="qa-cloze">
-      <p class="r-body">{item.clozeSentence?.replace('{{blank:b1}}', '[ _____ ]')}</p>
-      <Input
-        label="Từ cần điền"
-        placeholder="Nhập đáp án (giữ nguyên dấu tiếng Việt)…"
-        value={clozeAnswer}
-        disabled={isLockedAfterSubmit}
-        actionId="QA-03"
-        oninput={(v) => onClozeChange?.(v)}
-      />
+      <p class="r-body">
+        {#each clozeSegments as segment (segment.key)}
+          {#if segment.blankId}
+            <span class="qa-cloze__slot">[ {segment.order} ]</span>
+          {:else}
+            {segment.text}
+          {/if}
+        {/each}
+      </p>
+      {#each clozeSegments.filter((segment) => segment.blankId) as segment (segment.key)}
+        <Input
+          label={`Ô trống ${segment.order}`}
+          placeholder="Nhập đáp án (giữ nguyên dấu tiếng Việt)…"
+          value={clozeAnswers[segment.blankId ?? ''] ?? ''}
+          disabled={isLockedAfterSubmit}
+          actionId="QA-03"
+          oninput={(v) => onClozeChange?.(segment.blankId ?? '', v)}
+        />
+      {/each}
     </div>
   {/if}
 
@@ -186,9 +252,19 @@
       {#if item.referenceAnswer}
         <p class="r-answer"><strong>Đáp án tham khảo:</strong> {item.referenceAnswer}</p>
       {/if}
+      {#if item.templateId === 'Q-T04' && item.clozeBlanks && item.clozeBlanks.some((b) => b.accepted.length > 0)}
+        <p class="r-answer">
+          <strong>Đáp án đúng:</strong>
+          {item.clozeBlanks
+            .map((b, idx) =>
+              item.clozeBlanks!.length > 1 ? `[${idx + 1}] ${b.accepted.join(' / ')}` : b.accepted.join(' / '),
+            )
+            .join(' · ')}
+        </p>
+      {/if}
       {#if item.rubricCriteria && item.rubricCriteria.length > 0}
         <ul class="qa-rubric">
-          {#each item.rubricCriteria as crit (crit)}
+          {#each item.rubricCriteria as crit, idx (idx)}
             <li>• {crit}</li>
           {/each}
         </ul>
@@ -207,27 +283,30 @@
             <Button
               variant="secondary"
               size="sm"
+              disabled={submitting}
               visualState={selfRating === 'correct' ? 'success' : 'default'}
               actionId="QA-06"
-              onclick={() => onSelfRate?.('correct')}
+              onclick={() => void handleSelfRateClick('correct')}
             >
               Đúng
             </Button>
             <Button
               variant="secondary"
               size="sm"
+              disabled={submitting}
               visualState={selfRating === 'partial' ? 'selected' : 'default'}
               actionId="QA-06"
-              onclick={() => onSelfRate?.('partial')}
+              onclick={() => void handleSelfRateClick('partial')}
             >
               Một phần
             </Button>
             <Button
               variant="secondary"
               size="sm"
+              disabled={submitting}
               visualState={selfRating === 'wrong' ? 'error' : 'default'}
               actionId="QA-06"
-              onclick={() => onSelfRate?.('wrong')}
+              onclick={() => void handleSelfRateClick('wrong')}
             >
               Chưa đúng
             </Button>
@@ -240,12 +319,25 @@
   <div class="qa-actions">
     <div class="qa-actions__left">
       {#if onPrev}
-        <Button variant="secondary" actionId="QA-08" onclick={onPrev}>Câu trước</Button>
+        <Button variant="secondary" disabled={submitting} actionId="QA-08" onclick={onPrev}>Câu trước</Button>
       {/if}
       {#if isLockedAfterSubmit && onOpenSource}
-        <Button variant="secondary" actionId="QA-11" onclick={onOpenSource}>Xem nguồn</Button>
+        <Button variant="secondary" disabled={submitting} actionId="QA-11" onclick={onOpenSource}>Xem nguồn</Button>
       {:else if !isLockedAfterSubmit && onSkip}
-        <Button variant="secondary" actionId="QA-09" onclick={onSkip}>Bỏ qua</Button>
+        <Button
+          variant="secondary"
+          disabled={submitting}
+          actionId="QA-09"
+          onclick={async () => {
+            if (submitting) return;
+            submitting = true;
+            try {
+              await onSkip?.();
+            } finally {
+              submitting = false;
+            }
+          }}
+        >Bỏ qua</Button>
       {/if}
     </div>
 
@@ -253,14 +345,27 @@
       {#if !isLockedAfterSubmit}
         <Button
           variant="primary"
-          disabled={!canCheck && phase !== 'empty-answer'}
+          disabled={(!canCheck && phase !== 'empty-answer') || submitting}
           actionId={item.templateId === 'Q-T03' ? 'QA-05' : 'QA-04'}
-          onclick={onCheck}
+          onclick={() => void handleCheckClick()}
         >
           {item.templateId === 'Q-T03' ? 'Đối chiếu đáp án' : 'Kiểm tra đáp án'}
         </Button>
       {:else}
-        <Button variant="primary" actionId="QA-07" onclick={onNext}>Câu tiếp theo</Button>
+        <Button
+          variant="primary"
+          disabled={submitting}
+          actionId="QA-07"
+          onclick={async () => {
+            if (submitting) return;
+            submitting = true;
+            try {
+              await onNext?.();
+            } finally {
+              submitting = false;
+            }
+          }}
+        >Câu tiếp theo</Button>
       {/if}
     </div>
   </div>

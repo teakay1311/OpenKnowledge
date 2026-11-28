@@ -8,8 +8,10 @@
 
   interface Props {
     topic: TopicItem;
+    canManagePractice?: boolean;
     breadcrumb: string;
     activeItemKey: string;
+    activeChapterIndex?: number;
     progressPercent?: number;
     focusMode?: boolean;
     outlineOpen?: boolean;
@@ -21,24 +23,27 @@
     onBack?: () => void;
     onToggleFocus?: () => void;
     onToggleOutline?: () => void;
-    onSelectLesson?: (lessonId: string) => void;
-    onSelectSummary?: () => void;
-    onSelectPractice?: (kind: 'flashcard' | 'qa' | 'game') => void;
+    onSelectLesson?: (lessonId: string, chapterId: string) => void;
+    onSelectSummary?: (chapterId: string) => void;
+    onSelectPractice?: (kind: 'flashcard' | 'qa' | 'game', chapterId: string) => void;
     onMenuAction?: (id: string) => void;
+    stage?: HTMLElement;
     children?: Snippet;
   }
 
   let {
     topic,
+    canManagePractice = false,
     breadcrumb,
     activeItemKey,
+    activeChapterIndex = 0,
     progressPercent = 40,
     focusMode = false,
     outlineOpen = true,
     compact = false,
-    practiceUnlocked = false,
-    allLessonsDone = false,
-    summaryDone = false,
+    practiceUnlocked,
+    allLessonsDone,
+    summaryDone,
     saveStatusLabel = 'Đã lưu tiến độ',
     onBack,
     onToggleFocus,
@@ -47,29 +52,43 @@
     onSelectSummary,
     onSelectPractice,
     onMenuAction,
+    stage = $bindable(),
     children,
   }: Props = $props();
 
   let expandedChapterIds = $state<string[]>(['ch-1']);
+  let lastAutoExpandedId = '';
   let menuOpen = $state(false);
+
+  $effect(() => {
+    const chId = topic.chapters[activeChapterIndex]?.id ?? topic.chapters[0]?.id ?? '';
+    if (chId && chId !== lastAutoExpandedId) {
+      lastAutoExpandedId = chId;
+      if (!expandedChapterIds.includes(chId)) {
+        expandedChapterIds = [...expandedChapterIds, chId];
+      }
+    }
+  });
 
   const showOutline = $derived(!focusMode && outlineOpen && !compact);
   const completedLessonsCount = $derived(
-    allLessonsDone
-      ? 3
+    allLessonsDone === true
+      ? (topic.chapters[activeChapterIndex]?.lessons.length ?? topic.chapters[0]?.lessons.length ?? 3)
       : topic.chapters.reduce((acc, ch) => acc + ch.lessons.filter((l) => l.completed).length, 0),
   );
   const totalLessonsCount = $derived(
-    topic.chapters.reduce((acc, ch) => acc + ch.lessons.length, 0) || 9,
+    topic.chapters.reduce((acc, ch) => acc + ch.lessons.length, 0) || topic.validLessons || 0,
   );
 
-  const moreItems: MenuOption[] = [
+  const moreItems: MenuOption[] = $derived([
     { id: 'source', label: 'Xem nguồn tham chiếu', onSelect: () => onMenuAction?.('source') },
-    { id: 'options', label: 'Tùy chọn luyện tập…', onSelect: () => onMenuAction?.('options') },
+    ...(canManagePractice ? [{ id: 'options', label: 'Tùy chọn luyện tập…', onSelect: () => onMenuAction?.('options') }] : []),
     { id: 'report', label: 'Đánh dấu nội dung cần kiểm tra…', onSelect: () => onMenuAction?.('report') },
-    { id: 'restart', label: 'Bắt đầu lại phiên…', separatorBefore: true, onSelect: () => onMenuAction?.('restart') },
-    { id: 'finish', label: 'Kết thúc phiên…', onSelect: () => onMenuAction?.('finish') },
-  ];
+    ...(canManagePractice ? [
+      { id: 'restart', label: 'Bắt đầu lại phiên…', separatorBefore: true, onSelect: () => onMenuAction?.('restart') },
+      { id: 'finish', label: 'Kết thúc phiên…', onSelect: () => onMenuAction?.('finish') },
+    ] : []),
+  ]);
 
   function toggleChapter(id: string) {
     if (expandedChapterIds.includes(id)) {
@@ -108,8 +127,13 @@
         <IconButton
           icon="more-horizontal"
           ariaLabel="Tùy chọn phiên học"
+          ariaHaspopup="menu"
+          ariaExpanded={menuOpen}
           size={16}
-          onclick={() => { menuOpen = !menuOpen; }}
+          onclick={(e) => {
+            e.stopPropagation();
+            menuOpen = !menuOpen;
+          }}
         />
         {#if menuOpen}
           <div class="session-shell__menu-pop">
@@ -139,7 +163,9 @@
         <nav class="session-shell__toc-tree">
           {#each topic.chapters as chapter, chIdx}
             {@const isExpanded = expandedChapterIds.includes(chapter.id)}
-            {@const unlocked = chIdx === 0 ? practiceUnlocked || chapter.practiceUnlocked : chapter.practiceUnlocked}
+            {@const isActiveCh = chIdx === activeChapterIndex}
+            {@const unlocked = (isActiveCh && practiceUnlocked === true) || chapter.practiceUnlocked}
+            {@const chSummaryDone = (isActiveCh && summaryDone === true) || chapter.summaryCompleted || unlocked}
             <div class="toc-ch">
               <button
                 type="button"
@@ -154,12 +180,12 @@
               {#if isExpanded}
                 <div class="toc-ch__items">
                   {#each chapter.lessons as lesson}
-                    {@const isDone = chIdx === 0 && allLessonsDone ? true : lesson.completed}
+                    {@const isDone = (isActiveCh && allLessonsDone === true) || lesson.completed}
                     <button
                       type="button"
                       class="toc-item"
                       class:toc-item--active={activeItemKey === lesson.id}
-                      onclick={() => onSelectLesson?.(lesson.id)}
+                      onclick={() => onSelectLesson?.(lesson.id, chapter.id)}
                     >
                       <span class="toc-item__mark" class:toc-item__mark--done={isDone}>
                         {isDone ? '✓' : '○'}
@@ -171,11 +197,11 @@
                   <button
                     type="button"
                     class="toc-item"
-                    class:toc-item--active={activeItemKey === 'summary'}
-                    onclick={onSelectSummary}
+                    class:toc-item--active={isActiveCh && activeItemKey === 'summary'}
+                    onclick={() => onSelectSummary?.(chapter.id)}
                   >
-                    <span class="toc-item__mark" class:toc-item__mark--done={summaryDone || unlocked}>
-                      {summaryDone || unlocked ? '✓' : '○'}
+                    <span class="toc-item__mark" class:toc-item__mark--done={chSummaryDone}>
+                      {chSummaryDone ? '✓' : '○'}
                     </span>
                     <span class="toc-item__label">Tổng kết chương</span>
                   </button>
@@ -185,9 +211,9 @@
                   <button
                     type="button"
                     class="toc-item toc-item--practice"
-                    class:toc-item--active={activeItemKey === 'flashcard'}
+                    class:toc-item--active={isActiveCh && activeItemKey === 'flashcard'}
                     class:toc-item--locked={!unlocked}
-                    onclick={() => onSelectPractice?.('flashcard')}
+                    onclick={() => onSelectPractice?.('flashcard', chapter.id)}
                   >
                     <span class="toc-item__mark">{unlocked ? '›' : ''}</span>
                     <span class="toc-item__label">Flashcard</span>
@@ -199,9 +225,9 @@
                   <button
                     type="button"
                     class="toc-item toc-item--practice"
-                    class:toc-item--active={activeItemKey === 'qa'}
+                    class:toc-item--active={isActiveCh && activeItemKey === 'qa'}
                     class:toc-item--locked={!unlocked}
-                    onclick={() => onSelectPractice?.('qa')}
+                    onclick={() => onSelectPractice?.('qa', chapter.id)}
                   >
                     <span class="toc-item__mark">{unlocked ? '›' : ''}</span>
                     <span class="toc-item__label">Q&amp;A</span>
@@ -213,9 +239,9 @@
                   <button
                     type="button"
                     class="toc-item toc-item--practice"
-                    class:toc-item--active={activeItemKey === 'game'}
+                    class:toc-item--active={isActiveCh && activeItemKey === 'game'}
                     class:toc-item--locked={!unlocked}
-                    onclick={() => onSelectPractice?.('game')}
+                    onclick={() => onSelectPractice?.('game', chapter.id)}
                   >
                     <span class="toc-item__mark">{unlocked ? '›' : ''}</span>
                     <span class="toc-item__label">Mini Game</span>
@@ -236,7 +262,7 @@
       </aside>
     {/if}
 
-    <main class="session-shell__stage">
+    <main class="session-shell__stage" bind:this={stage}>
       {@render children?.()}
     </main>
   </div>

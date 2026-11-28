@@ -2,7 +2,7 @@ use crate::app_services::bootstrap::AppBootstrap;
 use crate::app_services::import_service::{
     ImportService, StagedFileHandle, StartImportPayload, StartImportResult, TaskJobView,
 };
-use crate::app_services::learning_service::{DashboardSnapshot, LearningService, SessionSnapshot};
+use crate::app_services::learning_service::{DashboardSnapshot, LearningService, SeenSlideRevision, SessionSnapshot};
 use crate::app_services::library_service::{
     EntityNodeProjection, FolderProjection, ImpactProjection, LibraryService, SearchHitProjection,
     SourcePageRender, TopicProjection,
@@ -11,7 +11,7 @@ use crate::app_services::settings_service::{
     CacheClearResult, DeleteAllImpact, ModelRowSnapshot, SettingsService, StorageSnapshot,
 };
 use crate::domain::types::{DomainError, EventEnvelope, Id, IpcResult, TemplatePayload};
-use crate::infra::ai::downloader::download_and_verify_model;
+use crate::infra::ai::downloader::{download_and_verify_model, read_checkpoint_durable_bytes};
 use crate::infra::ai::manifest::find_model_manifest;
 use crate::infra::ai::runtime::{AiIntent, LocalAiRuntime, ModelTestResult};
 use crate::infra::backup::{BackupCreatedReceipt, RestorePreflightReport};
@@ -20,13 +20,15 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 pub const DOMAIN_EVENT_CHANNEL: &str = "knowledge://domain-event";
 
+#[derive(Clone)]
 pub struct AppServices {
     pub boot: Arc<AppBootstrap>,
     pub import: Arc<ImportService>,
@@ -37,6 +39,7 @@ pub struct AppServices {
     pub dl_pause: Arc<AtomicBool>,
     pub dl_cancel: Arc<AtomicBool>,
     pub dl_busy: Arc<AtomicBool>,
+    pub dl_cleanup_lock: Arc<Mutex<()>>,
 }
 
 impl AppServices {
@@ -46,6 +49,7 @@ impl AppServices {
         let library = Arc::new(LibraryService::new(boot.clone()));
         let learning = Arc::new(LearningService::new(boot.clone()));
         let settings = Arc::new(SettingsService::new(boot.clone(), ai_runtime.clone()));
+        let dl_busy = boot.dl_busy.clone();
         Self {
             boot,
             import,
@@ -55,7 +59,8 @@ impl AppServices {
             ai_runtime,
             dl_pause: Arc::new(AtomicBool::new(false)),
             dl_cancel: Arc::new(AtomicBool::new(false)),
-            dl_busy: Arc::new(AtomicBool::new(false)),
+            dl_busy,
+            dl_cleanup_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -66,10 +71,97 @@ fn emit_all(app: &AppHandle, events: Vec<EventEnvelope<Value>>) {
     }
 }
 
-fn ok_res<T>(svc: &AppServices, req_id: String, data: T) -> IpcResult<T> {
+fn emit_settings_sync(app: &AppHandle, generation: &str, values: Value) {
+    let _ = app.emit(
+        "knowledge://settings-sync",
+        json!({ "values": values, "generation": generation }),
+    );
+}
+
+async fn run_blocking<T: Send + 'static>(
+    request_id: String,
+    work: impl FnOnce() -> IpcResult<T> + Send + 'static,
+) -> Result<IpcResult<T>, String> {
+    Ok(match tokio::task::spawn_blocking(work).await {
+        Ok(res) => res,
+        Err(e) => IpcResult::err(
+            request_id,
+            String::new(),
+            DomainError::new("INTERNAL_ERROR", format!("blocking task failed: {e}"), true),
+        ),
+    })
+}
+
+fn spawn_import_worker(
+    app: AppHandle,
+    svc: &AppServices,
+    job_ids: Vec<String>,
+) {
+    if job_ids.is_empty() {
+        return;
+    }
+    let imp = svc.import.clone();
+    let settings = svc.settings.clone();
+    std::thread::spawn(move || {
+        for jid in job_ids {
+            match imp.process_job(&jid) {
+                Ok((view, job_evs)) => {
+                    emit_all(&app, job_evs);
+                    let is_done = matches!(
+                        view.state.as_str(),
+                        "completed" | "partial" | "failed"
+                    );
+                    if is_done && settings.should_send_task_notification() {
+                        if let Ok(tauri_plugin_notification::PermissionState::Granted) =
+                            app.notification().permission_state()
+                        {
+                            let locale = settings.get_settings_snapshot(None).ok().and_then(|values| values.get("appearance.locale").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(||"vi".into());
+                            let (title,body) = task_notification_text(&locale,view.state == "failed",&view.filename);
+                            let _ = app
+                                .notification()
+                                .builder()
+                                .title(title)
+                                .body(&body)
+                                .show();
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[import-worker] job {jid} failed: {}: {}", err.code, err.message_key);
+                }
+            }
+        }
+    });
+}
+
+fn stale_generation() -> DomainError {
+    DomainError::new("STALE_GENERATION", "database generation changed during request", true)
+}
+
+fn bind_generation<T>(
+    svc: &AppServices, req_id: &str, expected: Option<&str>,
+) -> Result<Id, IpcResult<T>> {
     match svc.boot.db.current_meta() {
-        Ok(m) => IpcResult::ok(req_id, m.generation_id, m.data_revision, m.event_sequence, data),
+        Ok(m) if expected.is_none_or(|id| id.is_empty() || id == m.generation_id) => Ok(m.generation_id),
+        Ok(m) => Err(IpcResult::err(req_id.into(), m.generation_id, stale_generation())),
+        Err(error) => Err(IpcResult::err(req_id.into(), String::new(), error)),
+    }
+}
+
+fn ok_res<T>(svc: &AppServices, req_id: String, started_in: &str, data: T) -> IpcResult<T> {
+    match svc.boot.db.current_meta() {
+        Ok(m) if m.generation_id == started_in => {
+            IpcResult::ok(req_id, m.generation_id, m.data_revision, m.event_sequence, data)
+        }
+        Ok(m) => IpcResult::err(req_id, m.generation_id, stale_generation()),
         Err(e) => IpcResult::err(req_id, String::new(), e),
+    }
+}
+
+fn transition_res<T>(request_id: String, previous: Id, meta: crate::infra::db::DbMeta, data: T) -> IpcResult<T> {
+    IpcResult::Ok {
+        request_id, database_generation_id: meta.generation_id, data_revision: meta.data_revision,
+        sequence: meta.event_sequence, previous_generation: Some(previous), data,
     }
 }
 
@@ -120,29 +212,49 @@ pub fn bootstrap_app(svc: State<'_, AppServices>) -> IpcResult<BootstrapInfo> {
 // =========================================================================
 
 #[tauri::command]
-pub fn get_dashboard_snapshot(
+pub async fn get_dashboard_snapshot(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<DashboardSnapshot> {
-    match svc.learning.get_dashboard_snapshot(generation.as_deref()) {
-        Ok(snap) => ok_res(&svc, request_id, snap),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<DashboardSnapshot>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.get_dashboard_snapshot(generation.as_deref()) {
+            Ok(snap) => ok_res(&svc, request_id, &started_in, snap),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_search_results(
+pub async fn get_search_results(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     query: String,
     limit: Option<usize>,
-) -> IpcResult<Vec<SearchHitProjection>> {
-    match svc.library.search(generation.as_deref(), &query, limit.unwrap_or(20)) {
-        Ok(hits) => ok_res(&svc, request_id, hits),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<Vec<SearchHitProjection>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.library.search(generation.as_deref(), &query, limit.unwrap_or(20)) {
+            Ok(hits) => ok_res(&svc, request_id, &started_in, hits),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -154,10 +266,15 @@ pub fn record_topic_access(
     topic_id: String,
     context: String,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.learning.record_topic_access(&request_id, generation.as_deref(), &topic_id, &context) {
         Ok((done, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, done)
+            ok_res(&svc, request_id, &started_in, done)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -168,14 +285,23 @@ pub fn record_topic_access(
 // =========================================================================
 
 #[tauri::command]
-pub fn register_import_paths(
+pub async fn register_import_paths(
     svc: State<'_, AppServices>,
     request_id: String,
     paths: Vec<String>,
-) -> IpcResult<Vec<StagedFileHandle>> {
-    let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let handles = svc.import.register_native_paths(&pbufs);
-    ok_res(&svc, request_id, handles)
+) -> Result<IpcResult<Vec<StagedFileHandle>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let handles = svc.import.register_native_paths(&pbufs);
+        ok_res(&svc, request_id, &started_in, handles)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -184,36 +310,43 @@ pub fn release_import_handles(
     request_id: String,
     handle_ids: Vec<Id>,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     svc.import.release_handles(&handle_ids);
-    ok_res(&svc, request_id, true)
+    ok_res(&svc, request_id, &started_in, true)
 }
 
 #[tauri::command]
-pub fn start_import(
+pub async fn start_import(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     payload: StartImportPayload,
-) -> IpcResult<StartImportResult> {
-    match svc.import.start_import(&request_id, generation.as_deref(), &payload) {
-        Ok((res, evs)) => {
-            emit_all(&app, evs);
-            // Spawn background heavy worker for queued jobs (non-blocking for UI!)
-            let imp = svc.import.clone();
-            let app_clone = app.clone();
-            let job_ids = res.job_ids.clone();
-            std::thread::spawn(move || {
-                for jid in job_ids {
-                    if let Ok((_view, job_evs)) = imp.process_job(&jid) {
-                        emit_all(&app_clone, job_evs);
-                    }
+) -> Result<IpcResult<StartImportResult>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.import.start_import(&request_id, generation.as_deref(), &payload) {
+            Ok((res, evs)) => {
+                let should_spawn = !evs.is_empty();
+                emit_all(&app, evs);
+                if should_spawn {
+                    spawn_import_worker(app, &svc, res.job_ids.clone());
                 }
-            });
-            ok_res(&svc, request_id, res)
+                ok_res(&svc, request_id, &started_in, res)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -222,8 +355,13 @@ pub fn get_task_snapshot(
     request_id: String,
     generation: Option<String>,
 ) -> IpcResult<Vec<TaskJobView>> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.import.get_task_snapshot(generation.as_deref()) {
-        Ok(jobs) => ok_res(&svc, request_id, jobs),
+        Ok(jobs) => ok_res(&svc, request_id, &started_in, jobs),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -238,13 +376,22 @@ pub fn resolve_duplicate(
     decision: String,
     apply_remaining: bool,
 ) -> IpcResult<TaskJobView> {
-    match svc
-        .import
-        .resolve_duplicate(&request_id, generation.as_deref(), &job_id, &decision, apply_remaining)
-    {
-        Ok((view, evs)) => {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.import.resolve_duplicate_prepare(
+        &request_id,
+        generation.as_deref(),
+        &job_id,
+        &decision,
+        apply_remaining,
+    ) {
+        Ok((view, evs, jobs_to_run)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, view)
+            spawn_import_worker(app, &svc, jobs_to_run);
+            ok_res(&svc, request_id, &started_in, view)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -259,10 +406,49 @@ pub fn submit_pdf_password(
     password: Option<String>,
     skip: bool,
 ) -> IpcResult<TaskJobView> {
-    match svc.import.submit_pdf_password(&job_id, password.as_deref(), skip) {
-        Ok((view, evs)) => {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    match svc
+        .import
+        .submit_pdf_password_prepare(&job_id, password.as_deref(), skip)
+    {
+        Ok((view, evs, should_run)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, view)
+            if should_run {
+                spawn_import_worker(app, &svc, vec![job_id]);
+            }
+            ok_res(&svc, request_id, &started_in, view)
+        }
+        Err(e) => err_res(&svc, request_id, e),
+    }
+}
+
+#[tauri::command]
+pub fn retry_import_job(
+    app: AppHandle,
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    job_id: String,
+    expected_job_version: i64,
+) -> IpcResult<TaskJobView> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc
+        .import
+        .retry_import_job_prepare(&request_id, generation.as_deref(), &job_id, expected_job_version)
+    {
+        Ok((view, evs, should_run)) => {
+            emit_all(&app, evs);
+            if should_run {
+                spawn_import_worker(app, &svc, vec![job_id]);
+            }
+            ok_res(&svc, request_id, &started_in, view)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -275,10 +461,14 @@ pub fn cancel_job(
     request_id: String,
     job_id: String,
 ) -> IpcResult<TaskJobView> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     match svc.import.cancel_job(&job_id) {
         Ok((view, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, view)
+            ok_res(&svc, request_id, &started_in, view)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -290,31 +480,46 @@ pub fn hide_task_receipt(
     request_id: String,
     job_id: String,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     match svc.import.hide_terminal_receipt(&job_id) {
-        Ok(()) => ok_res(&svc, request_id, true),
+        Ok(()) => ok_res(&svc, request_id, &started_in, true),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn reprocess_document(
+pub async fn reprocess_document(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_id: String,
     source_version_id: Option<String>,
-) -> IpcResult<Vec<Id>> {
-    match svc
-        .import
-        .reprocess_document(&request_id, generation.as_deref(), &topic_id, source_version_id.as_deref())
-    {
-        Ok((pids, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, pids)
+    password: Option<String>,
+) -> Result<IpcResult<Vec<Id>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .import
+            .reprocess_document_with_password(&request_id, generation.as_deref(), &topic_id, source_version_id.as_deref(), password.as_deref())
+        {
+            Ok((pids, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, pids)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    })
+    .await
 }
 
 // =========================================================================
@@ -327,8 +532,13 @@ pub fn list_folders(
     request_id: String,
     generation: Option<String>,
 ) -> IpcResult<Vec<FolderProjection>> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.library.list_folders(generation.as_deref()) {
-        Ok(list) => ok_res(&svc, request_id, list),
+        Ok(list) => ok_res(&svc, request_id, &started_in, list),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -341,10 +551,15 @@ pub fn create_folder(
     generation: Option<String>,
     name: String,
 ) -> IpcResult<FolderProjection> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.library.create_folder(&request_id, generation.as_deref(), &name) {
         Ok((f, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, f)
+            ok_res(&svc, request_id, &started_in, f)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -358,11 +573,17 @@ pub fn rename_folder(
     generation: Option<String>,
     folder_id: String,
     name: String,
+    expected_metadata_rev: Option<i64>,
 ) -> IpcResult<FolderProjection> {
-    match svc.library.rename_folder(&request_id, generation.as_deref(), &folder_id, &name) {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.library.rename_folder(&request_id, generation.as_deref(), &folder_id, &name, expected_metadata_rev) {
         Ok((f, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, f)
+            ok_res(&svc, request_id, &started_in, f)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -376,43 +597,73 @@ pub fn delete_folder(
     generation: Option<String>,
     folder_id: String,
 ) -> IpcResult<Vec<Id>> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.library.delete_folder(&request_id, generation.as_deref(), &folder_id) {
         Ok((moved, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, moved)
+            ok_res(&svc, request_id, &started_in, moved)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn get_library_snapshot(
+pub async fn get_library_snapshot(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     folder_id: Option<String>,
     query: Option<String>,
-) -> IpcResult<Vec<TopicProjection>> {
-    match svc
-        .library
-        .get_library_snapshot(generation.as_deref(), folder_id.as_deref(), query.as_deref())
-    {
-        Ok(list) => ok_res(&svc, request_id, list),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<Vec<TopicProjection>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .library
+            .get_library_snapshot(generation.as_deref(), folder_id.as_deref(), query.as_deref())
+        {
+            Ok(list) => ok_res(&svc, request_id, &started_in, list),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_topic_detail(
+pub async fn get_topic_detail(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_id: String,
-) -> IpcResult<TopicProjection> {
-    match svc.library.get_topic_detail(generation.as_deref(), &topic_id) {
-        Ok(p) => ok_res(&svc, request_id, p),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    for_editor: Option<bool>,
+) -> Result<IpcResult<TopicProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.library.get_topic_detail_with_mode(
+            generation.as_deref(),
+            &topic_id,
+            for_editor.unwrap_or(false),
+        ) {
+            Ok(p) => ok_res(&svc, request_id, &started_in, p),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -425,13 +676,18 @@ pub fn create_topic(
     description: String,
     folder_id: Option<String>,
 ) -> IpcResult<TopicProjection> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
         .create_topic(&request_id, generation.as_deref(), &title, &description, folder_id.as_deref())
     {
         Ok((p, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, p)
+            ok_res(&svc, request_id, &started_in, p)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -446,14 +702,20 @@ pub fn update_topic_metadata(
     topic_id: String,
     title: String,
     description: String,
+    expected_metadata_rev: Option<i64>,
 ) -> IpcResult<TopicProjection> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
-        .update_topic_metadata(&request_id, generation.as_deref(), &topic_id, &title, &description)
+        .update_topic_metadata(&request_id, generation.as_deref(), &topic_id, &title, &description, expected_metadata_rev)
     {
         Ok((p, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, p)
+            ok_res(&svc, request_id, &started_in, p)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -468,20 +730,25 @@ pub fn move_topics(
     topic_ids: Vec<Id>,
     destination_folder_id: String,
 ) -> IpcResult<Vec<Id>> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
         .move_topics(&request_id, generation.as_deref(), &topic_ids, &destination_folder_id)
     {
         Ok((moved, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, moved)
+            ok_res(&svc, request_id, &started_in, moved)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn duplicate_topic(
+pub async fn duplicate_topic(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -489,20 +756,30 @@ pub fn duplicate_topic(
     topic_id: String,
     new_title: Option<String>,
     target_folder_id: Option<String>,
-) -> IpcResult<TopicProjection> {
-    match svc.library.duplicate_topic(
-        &request_id,
-        generation.as_deref(),
-        &topic_id,
-        new_title.as_deref(),
-        target_folder_id.as_deref(),
-    ) {
-        Ok((p, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, p)
+) -> Result<IpcResult<TopicProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.library.duplicate_topic(
+            &request_id,
+            generation.as_deref(),
+            &topic_id,
+            new_title.as_deref(),
+            target_folder_id.as_deref(),
+        ) {
+            Ok((p, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, p)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -512,29 +789,65 @@ pub fn get_delete_topics_impact(
     generation: Option<String>,
     topic_ids: Vec<Id>,
 ) -> IpcResult<ImpactProjection> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.library.get_delete_topics_impact(generation.as_deref(), &topic_ids) {
-        Ok(imp) => ok_res(&svc, request_id, imp),
+        Ok(imp) => ok_res(&svc, request_id, &started_in, imp),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn delete_topics(
+pub async fn delete_topics(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_ids: Vec<Id>,
     impact_token: Option<String>,
-) -> IpcResult<Vec<Id>> {
+) -> Result<IpcResult<Vec<Id>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .library
+            .delete_topics(&request_id, generation.as_deref(), &topic_ids, impact_token.as_deref())
+        {
+            Ok((removed, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, removed)
+            }
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn load_content_draft(
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    entity_id: String,
+) -> IpcResult<Option<TemplatePayload>> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
-        .delete_topics(&request_id, generation.as_deref(), &topic_ids, impact_token.as_deref())
+        .load_content_draft(generation.as_deref(), &entity_id)
     {
-        Ok((removed, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, removed)
-        }
+        Ok(payload) => ok_res(&svc, request_id, &started_in, payload),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -548,13 +861,18 @@ pub fn save_content_draft(
     entity_id: String,
     payload: TemplatePayload,
 ) -> IpcResult<Id> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
         .save_content_draft(&request_id, generation.as_deref(), &entity_id, &payload)
     {
         Ok((did, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, did)
+            ok_res(&svc, request_id, &started_in, did)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -570,13 +888,18 @@ pub fn publish_content_revision(
     title: String,
     payload: TemplatePayload,
 ) -> IpcResult<EntityNodeProjection> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
         .publish_content_revision(&request_id, generation.as_deref(), &entity_id, &title, &payload)
     {
         Ok((p, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, p)
+            ok_res(&svc, request_id, &started_in, p)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -591,13 +914,18 @@ pub fn detach_source(
     topic_id: String,
     source_version_id: String,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
         .detach_source(&request_id, generation.as_deref(), &topic_id, &source_version_id)
     {
         Ok((ok, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, ok)
+            ok_res(&svc, request_id, &started_in, ok)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -612,51 +940,77 @@ pub fn resolve_review_issue(
     issue_id: String,
     action: String,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .library
         .resolve_or_dismiss_issue(&request_id, generation.as_deref(), &issue_id, &action)
     {
         Ok((ok, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, ok)
+            ok_res(&svc, request_id, &started_in, ok)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn render_source_page(
+pub async fn render_source_page(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     source_version_id: String,
     page: u32,
     scale_percent: f64,
-) -> IpcResult<SourcePageRender> {
-    match svc
-        .library
-        .render_source_page(generation.as_deref(), &source_version_id, page, scale_percent)
-    {
-        Ok(r) => ok_res(&svc, request_id, r),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    password: Option<String>,
+) -> Result<IpcResult<SourcePageRender>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .library
+            .render_source_page(generation.as_deref(), &source_version_id, page, scale_percent, password.as_deref())
+        {
+            Ok(r) => ok_res(&svc, request_id, &started_in, r),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn export_knowledge(
+pub async fn export_knowledge(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_ids: Vec<Id>,
     dest_path: String,
-) -> IpcResult<usize> {
-    match svc
-        .library
-        .export_knowledge_json(generation.as_deref(), &topic_ids, &PathBuf::from(dest_path))
-    {
-        Ok(cnt) => ok_res(&svc, request_id, cnt),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<usize>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .library
+            .export_knowledge_json(generation.as_deref(), &topic_ids, &PathBuf::from(dest_path))
+        {
+            Ok(cnt) => ok_res(&svc, request_id, &started_in, cnt),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -670,6 +1024,11 @@ pub fn create_practice_entity(
     title: String,
     payload: TemplatePayload,
 ) -> IpcResult<EntityNodeProjection> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.library.create_practice_entity(
         &request_id,
         generation.as_deref(),
@@ -680,30 +1039,68 @@ pub fn create_practice_entity(
     ) {
         Ok((p, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, p)
+            ok_res(&svc, request_id, &started_in, p)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn open_source_external(
+pub async fn open_source_external(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     source_version_id: String,
-) -> IpcResult<bool> {
-    match svc
-        .library
-        .prepare_external_source_file(generation.as_deref(), &source_version_id)
-    {
-        Ok(path) => match app.opener().open_path(path, None::<&str>) {
-            Ok(()) => ok_res(&svc, request_id, true),
-            Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
-        },
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .library
+            .prepare_external_source_file(generation.as_deref(), &source_version_id)
+        {
+            Ok(path) => match app.opener().open_path(path, None::<&str>) {
+                Ok(()) => ok_res(&svc, request_id, &started_in, true),
+                Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
+            },
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn export_source_original(
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    source_version_id: String,
+    dest_path: String,
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.library.export_original_source(
+            generation.as_deref(),
+            &source_version_id,
+            &PathBuf::from(dest_path),
+        ) {
+            Ok(ok) => ok_res(&svc, request_id, &started_in, ok),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 // =========================================================================
@@ -717,15 +1114,27 @@ pub fn complete_lesson(
     request_id: String,
     generation: Option<String>,
     lesson_id: String,
-    seen_slide_ids: Vec<Id>,
+    expected_lesson_revision_id: Id,
+    seen_slide_revisions: Vec<SeenSlideRevision>,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .learning
-        .complete_lesson(&request_id, generation.as_deref(), &lesson_id, &seen_slide_ids)
+        .complete_lesson_checked(
+            &request_id,
+            generation.as_deref(),
+            &lesson_id,
+            &expected_lesson_revision_id,
+            &seen_slide_revisions,
+        )
     {
         Ok((ok, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, ok)
+            ok_res(&svc, request_id, &started_in, ok)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -739,13 +1148,18 @@ pub fn complete_chapter_summary(
     generation: Option<String>,
     chapter_id: String,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .learning
         .complete_chapter_summary(&request_id, generation.as_deref(), &chapter_id)
     {
         Ok((ok, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, ok)
+            ok_res(&svc, request_id, &started_in, ok)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -764,8 +1178,15 @@ pub fn start_or_resume_session(
     submode: String,
     game_type: Option<String>,
     max_count: Option<usize>,
+    resume_session_id: Option<String>,
+    resume_only: Option<bool>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc.learning.start_or_resume_session(
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.start_or_resume_session_with_policy(
         &request_id,
         generation.as_deref(),
         &scope_kind,
@@ -775,10 +1196,12 @@ pub fn start_or_resume_session(
         &submode,
         game_type.as_deref(),
         max_count,
+        resume_session_id.as_deref(),
+        resume_only.unwrap_or(false),
     ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -792,14 +1215,25 @@ pub fn reveal_flashcard(
     generation: Option<String>,
     session_id: String,
     item_id: String,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .reveal_flashcard(&request_id, generation.as_deref(), &session_id, &item_id)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.reveal_flashcard_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -813,14 +1247,25 @@ pub fn mark_item_assisted(
     generation: Option<String>,
     session_id: String,
     item_id: String,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<bool> {
-    match svc
-        .learning
-        .mark_item_assisted(&request_id, generation.as_deref(), &session_id, &item_id)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.mark_item_assisted_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((ok, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, ok)
+            ok_res(&svc, request_id, &started_in, ok)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -835,14 +1280,26 @@ pub fn grade_flashcard(
     session_id: String,
     item_id: String,
     rating: u8,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .grade_flashcard(&request_id, generation.as_deref(), &session_id, &item_id, rating)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.grade_flashcard_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        rating,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -855,14 +1312,24 @@ pub fn undo_flashcard_grade(
     request_id: String,
     generation: Option<String>,
     session_id: String,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .undo_flashcard_grade(&request_id, generation.as_deref(), &session_id)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.undo_flashcard_grade_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -877,14 +1344,26 @@ pub fn submit_qa_answer(
     session_id: String,
     item_id: String,
     answer: Value,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .submit_qa_answer(&request_id, generation.as_deref(), &session_id, &item_id, &answer)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.submit_qa_answer_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        &answer,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -899,14 +1378,26 @@ pub fn submit_self_assessment(
     session_id: String,
     item_id: String,
     level: String,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .submit_self_assessment(&request_id, generation.as_deref(), &session_id, &item_id, &level)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.submit_self_assessment_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        &level,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -921,14 +1412,26 @@ pub fn submit_game_action(
     session_id: String,
     item_id: String,
     action: Value,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .submit_game_action(&request_id, generation.as_deref(), &session_id, &item_id, &action)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.submit_game_action_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        &action,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -942,14 +1445,25 @@ pub fn skip_session_item(
     generation: Option<String>,
     session_id: String,
     item_id: String,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc
-        .learning
-        .skip_session_item(&request_id, generation.as_deref(), &session_id, &item_id)
-    {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.skip_session_item_checked(
+        &request_id,
+        generation.as_deref(),
+        &session_id,
+        &item_id,
+        lease_id.as_deref(),
+        expected_session_version,
+    ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -964,17 +1478,26 @@ pub fn finish_or_pause_session(
     session_id: String,
     finish: bool,
     active_segment_ms: i64,
+    lease_id: Option<String>,
+    expected_session_version: Option<i64>,
 ) -> IpcResult<SessionSnapshot> {
-    match svc.learning.finish_or_pause_session(
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.finish_or_pause_session_checked(
         &request_id,
         generation.as_deref(),
         &session_id,
         finish,
         active_segment_ms,
+        lease_id.as_deref(),
+        expected_session_version,
     ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, s)
+            ok_res(&svc, request_id, &started_in, s)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -992,8 +1515,14 @@ pub fn report_content_issue(
     session_id: Option<String>,
     item_id: Option<String>,
     skip_current: bool,
+    time_context: Option<crate::app_services::learning_service::ReportTimeContext>,
 ) -> IpcResult<Id> {
-    match svc.learning.report_content_issue(
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.learning.report_content_issue_with_time(
         &request_id,
         generation.as_deref(),
         &entity_id,
@@ -1002,10 +1531,11 @@ pub fn report_content_issue(
         session_id.as_deref(),
         item_id.as_deref(),
         skip_current,
+        time_context.as_ref(),
     ) {
         Ok((iid, evs)) => {
             emit_all(&app, evs);
-            ok_res(&svc, request_id, iid)
+            ok_res(&svc, request_id, &started_in, iid)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -1020,9 +1550,14 @@ pub fn get_settings_snapshot(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<BTreeMap<String, Value>> {
-    match svc.settings.get_settings_snapshot(generation.as_deref()) {
-        Ok(m) => ok_res(&svc, request_id, m),
+) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
+    match svc.settings.get_versioned_settings(generation.as_deref()) {
+        Ok(m) => ok_res(&svc, request_id, &started_in, m),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -1034,12 +1569,17 @@ pub fn update_settings(
     request_id: String,
     generation: Option<String>,
     patch: BTreeMap<String, Value>,
-) -> IpcResult<BTreeMap<String, Value>> {
+) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.settings.update_settings(&request_id, generation.as_deref(), &patch) {
         Ok((full, evs)) => {
             emit_all(&app, evs);
-            let _ = app.emit("knowledge://settings-sync", &full);
-            ok_res(&svc, request_id, full)
+            emit_settings_sync(&app, &started_in, json!(&full.values));
+            ok_res(&svc, request_id, &started_in, full)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -1053,15 +1593,20 @@ pub fn save_shortcut(
     generation: Option<String>,
     action_id: String,
     keys: String,
-) -> IpcResult<BTreeMap<String, Value>> {
+) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc
         .settings
         .save_shortcut(&request_id, generation.as_deref(), &action_id, &keys)
     {
         Ok((full, evs)) => {
             emit_all(&app, evs);
-            let _ = app.emit("knowledge://settings-sync", &full);
-            ok_res(&svc, request_id, full)
+            emit_settings_sync(&app, &started_in, json!(&full.values));
+            ok_res(&svc, request_id, &started_in, full)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
@@ -1073,138 +1618,209 @@ pub fn reset_settings(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<BTreeMap<String, Value>> {
+) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.settings.reset_settings(&request_id, generation.as_deref()) {
         Ok((full, evs)) => {
             emit_all(&app, evs);
-            let _ = app.emit("knowledge://settings-sync", &full);
-            ok_res(&svc, request_id, full)
+            emit_settings_sync(&app, &started_in, json!(&full.values));
+            ok_res(&svc, request_id, &started_in, full)
         }
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn get_storage_snapshot(
+pub async fn get_storage_snapshot(
     svc: State<'_, AppServices>,
     request_id: String,
-) -> IpcResult<StorageSnapshot> {
-    match svc.settings.get_storage_snapshot() {
-        Ok(s) => ok_res(&svc, request_id, s),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<StorageSnapshot>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.settings.get_storage_snapshot() {
+            Ok(s) => ok_res(&svc, request_id, &started_in, s),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clear_cache(
+pub async fn clear_cache(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
-) -> IpcResult<CacheClearResult> {
-    match svc.settings.clear_cache() {
-        Ok(r) => {
-            let _ = app.emit(
-                DOMAIN_EVENT_CHANNEL,
-                EventEnvelope {
-                    event_id: Uuid::new_v4().to_string(),
-                    event_type: "data.storage_changed".into(),
-                    database_generation_id: svc.boot.db.current_meta().map(|m| m.generation_id).unwrap_or_default(),
-                    data_revision: svc.boot.db.current_meta().map(|m| m.data_revision).unwrap_or(0),
-                    sequence: svc.boot.db.current_meta().map(|m| m.event_sequence).unwrap_or(0),
-                    payload: json!({ "category": "cache" }),
-                },
-            );
-            ok_res(&svc, request_id, r)
+) -> Result<IpcResult<CacheClearResult>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.settings.clear_cache() {
+            Ok(r) => {
+                let meta = svc.boot.db.current_meta().ok();
+                let _ = app.emit(
+                    DOMAIN_EVENT_CHANNEL,
+                    EventEnvelope {
+                        event_id: Uuid::new_v4().to_string(),
+                        event_type: "data.storage_changed".into(),
+                        database_generation_id: meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
+                        data_revision: meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
+                        sequence: 0,
+                        payload: json!({ "category": "cache" }),
+                    },
+                );
+                ok_res(&svc, request_id, &started_in, r)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
 pub fn open_data_folder(app: AppHandle, svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     let p = svc.boot.data_dir.to_string_lossy().to_string();
     match app.opener().open_path(p, None::<&str>) {
-        Ok(()) => ok_res(&svc, request_id, true),
+        Ok(()) => ok_res(&svc, request_id, &started_in, true),
         Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
     }
 }
 
 #[tauri::command]
 pub fn open_model_folder(app: AppHandle, svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     let dir = svc.boot.data_dir.join("models");
     let _ = std::fs::create_dir_all(&dir);
     match app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>) {
-        Ok(()) => ok_res(&svc, request_id, true),
+        Ok(()) => ok_res(&svc, request_id, &started_in, true),
         Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
     }
 }
 
 #[tauri::command]
-pub fn validate_backup_folder(
+pub async fn validate_backup_folder(
     svc: State<'_, AppServices>,
     request_id: String,
     folder_path: String,
-) -> IpcResult<bool> {
-    match svc.settings.validate_backup_folder(&PathBuf::from(folder_path)) {
-        Ok(ok) => ok_res(&svc, request_id, ok),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.settings.validate_backup_folder(&PathBuf::from(folder_path)) {
+            Ok(ok) => ok_res(&svc, request_id, &started_in, ok),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn start_backup(
+pub async fn start_backup(
     svc: State<'_, AppServices>,
     request_id: String,
     dest_path: String,
     kind: String,
     includes_models: bool,
-) -> IpcResult<BackupCreatedReceipt> {
-    match svc
-        .settings
-        .start_backup(&PathBuf::from(dest_path), &kind, includes_models)
-    {
-        Ok(r) => ok_res(&svc, request_id, r),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<BackupCreatedReceipt>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        if kind != "manual" {
+            return err_res(
+                &svc,
+                request_id,
+                DomainError::invalid_input("kind", "Chỉ hỗ trợ sao lưu thủ công ('manual') qua lệnh người dùng."),
+            );
+        }
+        match svc
+            .settings
+            .start_backup(&PathBuf::from(dest_path), &kind, includes_models)
+        {
+            Ok(r) => ok_res(&svc, request_id, &started_in, r),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn validate_restore_package(
+pub async fn validate_restore_package(
     svc: State<'_, AppServices>,
     request_id: String,
     archive_path: String,
-) -> IpcResult<RestorePreflightReport> {
-    match svc.settings.validate_restore_package(&PathBuf::from(archive_path)) {
-        Ok(r) => ok_res(&svc, request_id, r),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<RestorePreflightReport>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.settings.validate_restore_package(&PathBuf::from(archive_path)) {
+            Ok(r) => ok_res(&svc, request_id, &started_in, r),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn restore_backup(
+pub async fn restore_backup(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     archive_path: String,
-) -> IpcResult<Value> {
-    let prev_gen = svc.boot.db.current_meta().map(|m| m.generation_id).unwrap_or_default();
-    match svc.settings.restore_backup(&PathBuf::from(archive_path)) {
-        Ok((new_gen, safety_path)) => {
-            let _ = app.emit(
-                DOMAIN_EVENT_CHANNEL,
-                EventEnvelope {
-                    event_id: Uuid::new_v4().to_string(),
-                    event_type: "data.restored".into(),
-                    database_generation_id: new_gen.clone(),
-                    data_revision: 0,
-                    sequence: 0,
-                    payload: json!({ "new_generation": new_gen, "previous_generation": prev_gen }),
-                },
-            );
-            ok_res(&svc, request_id, json!({ "database_generation_id": new_gen, "safety_backup_path": safety_path }))
+) -> Result<IpcResult<Value>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        match svc.settings.restore_backup_transition(&PathBuf::from(archive_path)) {
+            Ok((prev_gen, next, safety_path)) => {
+                let new_gen = next.generation_id.clone();
+                let _ = app.emit(
+                    DOMAIN_EVENT_CHANNEL,
+                    EventEnvelope {
+                        event_id: Uuid::new_v4().to_string(),
+                        event_type: "data.restored".into(),
+                        database_generation_id: new_gen.clone(),
+                        data_revision: next.data_revision,
+                        sequence: next.event_sequence,
+                        payload: json!({ "new_generation": new_gen, "previous_generation": prev_gen }),
+                    },
+                );
+                transition_res(request_id, prev_gen, next, json!({ "database_generation_id": new_gen, "safety_backup_path": safety_path }))
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1213,47 +1829,80 @@ pub fn get_delete_knowledge_impact(
     request_id: String,
     generation: Option<String>,
 ) -> IpcResult<DeleteAllImpact> {
+    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let generation = Some(started_in.clone());
     match svc.settings.get_delete_knowledge_impact(generation.as_deref()) {
-        Ok(imp) => ok_res(&svc, request_id, imp),
+        Ok(imp) => ok_res(&svc, request_id, &started_in, imp),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn delete_all_knowledge(
+pub async fn delete_all_knowledge(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     typed_confirmation: String,
-) -> IpcResult<Id> {
-    match svc.settings.delete_all_knowledge(&typed_confirmation) {
-        Ok(new_gen) => {
-            let _ = app.emit(
-                DOMAIN_EVENT_CHANNEL,
-                EventEnvelope {
-                    event_id: Uuid::new_v4().to_string(),
-                    event_type: "knowledge.changed".into(),
-                    database_generation_id: new_gen.clone(),
-                    data_revision: 0,
-                    sequence: 0,
-                    payload: json!({ "subtype": "delete_all" }),
-                },
-            );
-            ok_res(&svc, request_id, new_gen)
+    generation: Option<String>,
+) -> Result<IpcResult<Id>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let Some(expected) = generation.as_deref().filter(|g|!g.is_empty()) else {
+            return err_res(&svc,request_id,DomainError::invalid_input("generation","Thiếu thế hệ của xác nhận xóa."));
+        };
+        match svc.settings.delete_all_knowledge_transition_checked(&typed_confirmation,expected) {
+            Ok((prev_gen, next)) => {
+                let new_gen = next.generation_id.clone();
+                let _ = app.emit(
+                    DOMAIN_EVENT_CHANNEL,
+                    EventEnvelope {
+                        event_id: Uuid::new_v4().to_string(),
+                        event_type: "knowledge.changed".into(),
+                        database_generation_id: new_gen.clone(),
+                        data_revision: next.data_revision,
+                        sequence: next.event_sequence,
+                        payload: json!({ "subtype": "delete_all", "previous_generation": prev_gen }),
+                    },
+                );
+                transition_res(request_id, prev_gen, next, new_gen)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_model_catalog(
+pub async fn get_model_catalog(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<Vec<ModelRowSnapshot>> {
-    match svc.settings.get_model_catalog(generation.as_deref()) {
-        Ok(rows) => ok_res(&svc, request_id, rows),
-        Err(e) => err_res(&svc, request_id, e),
+) -> Result<IpcResult<Vec<ModelRowSnapshot>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.settings.get_model_catalog(generation.as_deref()) {
+            Ok(rows) => ok_res(&svc, request_id, &started_in, rows),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
+}
+
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1264,24 +1913,74 @@ pub fn start_model_download(
     request_id: String,
     model_id: String,
 ) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     let Some(entry) = find_model_manifest(&model_id) else {
         return err_res(&svc, request_id, DomainError::invalid_input("model_id", "unknown model"));
+    };
+    let _cleanup_guard = svc
+        .dl_cleanup_lock
+        .lock()
+        .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "download lock poisoned", true));
+    let Ok(_cleanup_guard) = _cleanup_guard else {
+        return err_res(&svc, request_id, DomainError::new("INTERNAL_LOCK_ERROR", "download lock poisoned", true));
     };
     if svc.dl_busy.swap(true, Ordering::SeqCst) {
         return err_res(&svc, request_id, DomainError::new("ACTIVE_JOB_CONFLICT", "Đang tải một model khác.", true));
     }
+    let busy_guard = AtomicFlagGuard(svc.dl_busy.clone());
+    let model_guard = match svc.boot.try_acquire_model_guard() {
+        Ok(guard)=>guard,
+        Err(err)=>return err_res(&svc,request_id,err),
+    };
+    if let Err(e) = svc.boot.require_ready_for_mutation() {
+        return err_res(&svc, request_id, e);
+    }
     svc.dl_pause.store(false, Ordering::SeqCst);
     svc.dl_cancel.store(false, Ordering::SeqCst);
+    drop(_cleanup_guard);
+
+    let start_now = chrono::Utc::now().timestamp_millis();
+    if let Err(e) = svc.boot.db.with_write(
+        "",
+        Some(&started_in),
+        "model_download_start",
+        &json!({ "model_id": entry.id }),
+        |ctx| {
+            ctx.tx
+                .execute(
+                    "INSERT INTO model_installations
+                     (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, last_error, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'downloading', 'unchecked', 'absent', 'unknown', 0, NULL, ?5)
+                     ON CONFLICT(model_id) DO UPDATE SET transfer_state = 'downloading', last_error = NULL, updated_at = excluded.updated_at",
+                    rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, start_now],
+                )
+                .map_err(|err| DomainError::new("COMMIT_FAILED", err.to_string(), true))?;
+            Ok(())
+        },
+    ) {
+        return err_res(&svc, request_id, e);
+    }
 
     let models_dir = svc.boot.data_dir.join("models");
     let downloads_dir = svc.boot.data_dir.join("downloads");
     let boot = svc.boot.clone();
     let pause = svc.dl_pause.clone();
     let cancel = svc.dl_cancel.clone();
-    let busy = svc.dl_busy.clone();
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn(async move {
+        let _busy_guard = busy_guard;
+        let _model_guard = model_guard;
+        let meta_boot = boot.clone();
+        let cached_meta = tokio::task::spawn_blocking(move || meta_boot.db.current_meta().ok())
+            .await
+            .ok()
+            .flatten();
+        let gen_id = cached_meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default();
+        let data_rev = cached_meta.as_ref().map(|m| m.data_revision).unwrap_or(0);
         let res = download_and_verify_model(
             &models_dir,
             &downloads_dir,
@@ -1295,8 +1994,8 @@ pub fn start_model_download(
                     EventEnvelope {
                         event_id: Uuid::new_v4().to_string(),
                         event_type: "task.updated".into(),
-                        database_generation_id: boot.db.current_meta().map(|m| m.generation_id).unwrap_or_default(),
-                        data_revision: boot.db.current_meta().map(|m| m.data_revision).unwrap_or(0),
+                        database_generation_id: gen_id.clone(),
+                        data_revision: data_rev,
                         sequence: 0,
                         payload: json!({
                             "kind": "model_download",
@@ -1311,73 +2010,194 @@ pub fn start_model_download(
         )
         .await;
 
-        let now = chrono::Utc::now().timestamp_millis();
-        if let Ok(conn) = boot.db.lock_writer() {
-            match &res {
-                Ok(_) => {
-                    let _ = conn.execute(
-                        "INSERT INTO model_installations
-                         (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, 'complete', 'valid', 'present', 'compatible', ?4, ?5)
-                         ON CONFLICT(model_id) DO UPDATE SET transfer_state = 'complete', integrity_state = 'valid', installation_state = 'present', compatibility_state = 'compatible', durable_bytes = excluded.durable_bytes, last_error = NULL, updated_at = excluded.updated_at",
-                        rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, now],
+        let ok = res.is_ok();
+        let err_info = res.err().map(|e| (e.code, e.message_key));
+        let err_code_out = err_info.as_ref().map(|(c, _)| c.clone());
+        let db_boot = boot.clone();
+        let (db_events, end_meta) = tokio::task::spawn_blocking(move || -> (Vec<EventEnvelope<Value>>, Option<crate::infra::db::DbMeta>) {
+            let now = chrono::Utc::now().timestamp_millis();
+            let evs = match err_info {
+                None => {
+                    let write_res = db_boot.db.with_write(
+                        "",
+                        None,
+                        "model_download_complete",
+                        &json!({ "model_id": entry.id }),
+                        |ctx| {
+                            ctx.tx
+                                .execute(
+                                    "INSERT INTO model_installations
+                                     (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4, 'complete', 'valid', 'present', 'compatible', ?4, ?5)
+                                     ON CONFLICT(model_id) DO UPDATE SET transfer_state = 'complete', integrity_state = 'valid', installation_state = 'present', compatibility_state = 'compatible', durable_bytes = excluded.durable_bytes, last_error = NULL, updated_at = excluded.updated_at",
+                                    rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, now],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            // First verified model selected automatically, keeping ai.enabled = false (Spec F §8.2)
+                            let cur_sel: Option<String> = ctx
+                                .tx
+                                .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get(0))
+                                .ok();
+                            if cur_sel.as_deref() == Some("null") || cur_sel.is_none() {
+                                let encoded = serde_json::to_string(entry.id)
+                                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
+                                ctx.tx
+                                    .execute(
+                                        "UPDATE settings SET value_json = ?1, field_rev = field_rev + 1, updated_at = ?2 WHERE key = 'ai.selected_model_id'",
+                                        rusqlite::params![encoded, now],
+                                    )
+                                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                                ctx.emit_event("settings.changed", json!({ "keys": ["ai.selected_model_id"] }));
+                            }
+                            ctx.emit_event("data.storage_changed", json!({ "model_id": entry.id }));
+                            Ok(())
+                        },
                     );
-                    // First verified model selected automatically, keeping ai.enabled = false (Spec F §8.2)
-                    let cur_sel: Option<String> = conn
-                        .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get(0))
-                        .ok();
-                    if cur_sel.as_deref() == Some("null") || cur_sel.is_none() {
-                        let _ = conn.execute(
-                            "UPDATE settings SET value_json = ?1, updated_at = ?2 WHERE key = 'ai.selected_model_id'",
-                            rusqlite::params![serde_json::to_string(entry.id).unwrap(), now],
-                        );
-                    }
+                    write_res.map(|(_, _, evs)| evs).unwrap_or_default()
                 }
-                Err(e) => {
-                    let st = if e.code == "PAUSED" {
-                        "paused"
-                    } else if e.code == "CANCELLED" {
-                        "cancelled"
-                    } else {
-                        "network_error"
+                Some((code, msg)) => {
+                    let (st, integ, compat) = match code.as_str() {
+                        "PAUSED" => ("paused", None, None),
+                        "CANCELLED" => ("cancelled", None, None),
+                        "MODEL_HASH_MISMATCH" => ("failed", Some("invalid"), None),
+                        "MODEL_INCOMPATIBLE" => ("failed", None, Some("incompatible")),
+                        _ => ("network_error", None, None),
                     };
-                    let _ = conn.execute(
-                        "INSERT INTO model_installations
-                         (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, last_error, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'unchecked', 'absent', 'unknown', 0, ?6, ?7)
-                         ON CONFLICT(model_id) DO UPDATE SET transfer_state = excluded.transfer_state, last_error = excluded.last_error, updated_at = excluded.updated_at",
-                        rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, st, &e.message_key, now],
+                    let durable_bytes = if st == "cancelled" {
+                        0u64
+                    } else {
+                        read_checkpoint_durable_bytes(&db_boot.data_dir.join("downloads"), entry)
+                    };
+                    let _ = db_boot.db.with_write(
+                        "",
+                        Some(&gen_id),
+                        "model_download_error",
+                        &json!({ "model_id": entry.id, "state": st }),
+                        |ctx| {
+                            let integ_val = integ.unwrap_or("unchecked");
+                            let compat_val = compat.unwrap_or("unknown");
+                            ctx.tx
+                                .execute(
+                                    "INSERT INTO model_installations
+                                     (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, last_error, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'absent', ?7, ?8, ?9, ?10)
+                                     ON CONFLICT(model_id) DO UPDATE SET
+                                       transfer_state = excluded.transfer_state,
+                                       integrity_state = COALESCE(?11, model_installations.integrity_state),
+                                       compatibility_state = COALESCE(?12, model_installations.compatibility_state),
+                                       durable_bytes = excluded.durable_bytes,
+                                       last_error = excluded.last_error,
+                                       updated_at = excluded.updated_at",
+                                    rusqlite::params![
+                                        entry.id,
+                                        entry.revision,
+                                        entry.sha256,
+                                        entry.expected_bytes as i64,
+                                        st,
+                                        integ_val,
+                                        compat_val,
+                                        durable_bytes as i64,
+                                        &msg,
+                                        now,
+                                        integ,
+                                        compat,
+                                    ],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            Ok(())
+                        },
                     );
+                    Vec::new()
                 }
-            }
+            };
+            let meta = db_boot.db.current_meta().ok();
+            (evs, meta)
+        })
+        .await
+        .unwrap_or_default();
+
+        drop(_busy_guard);
+        let settings_updated = db_events.iter().any(|e| e.event_type == "settings.changed");
+        let end_gen = end_meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default();
+        emit_all(&app_clone, db_events);
+        if settings_updated {
+            emit_settings_sync(&app_clone, &end_gen, json!({ "ai.selected_model_id": entry.id }));
         }
-        busy.store(false, Ordering::SeqCst);
         let _ = app_clone.emit(
             DOMAIN_EVENT_CHANNEL,
             EventEnvelope {
                 event_id: Uuid::new_v4().to_string(),
                 event_type: "task.finished".into(),
-                database_generation_id: boot.db.current_meta().map(|m| m.generation_id).unwrap_or_default(),
-                data_revision: boot.db.current_meta().map(|m| m.data_revision).unwrap_or(0),
+                database_generation_id: end_gen,
+                data_revision: end_meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
                 sequence: 0,
-                payload: json!({ "kind": "model_download", "model_id": entry.id, "ok": res.is_ok() }),
+                payload: json!({ "kind": "model_download", "model_id": entry.id, "ok": ok, "error_code": err_code_out }),
             },
         );
     });
 
-    ok_res(&svc, request_id, true)
+    ok_res(&svc, request_id, &started_in, true)
 }
 
 #[tauri::command]
 pub fn pause_model_download(svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
     svc.dl_pause.store(true, Ordering::SeqCst);
-    ok_res(&svc, request_id, true)
+    ok_res(&svc, request_id, &started_in, true)
 }
 
 #[tauri::command]
-pub fn cancel_model_download(svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
-    svc.dl_cancel.store(true, Ordering::SeqCst);
-    ok_res(&svc, request_id, true)
+pub async fn cancel_model_download(
+    svc: State<'_, AppServices>,
+    request_id: String,
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let _cleanup_guard = svc.dl_cleanup_lock.lock();
+        svc.dl_cancel.store(true, Ordering::SeqCst);
+        // When cancelling a paused/errored/idle download, immediately clean up leftover .part/.ckpt.json files (H-19)
+        if !svc.dl_busy.load(Ordering::SeqCst) {
+            let downloads_dir = svc.boot.data_dir.join("downloads");
+            if let Ok(entries) = std::fs::read_dir(&downloads_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        if name.ends_with(".part") || name.ends_with(".ckpt.json") {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+            let _ = svc.boot.db.with_write(
+                "",
+                Some(&started_in),
+                "model_download_cancel",
+                &json!({}),
+                |ctx| {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    ctx.tx
+                        .execute(
+                            "UPDATE model_installations
+                             SET transfer_state = 'absent', durable_bytes = 0, last_error = NULL, updated_at = ?1
+                             WHERE transfer_state IN ('paused', 'downloading', 'failed', 'network_error', 'cancelled') AND installation_state != 'present'",
+                            rusqlite::params![now],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    Ok(())
+                },
+            );
+        }
+        ok_res(&svc, request_id, &started_in, true)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1386,43 +2206,93 @@ pub fn request_ai_shutdown(
     request_id: String,
     mode: String, // "finish_then_off" | "safe_cancel"
 ) -> IpcResult<bool> {
-    let next = if mode == "safe_cancel" {
-        AiIntent::PendingOffCancel
-    } else {
-        AiIntent::PendingOffFinish
+    let started_in = match bind_generation(&svc, &request_id, None) {
+        Ok(id) => id,
+        Err(result) => return result,
+    };
+    let next = match mode.as_str() {
+        "safe_cancel" => AiIntent::PendingOffCancel,
+        "finish_then_off" => AiIntent::PendingOffFinish,
+        _ => {
+            return err_res(
+                &svc,
+                request_id,
+                DomainError::invalid_input("mode", "mode phải là 'finish_then_off' hoặc 'safe_cancel'."),
+            );
+        }
     };
     svc.ai_runtime.set_intent(next);
-    ok_res(&svc, request_id, true)
+    ok_res(&svc, request_id, &started_in, true)
 }
 
 #[tauri::command]
-pub fn test_installed_model(
+pub async fn test_installed_model(
     svc: State<'_, AppServices>,
     request_id: String,
     model_id: String,
-) -> IpcResult<ModelTestResult> {
-    match svc.settings.test_installed_model(&model_id) {
-        Ok(res) => ok_res(&svc, request_id, res),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<ModelTestResult>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.settings.test_installed_model(&model_id) {
+            Ok(res) => ok_res(&svc, request_id, &started_in, res),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_installed_model(
+pub async fn delete_installed_model(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     model_id: String,
-) -> IpcResult<bool> {
-    match svc
-        .settings
-        .delete_installed_model(&request_id, generation.as_deref(), &model_id)
-    {
-        Ok((ok, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, ok)
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .settings
+            .delete_installed_model(&request_id, generation.as_deref(), &model_id)
+        {
+            Ok((ok, evs)) => {
+                if evs.iter().any(|ev|ev.event_type=="settings.changed") {
+                    emit_settings_sync(&app,&started_in,json!({"ai.selected_model_id":Value::Null,"ai.enabled":false}));
+                }
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, ok)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
+    })
+    .await
+}
+
+fn task_notification_text(locale: &str, failed: bool, filename: &str) -> (&'static str,String) {
+    if locale == "en" {
+        ("Knowledge · Import",if failed {format!("Could not import {filename}")} else {format!("Finished processing {filename}")})
+    } else {
+        ("Knowledge · Nhập tài liệu",if failed {format!("Không thể nhập {filename}")} else {format!("Đã xử lý xong {filename}")})
     }
+}
+#[cfg(test)]
+mod wave6_notification_tests {
+ use super::*;
+ #[test]
+ fn wave6_notification_uses_selected_language_and_preserves_filename() {
+  assert_eq!(task_notification_text("en",false,"Tên riêng.md"),("Knowledge · Import",String::from("Finished processing Tên riêng.md")));
+  assert_eq!(task_notification_text("en",true,"Tên riêng.md").1,"Could not import Tên riêng.md");
+  assert_eq!(task_notification_text("vi",true,"Tên riêng.md").1,"Không thể nhập Tên riêng.md");
+ }
 }

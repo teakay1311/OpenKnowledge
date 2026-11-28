@@ -237,19 +237,40 @@ pub fn quote_intervals(
     })
 }
 
-/// Apply a verified quote at `commit_at_ms`, re-checking schedule_version, recall_revision,
-/// clock rollback, and elapsed_days consistency (Spec E §10.3).
+/// Apply a verified quote at `commit_at_ms`, re-checking generation, card, schedule_version,
+/// recall_revision, clock rollback, and elapsed_days consistency (Spec E §10.3).
 pub fn apply_quoted_rating(
     quote: &IntervalQuote,
     rating: FsrsRating,
     previous: Option<&FlashcardSchedule>,
     commit_at_ms: i64,
+    expected_generation_id: &str,
+    expected_card_id: &str,
+    current_recall_revision_id: &str,
 ) -> Result<FlashcardSchedule, DomainError> {
     let cur_ver = previous.map(|p| p.schedule_version).unwrap_or(0);
+    if quote.generation_id != expected_generation_id
+        || quote.card_id != expected_card_id
+        || quote.recall_revision_id != current_recall_revision_id
+        || previous.map(|p| p.card_id.as_str() != expected_card_id).unwrap_or(false)
+    {
+        return Err(DomainError::conflict(
+            "QUOTE_STALE_REVISION",
+            "card revision or generation changed since quote was issued",
+            Some(cur_ver),
+        ));
+    }
     if cur_ver != quote.expected_schedule_version {
         return Err(DomainError::conflict(
             "SCHEDULE_VERSION_CONFLICT",
             "card schedule changed since quote was issued",
+            Some(cur_ver),
+        ));
+    }
+    if commit_at_ms < quote.computed_at_ms {
+        return Err(DomainError::conflict(
+            "CLOCK_ROLLBACK_DETECTED",
+            "system clock moved backward since quote was computed",
             Some(cur_ver),
         ));
     }
@@ -311,7 +332,7 @@ mod tests {
         assert_eq!(q.easy.next_state, CardScheduleState::Review);
         assert!(q.easy.duration_secs >= q.good.duration_secs);
 
-        let committed = apply_quoted_rating(&q, FsrsRating::Good, None, t0 + 1000).unwrap();
+        let committed = apply_quoted_rating(&q, FsrsRating::Good, None, t0 + 1000, "gen-1", "card-1", "rev-1").unwrap();
         assert_eq!(committed.schedule_version, 1);
         assert_eq!(committed.reps, 1);
         assert_eq!(committed.due_at_ms, t0 + 1000 + q.good.duration_secs * 1000);
@@ -321,14 +342,18 @@ mod tests {
     fn fsrs_blocks_clock_rollback_and_stale_quote() {
         let t0 = 1_700_000_000_000i64;
         let q1 = quote_intervals("gen-1", "card-1", "rev-1", None, t0).unwrap();
-        let sched1 = apply_quoted_rating(&q1, FsrsRating::Good, None, t0).unwrap();
+        let sched1 = apply_quoted_rating(&q1, FsrsRating::Good, None, t0, "gen-1", "card-1", "rev-1").unwrap();
 
         // Clock rollback before last_review_at_ms must fail
         let err = quote_intervals("gen-1", "card-1", "rev-1", Some(&sched1), t0 - 5000).unwrap_err();
         assert_eq!(err.code, "CLOCK_ROLLBACK_DETECTED");
 
+        // Stale recall revision must fail
+        let err_rev = apply_quoted_rating(&q1, FsrsRating::Good, None, t0 + 1000, "gen-1", "card-1", "rev-2").unwrap_err();
+        assert_eq!(err_rev.code, "QUOTE_STALE_REVISION");
+
         // Stale schedule version conflict
-        let err_ver = apply_quoted_rating(&q1, FsrsRating::Good, Some(&sched1), t0 + 1000).unwrap_err();
+        let err_ver = apply_quoted_rating(&q1, FsrsRating::Good, Some(&sched1), t0 + 1000, "gen-1", "card-1", "rev-1").unwrap_err();
         assert_eq!(err_ver.code, "SCHEDULE_VERSION_CONFLICT");
 
         // Hard from Review produces review interval >= 1 day (not 15m short step)

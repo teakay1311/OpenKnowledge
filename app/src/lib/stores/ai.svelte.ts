@@ -12,16 +12,20 @@ function createAiStore() {
   let models = $state<ModelRowSnapshot[]>([]);
   let loading = $state(false);
   let activeDownload = $state<ModelDownloadProgress | null>(null);
+  let refreshSeq = 0;
 
   async function refresh(): Promise<void> {
     if (!isTauriRuntime()) return;
+    const seq = ++refreshSeq;
     loading = true;
     try {
-      models = await ipcCommands.getModelCatalog();
+      const catalog = await ipcCommands.getModelCatalog();
+      if (seq !== refreshSeq) return;
+      models = catalog;
     } catch {
       // non-fatal
     } finally {
-      loading = false;
+      if (seq === refreshSeq) loading = false;
     }
   }
 

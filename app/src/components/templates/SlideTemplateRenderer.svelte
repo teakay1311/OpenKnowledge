@@ -10,7 +10,31 @@
   }
 
   let { payload, compact = false, onOpenSource }: Props = $props();
+
+  type MdSegment = { text: string; kind: 'text' | 'bold' | 'italic' | 'code' };
+
+  function parseInlineMd(input: string | null | undefined): MdSegment[] {
+    const safe = typeof input === 'string' ? input : input == null ? '' : String(input);
+    const out: MdSegment[] = [];
+    const re = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+    let last = 0;
+    for (const m of safe.matchAll(re)) {
+      const idx = m.index ?? 0;
+      if (idx > last) out.push({ text: safe.slice(last, idx), kind: 'text' });
+      const tok = m[0];
+      if (tok.startsWith('**')) out.push({ text: tok.slice(2, -2), kind: 'bold' });
+      else if (tok.startsWith('*')) out.push({ text: tok.slice(1, -1), kind: 'italic' });
+      else out.push({ text: tok.slice(1, -1), kind: 'code' });
+      last = idx + tok.length;
+    }
+    if (last < safe.length) out.push({ text: safe.slice(last), kind: 'text' });
+    return out.length > 0 ? out : [{ text: safe, kind: 'text' }];
+  }
 </script>
+
+{#snippet mdText(raw: string | null | undefined)}
+  {#each parseInlineMd(raw) as seg}{#if seg.kind === 'bold'}<strong>{seg.text}</strong>{:else if seg.kind === 'italic'}<em>{seg.text}</em>{:else if seg.kind === 'code'}<code class="st-inline-code">{seg.text}</code>{:else}{seg.text}{/if}{/each}
+{/snippet}
 
 <LearningCanvas {compact} templateId={payload.templateId}>
   <span class="r-eyebrow">{payload.eyebrow}</span>
@@ -18,36 +42,36 @@
 
   {#if payload.templateId === 'S-T01'}
     {#if payload.intro}
-      <p class="r-body st-muted">{payload.intro}</p>
+      <p class="r-body st-muted">{@render mdText(payload.intro)}</p>
     {/if}
     <div class="st-warm-box">
       <div class="st-box-label">MỤC TIÊU BÀI HỌC</div>
       <ul class="st-obj-list">
-        {#each payload.objectives as obj (obj)}
+        {#each payload.objectives as obj, idx (idx)}
           <li class="st-obj-item">
             <span class="st-obj-check"><Icon name="check" size={14} /></span>
-            <span class="r-answer">{obj}</span>
+            <span class="r-answer">{@render mdText(obj)}</span>
           </li>
         {/each}
       </ul>
     </div>
     {#if payload.scope}
-      <p class="r-source">{payload.scope}</p>
+      <p class="r-source">{@render mdText(payload.scope)}</p>
     {/if}
   {:else if payload.templateId === 'S-T02'}
     <div class="st-def-box">
-      <p class="r-body st-def-text">{payload.definition}</p>
+      <p class="r-body st-def-text">{@render mdText(payload.definition)}</p>
     </div>
-    <p class="r-body">{payload.explanation}</p>
+    <p class="r-body">{@render mdText(payload.explanation)}</p>
     {#if payload.example}
       <div class="st-warm-box">
         <div class="st-box-label">VÍ DỤ</div>
-        <p class="r-answer">{payload.example}</p>
+        <p class="r-answer">{@render mdText(payload.example)}</p>
       </div>
     {/if}
   {:else if payload.templateId === 'S-T03'}
     {#if payload.intro}
-      <p class="r-body st-muted">{payload.intro}</p>
+      <p class="r-body st-muted">{@render mdText(payload.intro)}</p>
     {/if}
     <ol class="st-num-list">
       {#each payload.items as item, idx (item.id)}
@@ -57,7 +81,7 @@
             {#if item.heading}
               <div class="st-num-heading">{item.heading}</div>
             {/if}
-            <p class="st-num-text">{item.text}</p>
+            <p class="st-num-text">{@render mdText(item.text)}</p>
           </div>
         </li>
       {/each}
@@ -65,25 +89,26 @@
     {#if payload.example}
       <div class="st-warm-box">
         <div class="st-box-label">VÍ DỤ THỰC TẾ</div>
-        <p class="r-answer">{payload.example}</p>
+        <p class="r-answer">{@render mdText(payload.example)}</p>
       </div>
     {/if}
   {:else if payload.templateId === 'S-T04'}
     <div class="st-compare-grid" class:st-compare-grid--stack={compact}>
-      {#each payload.blocks as blk (blk.title)}
+      {#each payload.blocks as blk, idx (idx)}
         <div class="st-compare-card" class:st-compare-card--warm={blk.highlight}>
           <h3 class="st-compare-title">{blk.title}</h3>
-          <p class="r-answer">{blk.body}</p>
+          <p class="r-answer">{@render mdText(blk.body)}</p>
         </div>
       {/each}
     </div>
     {#if payload.criteria && payload.criteria.length > 0}
-      <div class="st-table-wrap">
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div class="st-table-wrap" role="region" aria-label="Bảng so sánh" tabindex="0">
         <table class="st-table">
           <thead>
             <tr>
               <th>Tiêu chí</th>
-              {#each payload.labels as label (label)}
+              {#each payload.labels as label, idx (idx)}
                 <th>{label}</th>
               {/each}
             </tr>
@@ -93,7 +118,7 @@
               <tr>
                 <td class="st-td-bold">{row.label}</td>
                 {#each row.values as val, i (i)}
-                  <td>{val}</td>
+                  <td>{@render mdText(val)}</td>
                 {/each}
               </tr>
             {/each}
@@ -102,18 +127,18 @@
       </div>
     {/if}
     {#if payload.takeaway}
-      <p class="r-answer st-muted">{payload.takeaway}</p>
+      <p class="r-answer st-muted">{@render mdText(payload.takeaway)}</p>
     {/if}
   {:else if payload.templateId === 'S-T05'}
     {#if payload.intro}
-      <p class="r-body st-muted">{payload.intro}</p>
+      <p class="r-body st-muted">{@render mdText(payload.intro)}</p>
     {/if}
     <div class="st-process" class:st-process--vertical={compact}>
       {#each payload.steps as step, idx (step.id)}
         <div class="st-step-card">
           <span class="st-num-badge">{idx + 1}</span>
           <h3 class="st-step-title">{step.title}</h3>
-          <p class="st-num-text">{step.text}</p>
+          <p class="st-num-text">{@render mdText(step.text)}</p>
         </div>
         {#if idx < payload.steps.length - 1}
           <span class="st-step-arrow" aria-hidden="true">
@@ -124,7 +149,7 @@
     </div>
     {#if payload.note}
       <div class="st-warm-box">
-        <p class="r-answer">{payload.note}</p>
+        <p class="r-answer">{@render mdText(payload.note)}</p>
       </div>
     {/if}
   {:else if payload.templateId === 'S-T06'}
@@ -132,7 +157,7 @@
       <table class="st-table">
         <thead>
           <tr>
-            {#each payload.columns as col (col)}
+            {#each payload.columns as col, idx (idx)}
               <th>{col}</th>
             {/each}
           </tr>
@@ -141,7 +166,7 @@
           {#each payload.rows as row, rIdx (rIdx)}
             <tr>
               {#each row as cell, cIdx (cIdx)}
-                <td class:st-td-bold={cIdx === 0}>{cell}</td>
+                <td class:st-td-bold={cIdx === 0}>{@render mdText(cell)}</td>
               {/each}
             </tr>
           {/each}
@@ -149,21 +174,21 @@
       </table>
     </div>
     {#if payload.caption}
-      <p class="r-source">{payload.caption}</p>
+      <p class="r-source">{@render mdText(payload.caption)}</p>
     {/if}
   {:else if payload.templateId === 'S-T07'}
     <div class="st-example-block">
       <div class="st-box-label">TÌNH HUỐNG</div>
-      <p class="r-body">{payload.situation}</p>
+      <p class="r-body">{@render mdText(payload.situation)}</p>
     </div>
     <div class="st-warm-box">
       <div class="st-box-label">CÁCH ÁP DỤNG</div>
-      <p class="r-body">{payload.application}</p>
+      <p class="r-body">{@render mdText(payload.application)}</p>
     </div>
     {#if payload.result}
       <div class="st-result-box">
         <div class="st-box-label st-box-label--success">KẾT QUẢ</div>
-        <p class="r-answer">{payload.result}</p>
+        <p class="r-answer">{@render mdText(payload.result)}</p>
       </div>
     {/if}
   {:else if payload.templateId === 'S-T08'}
@@ -172,7 +197,7 @@
         <li class="st-summary-row">
           <span class="st-summary-icon"><Icon name="check" size={16} /></span>
           <div class="st-summary-text">
-            <p class="r-answer">{pt.text}</p>
+            <p class="r-answer">{@render mdText(pt.text)}</p>
             {#if pt.lessonRef}
               <span class="r-source">{pt.lessonRef}</span>
             {/if}
@@ -182,7 +207,7 @@
     </ul>
     {#if payload.applicationNote}
       <div class="st-warm-box">
-        <p class="r-answer">{payload.applicationNote}</p>
+        <p class="r-answer">{@render mdText(payload.applicationNote)}</p>
       </div>
     {/if}
   {/if}

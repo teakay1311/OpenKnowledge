@@ -4,10 +4,11 @@
   import StateView from '../common/StateView.svelte';
   import SidePanel from '../primitives/SidePanel.svelte';
 
-  export type QaNavCellStatus = 'correct' | 'wrong' | 'current' | 'skipped' | 'todo';
+  export type QaNavCellStatus = 'correct' | 'wrong' | 'current' | 'skipped' | 'todo' | 'partial' | 'assisted';
 
   interface Props {
     questions: QaItem[];
+    busy?: boolean;
     chapterLabel?: string;
     currentIndex?: number;
     totalCount?: number;
@@ -19,14 +20,14 @@
     selectedOptionId?: string | null;
     selectedBoolean?: boolean | null;
     freeText?: string;
-    clozeAnswer?: string;
+    clozeAnswers?: Record<string, string>;
     selfRating?: 'correct' | 'partial' | 'wrong' | null;
     onSelectOption?: (id: string) => void;
     onSelectBoolean?: (val: boolean) => void;
     onFreeTextChange?: (val: string) => void;
-    onClozeChange?: (val: string) => void;
-    onCheck?: () => void;
-    onSelfRate?: (level: 'correct' | 'partial' | 'wrong') => void;
+    onClozeChange?: (blankId: string, val: string) => void;
+    onCheck?: () => void | Promise<void>;
+    onSelfRate?: (level: 'correct' | 'partial' | 'wrong') => void | Promise<void>;
     onPrev?: () => void;
     onSkip?: () => void;
     onNext?: () => void;
@@ -38,6 +39,7 @@
 
   let {
     questions,
+    busy = false,
     chapterLabel = 'Chương 1',
     currentIndex = 2,
     totalCount = 10,
@@ -46,10 +48,10 @@
     compact = false,
     navOpen = false,
     navStatuses: propNavStatuses,
-    selectedOptionId = 'a',
+    selectedOptionId = null,
     selectedBoolean = null,
     freeText = '',
-    clozeAnswer = '',
+    clozeAnswers = {},
     selfRating = null,
     onSelectOption,
     onSelectBoolean,
@@ -85,6 +87,8 @@
   function statusSymbol(status: QaNavCellStatus): string {
     if (status === 'correct') return '✓';
     if (status === 'wrong') return '×';
+    if (status === 'partial') return '◐';
+    if (status === 'assisted') return '◇';
     if (status === 'current') return '●';
     if (status === 'skipped') return '−';
     return '○';
@@ -101,6 +105,7 @@
       onPrimary={onBackToRoadmap}
     />
   {:else}
+    <fieldset class="qa-session__fields" disabled={busy}>
     <header class="qa-session__head">
       <h1 class="t-section-title">Q&amp;A · {chapterLabel}</h1>
       <button
@@ -120,7 +125,7 @@
         {selectedOptionId}
         {selectedBoolean}
         {freeText}
-        {clozeAnswer}
+        {clozeAnswers}
         {selfRating}
         {onSelectOption}
         {onSelectBoolean}
@@ -134,6 +139,7 @@
         {onOpenSource}
       />
     {/if}
+    </fieldset>
   {/if}
 </div>
 
@@ -144,7 +150,9 @@
         {#each navStatuses as st, idx}
           <button
             type="button"
+            disabled={busy}
             class="qa-nav__cell qa-nav__cell--{st}"
+            aria-label={`Câu ${idx + 1}: ${{correct:"Đúng",wrong:"Sai",current:"Đang xem",skipped:"Bỏ qua",todo:"Chưa làm",partial:"Một phần",assisted:"Có trợ giúp"}[st]}`}
             onclick={() => {
               onJumpTo?.(idx);
               onToggleNav?.(false);
@@ -158,13 +166,14 @@
 
       <div class="qa-nav__legend t-caption t-text-muted">
         <div>✓ Đúng · × Sai · ● Đang làm</div>
-        <div>− Bỏ qua · ○ Chưa làm</div>
+        <div>− Bỏ qua · ○ Chưa làm · ◐ Một phần · ◇ Có trợ giúp</div>
       </div>
     </div>
   </SidePanel>
 {/if}
 
 <style>
+  .qa-session__fields { border: 0; padding: 0; margin: 0; min-width: 0; }
   .qa-session {
     width: 100%;
     max-width: var(--learning-qa-max);

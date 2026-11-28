@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+  import { untrack } from 'svelte';
   import SidePanel from '../primitives/SidePanel.svelte';
   import Button from '../primitives/Button.svelte';
   import Select from '../primitives/Select.svelte';
@@ -18,11 +22,26 @@
   let reasonFilter = $state('all');
   let selectedIds = $state<string[]>([]);
   let comparingId = $state<string | null>(null);
+  let initialized = false;
 
   $effect(() => {
-    selectedIds = issues.filter((i) => i.selected).map((i) => i.id);
-    const firstProp = issues.find((i) => i.kind === 'proposal');
-    comparingId = firstProp ? firstProp.id : null;
+    const validIds = new Set(issues.map((i) => i.id));
+    if (!initialized) {
+      initialized = true;
+      selectedIds = issues.filter((i) => i.selected).map((i) => i.id);
+    } else {
+      const visibleIds = new Set(filtered.map((i) => i.id));
+      const current = untrack(() => selectedIds);
+      const pruned = current.filter((id) => visibleIds.has(id));
+      if (pruned.length !== current.length) {
+        selectedIds = pruned;
+      }
+    }
+    const curComparing = untrack(() => comparingId);
+    if (!curComparing || !validIds.has(curComparing)) {
+      const firstProp = issues.find((i) => i.kind === 'proposal');
+      comparingId = firstProp ? firstProp.id : null;
+    }
   });
 
   const filtered = $derived(
@@ -46,8 +65,8 @@
 
 <!-- §A.3: UI-015 logic width 520px -->
 <SidePanel
-  title="Phần cần kiểm tra"
-  subtitle="{issues.length} mục cần kiểm tra · {issues.filter((i) => i.kind === 'proposal').length} đề xuất cập nhật"
+  title={t("Phần cần kiểm tra")}
+  subtitle="{issues.length} {t("mục cần kiểm tra ·")} {issues.filter((i) => i.kind === 'proposal').length} {t("đề xuất cập nhật")}"
   width={520}
   uiId="UI-015"
   {onClose}
@@ -57,20 +76,22 @@
       bind:value={typeFilter}
       compact
       options={[
-        { value: 'all', label: 'Tất cả loại' },
-        { value: 'lesson', label: 'Bài học' },
+        { value: 'all', label: t("Tất cả loại") },
+        { value: 'lesson', label: t("Bài học") },
         { value: 'qa', label: 'Q&A' },
         { value: 'flashcard', label: 'Flashcard' },
-        { value: 'proposal', label: 'Đề xuất cập nhật' },
+        { value: 'game', label: 'Mini Game' },
+        { value: 'source', label: t("Tài liệu nguồn") },
+        { value: 'proposal', label: t("Đề xuất cập nhật") },
       ]}
     />
     <Select
       bind:value={reasonFilter}
       compact
       options={[
-        { value: 'all', label: 'Tất cả lý do' },
-        { value: 'ocr', label: 'Trích xuất / OCR' },
-        { value: 'conflict', label: 'Mâu thuẫn nguồn' },
+        { value: 'all', label: t("Tất cả lý do") },
+        { value: 'ocr', label: t("Trích xuất / OCR") },
+        { value: 'conflict', label: t("Mâu thuẫn nguồn") },
       ]}
     />
   </div>
@@ -80,7 +101,7 @@
       <div class="rv-row">
         <Checkbox
           checked={selectedIds.includes(issue.id)}
-          ariaLabel="Chọn {issue.title}"
+          ariaLabel="{t("Chọn")} {issue.title}"
           onchange={() => toggleSelect(issue.id)}
         />
         <div class="rv-row__body">
@@ -95,7 +116,7 @@
             entityId={issue.id}
             onclick={() => (comparingId = comparingId === issue.id ? null : issue.id)}
           >
-            So sánh
+            {t("So sánh")}
           </Button>
         {:else}
           <Button
@@ -105,36 +126,36 @@
             entityId={issue.id}
             onclick={() => onOpenEditor(issue)}
           >
-            Mở
+            {t("Mở")}
           </Button>
         {/if}
       </div>
     {/each}
   </div>
 
-  {#if comparingItem && comparingItem.oldText && comparingItem.newText}
+  {#if comparingItem && (comparingItem.oldText || comparingItem.newText)}
     <div class="rv-diff">
-      <div class="rv-diff__head">So sánh đề xuất ({comparingItem.sourceLabel})</div>
+      <div class="rv-diff__head">{t("So sánh đề xuất (")}{comparingItem.sourceLabel || t("Tài liệu nguồn")})</div>
       <div class="rv-diff__box rv-diff__box--old">
-        <span class="t-caption">Bản hiện hành</span>
-        <p>{comparingItem.oldText}</p>
+        <span class="t-caption">{t("Bản hiện hành")}</span>
+        <p>{comparingItem.oldText || t("(Trống)")}</p>
       </div>
       <div class="rv-diff__box rv-diff__box--new">
-        <span class="t-caption">Đề xuất mới</span>
-        <p>{comparingItem.newText}</p>
+        <span class="t-caption">{t("Đề xuất mới")}</span>
+        <p>{comparingItem.newText || t("(Trống)")}</p>
       </div>
     </div>
   {/if}
 
   {#snippet footer()}
-    <Button variant="secondary" actionId="UI-015.later" onclick={onClose}>Để sau</Button>
+    <Button variant="secondary" actionId="UI-015.later" onclick={onClose}>{t("Để sau")}</Button>
     <Button
       variant="primary"
       disabled={selectedIds.length === 0}
       actionId="UI-015.apply"
       onclick={() => onApplySelected(selectedIds)}
     >
-      Áp dụng mục hợp lệ
+      {t("Áp dụng mục hợp lệ")}
     </Button>
   {/snippet}
 </SidePanel>

@@ -1,3 +1,36 @@
+<script lang="ts" module>
+  const openBackdrops: HTMLElement[] = [];
+  const inertElements = new Set<HTMLElement>();
+
+  function syncBackgroundInert() {
+    if (typeof document === 'undefined') return;
+    for (const el of inertElements) {
+      el.inert = false;
+    }
+    inertElements.clear();
+
+    const activeBackdrop = openBackdrops[openBackdrops.length - 1];
+    if (!activeBackdrop) return;
+
+    let current: HTMLElement | null = activeBackdrop;
+    while (current && current !== document.body) {
+      const parent: HTMLElement | null = current.parentElement;
+      if (!parent) break;
+      for (const sibling of parent.children) {
+        if (
+          sibling instanceof HTMLElement &&
+          sibling !== current &&
+          !sibling.classList.contains('k-toast-host')
+        ) {
+          sibling.inert = true;
+          inertElements.add(sibling);
+        }
+      }
+      current = parent;
+    }
+  }
+</script>
+
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
   import IconButton from './IconButton.svelte';
@@ -24,6 +57,7 @@
     footer,
   }: Props = $props();
 
+  let backdropEl: HTMLDivElement | undefined = $state();
   let dialogEl: HTMLDivElement | undefined = $state();
 
   function handleKeydown(e: KeyboardEvent) {
@@ -40,7 +74,7 @@
       if (focusables.length === 0) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogEl)) {
         e.preventDefault();
         last.focus();
       } else if (!e.shiftKey && document.activeElement === last) {
@@ -51,16 +85,38 @@
   }
 
   onMount(() => {
-    if (!inlinePreview) {
-      const firstInput = dialogEl?.querySelector<HTMLElement>(
-        'input:not([disabled]), textarea:not([disabled])',
-      );
-      if (firstInput) {
-        firstInput.focus();
-      } else {
-        dialogEl?.focus();
-      }
+    if (inlinePreview) return;
+    const onWindowEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || openBackdrops[openBackdrops.length - 1] !== backdropEl) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (!closeDisabled) onClose();
+    };
+    window.addEventListener('keydown', onWindowEscape, true);
+    const previousFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (backdropEl) {
+      openBackdrops.push(backdropEl);
+      syncBackgroundInert();
     }
+    const firstInput = dialogEl?.querySelector<HTMLElement>(
+      'input:not([disabled]), textarea:not([disabled])',
+    );
+    if (firstInput) {
+      firstInput.focus();
+    } else {
+      dialogEl?.focus();
+    }
+    return () => {
+      window.removeEventListener('keydown', onWindowEscape, true);
+      if (backdropEl) {
+        const idx = openBackdrops.lastIndexOf(backdropEl);
+        if (idx >= 0) openBackdrops.splice(idx, 1);
+        syncBackgroundInert();
+      }
+      if (previousFocused?.isConnected) {
+        previousFocused.focus();
+      }
+    };
   });
 </script>
 
@@ -96,6 +152,7 @@
   </div>
 {:else}
   <div
+    bind:this={backdropEl}
     class="k-dialog-backdrop"
     role="presentation"
     onmousedown={(e) => {
@@ -110,6 +167,7 @@
       aria-label={title}
       tabindex="-1"
       data-pop-id={popId}
+      data-close-disabled={closeDisabled}
       style="width: min({width}px, calc(100vw - 32px))"
       onkeydown={handleKeydown}
     >
@@ -198,7 +256,7 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: 8px;
     min-height: 48px;
     padding: 10px 20px 12px;

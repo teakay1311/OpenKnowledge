@@ -3,6 +3,7 @@
   import Button from '../primitives/Button.svelte';
   import Select from '../primitives/Select.svelte';
   import Icon from '../primitives/Icon.svelte';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import type { FolderItem, TopicItem } from '../../lib/types/domain';
 
   export interface PendingImportFile {
@@ -20,9 +21,11 @@
     defaultFolderId?: string;
     inlinePreview?: boolean;
     onAddFiles: () => void;
+    onRemoveFile?: (fileId: string) => void;
     onOpenAiSettings: () => void;
-    onSubmit: (files: PendingImportFile[], target: string, folderId: string) => void;
+    onSubmit: (files: PendingImportFile[], target: string, folderId: string) => void | Promise<void>;
     onClose: () => void;
+    onBusyChange?: (busy: boolean) => void;
   }
 
   let {
@@ -37,54 +40,84 @@
     defaultFolderId = 'folder-unclassified',
     inlinePreview = false,
     onAddFiles,
+    onRemoveFile,
     onOpenAiSettings,
     onSubmit,
     onClose,
+    onBusyChange,
   }: Props = $props();
 
   let files = $state<PendingImportFile[]>([]);
   let targetMode = $state('auto');
   let folderId = $state('folder-unclassified');
+  let submitting = $state(false);
+  let initializedDefaults = false;
+  $effect(() => { onBusyChange?.(submitting); });
 
   $effect(() => {
     files = [...initialFiles];
-    targetMode = defaultTarget;
-    folderId = defaultFolderId || folders[0]?.id || 'folder-unclassified';
+  });
+
+  $effect(() => {
+    const dt = defaultTarget;
+    const df = defaultFolderId || folders[0]?.id || 'folder-unclassified';
+    if (!initializedDefaults) {
+      initializedDefaults = true;
+      targetMode = dt;
+      folderId = df;
+    } else if (folders.length > 0 && !folders.some((f) => f.id === folderId)) {
+      folderId = df;
+    }
   });
 
   const validCount = $derived(files.filter((f) => !f.error).length);
+  const hasJsonFile = $derived(files.some((f) => !f.error && f.name.toLowerCase().endsWith('.json')));
+
+  $effect(() => {
+    if (hasJsonFile && targetMode !== 'auto') {
+      targetMode = 'auto';
+    }
+  });
+
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
 
   const targetOptions = $derived.by(() => {
-    const opts = [{ value: 'auto', label: 'Tự tạo chủ đề từ tài liệu' }];
+    const opts = [{ value: 'auto', label: isEn ? 'Auto-create topic from documents' : 'Tự tạo chủ đề từ tài liệu' }];
+    if (hasJsonFile) {
+      return opts;
+    }
     if (topics) {
       for (const t of topics) {
-        opts.push({ value: `existing:${t.id}`, label: `Thêm vào chủ đề: ${t.title}` });
+        opts.push({ value: `existing:${t.id}`, label: isEn ? `Add to topic: ${t.title}` : `Thêm vào chủ đề: ${t.title}` });
       }
     } else {
-      opts.push({ value: 'existing:topic-ai-prompt', label: 'Thêm vào chủ đề: AI & Prompt' });
+      opts.push({ value: 'existing:topic-ai-prompt', label: isEn ? 'Add to topic: AI & Prompt' : 'Thêm vào chủ đề: AI & Prompt' });
     }
-    opts.push({ value: 'group', label: 'Gom nhóm thành một chủ đề mới' });
+    opts.push({ value: 'group', label: isEn ? 'Group into one new topic' : 'Gom nhóm thành một chủ đề mới' });
     return opts;
   });
 
   const folderOptions = $derived(folders.map((f) => ({ value: f.id, label: f.name })));
 
   function removeFile(id: string) {
+    if (submitting) return;
     files = files.filter((f) => f.id !== id);
+    onRemoveFile?.(id);
   }
 </script>
 
 <ModalDialog
-  title="Nhập tài liệu"
+  closeDisabled={submitting}
+  title={isEn ? 'Import documents' : 'Nhập tài liệu'}
   width={560}
   popId="POP-02"
   {inlinePreview}
   onClose={onClose}
 >
   <div class="imp-list-head" data-ui-id="UI-003">
-    <span class="imp-count">{files.length} tài liệu đã chọn</span>
-    <button type="button" class="imp-add-link" data-action-id="IMP-01" onclick={onAddFiles}>
-      + Thêm tài liệu
+    <span class="imp-count">{isEn ? `${files.length} files selected` : `${files.length} tài liệu đã chọn`}</span>
+    <button type="button" class="imp-add-link" data-action-id="IMP-01" disabled={submitting} onclick={onAddFiles}>
+      {isEn ? '+ Add documents' : '+ Thêm tài liệu'}
     </button>
   </div>
 
@@ -97,6 +130,7 @@
         <button
           type="button"
           class="imp-file-row__rm"
+          disabled={submitting}
           aria-label="Bỏ {file.name}"
           data-action-id="IMP-02"
           data-entity-id={file.id}
@@ -112,15 +146,18 @@
   </div>
 
   <Select
-    label="Đích nhập"
+    label={isEn ? 'Destination' : 'Đích nhập'}
     bind:value={targetMode}
     options={targetOptions}
     actionId="IMP-03"
   />
+  {#if hasJsonFile}
+    <p class="imp-policy__text">{isEn ? 'JSON packages only create new topics using the package structure in the selected folder.' : 'Gói JSON chỉ hỗ trợ tạo chủ đề mới theo cấu trúc gói trong thư mục đã chọn.'}</p>
+  {/if}
 
   {#if !targetMode.startsWith('existing:')}
     <Select
-      label="Thư mục"
+      label={isEn ? 'Folder' : 'Thư mục'}
       bind:value={folderId}
       options={folderOptions}
       actionId="IMP-04"
@@ -128,21 +165,29 @@
   {/if}
 
   <div class="imp-policy">
-    <p class="imp-policy__text">Xử lý: Tự động · AI cục bộ nếu đã cho phép</p>
-    <button type="button" class="imp-policy__link" data-action-id="IMP-05" onclick={onOpenAiSettings}>
-      AI Offline
+    <p class="imp-policy__text">{isEn ? 'Processing: Automatic · Local AI if enabled' : 'Xử lý: Tự động · AI cục bộ nếu đã cho phép'}</p>
+    <button type="button" class="imp-policy__link" data-action-id="IMP-05" disabled={submitting} onclick={() => { if (!submitting) onOpenAiSettings(); }}>
+      {isEn ? 'Offline AI' : 'AI Offline'}
     </button>
   </div>
 
   {#snippet footer()}
-    <Button variant="secondary" actionId="IMP-07" onclick={onClose}>Hủy</Button>
+    <Button variant="secondary" disabled={submitting} actionId="IMP-07" onclick={onClose}>{isEn ? 'Cancel' : 'Hủy'}</Button>
     <Button
       variant="primary"
-      disabled={validCount === 0}
+      disabled={validCount === 0 || submitting}
       actionId="IMP-06"
-      onclick={() => onSubmit(files, targetMode, folderId)}
+      onclick={async () => {
+        if (validCount === 0 || submitting) return;
+        submitting = true;
+        try {
+          await onSubmit(files, targetMode, folderId);
+        } finally {
+          submitting = false;
+        }
+      }}
     >
-      Nhập tài liệu
+      {isEn ? 'Import documents' : 'Nhập tài liệu'}
     </Button>
   {/snippet}
 </ModalDialog>

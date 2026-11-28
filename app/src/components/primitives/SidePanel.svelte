@@ -16,8 +16,10 @@
 
   onMount(() => {
     const handleKeydown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        if (document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
+        e.stopImmediatePropagation();
         onClose();
       }
     };

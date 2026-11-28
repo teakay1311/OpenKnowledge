@@ -45,32 +45,63 @@ function getContext(): AudioContext | null {
     window.AudioContext ??
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctor) return null;
-  if (!audioCtx) {
-    audioCtx = new Ctor();
+  try {
+    if (!audioCtx || audioCtx.state === 'closed') {
+      audioCtx = new Ctor();
+    }
+    return audioCtx;
+  } catch {
+    audioCtx = null;
+    return null;
   }
-  if (audioCtx.state === 'suspended') {
-    void audioCtx.resume().catch(() => {});
+}
+
+function scheduleNotes(ctx: AudioContext, notes: Array<{ freq: number; delay: number; dur: number }>, gainScalar: number): void {
+  try {
+    const base = ctx.currentTime;
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, base + n.delay);
+      gain.gain.setValueAtTime(0.0001, base + n.delay);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.001, gainScalar * 0.14), base + n.delay + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, base + n.delay + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          gain.disconnect();
+        } catch {
+          // ignore disconnect cleanup errors
+        }
+      };
+      osc.start(base + n.delay);
+      osc.stop(base + n.delay + n.dur + 0.02);
+    }
+  } catch {
+    // WebAudio hardware/context errors must never break UI callers (M-29)
   }
-  return audioCtx;
 }
 
 function playNotes(notes: Array<{ freq: number; delay: number; dur: number }>, gainScalar: number): void {
   const ctx = getContext();
   if (!ctx) return;
-  const base = ctx.currentTime;
-  for (const n of notes) {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(n.freq, base + n.delay);
-    gain.gain.setValueAtTime(0.0001, base + n.delay);
-    gain.gain.exponentialRampToValueAtTime(Math.max(0.001, gainScalar * 0.14), base + n.delay + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, base + n.delay + n.dur);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(base + n.delay);
-    osc.stop(base + n.delay + n.dur + 0.02);
+  if (ctx.state === 'suspended') {
+    const requestedAt = Date.now();
+    void ctx
+      .resume()
+      .then(() => {
+        // Only play if resume succeeded promptly so stale background sounds never burst on a later click (M-29)
+        if (ctx.state === 'running' && Date.now() - requestedAt < 500) {
+          scheduleNotes(ctx, notes, gainScalar);
+        }
+      })
+      .catch(() => {});
+    return;
   }
+  scheduleNotes(ctx, notes, gainScalar);
 }
 
 export function playSoundCue(cue: SoundCue): boolean {

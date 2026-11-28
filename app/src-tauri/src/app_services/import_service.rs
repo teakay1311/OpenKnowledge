@@ -2,12 +2,12 @@ use crate::app_services::bootstrap::AppBootstrap;
 use crate::domain::knowledge_engine::{synthesize_rule_first, SynthesizedPracticeItem, SynthesizedTopic};
 use crate::domain::types::{
     canonical_json_sha256, normalize_entity_name, normalize_search_key, DomainError, EventEnvelope,
-    Id, SYSTEM_UNCLASSIFIED_FOLDER_ID,
+    Id, TemplatePayload, SYSTEM_UNCLASSIFIED_FOLDER_ID,
 };
 use crate::domain::validator::compute_semantic_hash;
 use crate::infra::ai::manifest::find_model_manifest;
 use crate::infra::ai::runtime::{AiIntent, LocalAiRuntime};
-use crate::infra::db::WriteContext;
+use crate::infra::db::{cloze_index_title, WriteContext};
 use crate::infra::extractors::json_pkg::{parse_knowledge_package_file, remap_package_ids};
 use crate::infra::extractors::{extract_file, DocumentFormat};
 use rusqlite::{params, OptionalExtension};
@@ -71,7 +71,9 @@ pub struct ImportService {
     boot: Arc<AppBootstrap>,
     ai_runtime: Option<Arc<LocalAiRuntime>>,
     handles: Mutex<HashMap<Id, StagedFileHandle>>,
+    handle_order: Mutex<std::collections::VecDeque<Id>>,
     cancelled_jobs: Mutex<std::collections::HashSet<Id>>,
+    active_cancel_flags: Mutex<HashMap<Id, Arc<std::sync::atomic::AtomicI32>>>,
     /// Ephemeral RAM-only PDF passwords keyed by job_id; cleared immediately after 1 attempt (Spec B §7.1)
     ephemeral_passwords: Mutex<HashMap<Id, String>>,
     worker_lock: Mutex<()>,
@@ -87,7 +89,9 @@ impl ImportService {
             boot,
             ai_runtime,
             handles: Mutex::new(HashMap::new()),
+            handle_order: Mutex::new(std::collections::VecDeque::new()),
             cancelled_jobs: Mutex::new(std::collections::HashSet::new()),
+            active_cancel_flags: Mutex::new(HashMap::new()),
             ephemeral_passwords: Mutex::new(HashMap::new()),
             worker_lock: Mutex::new(()),
         }
@@ -96,39 +100,79 @@ impl ImportService {
     /// Register OS-picked / dropped external file paths into opaque handle IDs (Spec B §7.1).
     pub fn register_native_paths(&self, paths: &[PathBuf]) -> Vec<StagedFileHandle> {
         let mut results = Vec::new();
-        let mut map = self.handles.lock().unwrap();
+        let Ok(mut map) = self.handles.lock() else {
+            return results;
+        };
+        let Ok(mut order) = self.handle_order.lock() else {
+            return results;
+        };
+        let mut batch_ids: std::collections::HashSet<Id> = std::collections::HashSet::new();
         for p in paths {
-            // Dedup repeated identical path handle
-            if let Some(existing) = map.values().find(|h| &h.path == p) {
-                results.push(existing.clone());
-                continue;
-            }
+            // Re-probe existing path so fixed/updated files never stay stuck with stale error metadata (M-16)
+            let existing_id = map
+                .iter()
+                .find(|(_, h)| &h.path == p)
+                .map(|(id, _)| id.clone());
             let display_name = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Tài liệu")
                 .to_string();
-            let handle_id = Uuid::new_v4().to_string();
+            let handle_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
-            let (format_str, byte_len, error) = match fs::symlink_metadata(p) {
-                Ok(meta) if meta.is_file() => {
-                    let mut head = [0u8; 16];
-                    let n = File::open(p)
-                        .and_then(|mut f| f.read(&mut head))
-                        .unwrap_or(0);
-                    match DocumentFormat::detect(p, &head[..n]) {
-                        Ok(fmt) => (fmt.as_str().to_string(), meta.len(), None),
-                        Err(e) => ("unknown".to_string(), meta.len(), Some(e.message_key)),
-                    }
-                }
-                Ok(_) => (
+            let (format_str, byte_len, mut error) = if self
+                .boot
+                .ensure_outside_app_dirs(p, "Không thể nhập tệp nội bộ nằm trong thư mục dữ liệu ứng dụng.")
+                .is_err()
+            {
+                (
                     "unknown".to_string(),
                     0,
-                    Some("Chỉ hỗ trợ file thông thường, không nhập thư mục hoặc symlink.".into()),
-                ),
-                Err(e) => ("unknown".to_string(), 0, Some(e.to_string())),
+                    Some("Không thể nhập tệp nội bộ nằm trong thư mục dữ liệu ứng dụng.".into()),
+                )
+            } else {
+                match fs::symlink_metadata(p) {
+                    Ok(meta) if meta.is_file() => {
+                        let mut head = [0u8; 16];
+                        let n = File::open(p)
+                            .and_then(|mut f| f.read(&mut head))
+                            .unwrap_or(0);
+                        match DocumentFormat::detect(p, &head[..n]) {
+                            Ok(fmt) => (fmt.as_str().to_string(), meta.len(), None),
+                            Err(e) => ("unknown".to_string(), meta.len(), Some(e.message_key)),
+                        }
+                    }
+                    Ok(_) => (
+                        "unknown".to_string(),
+                        0,
+                        Some("Chỉ hỗ trợ file thông thường, không nhập thư mục hoặc symlink.".into()),
+                    ),
+                    Err(_) => ("unknown".to_string(), 0, Some("Không tìm thấy hoặc không đọc được tệp nguồn.".into())),
+                }
             };
 
+            let mut over_capacity = false;
+            if map.len() >= 256 && !map.contains_key(&handle_id) {
+                let mut evicted = false;
+                let len = order.len();
+                for _ in 0..len {
+                    if let Some(front) = order.pop_front() {
+                        if !batch_ids.contains(&front) && map.contains_key(&front) {
+                            map.remove(&front);
+                            evicted = true;
+                            break;
+                        } else if map.contains_key(&front) {
+                            order.push_back(front);
+                        }
+                    }
+                }
+                if !evicted {
+                    over_capacity = true;
+                    if error.is_none() {
+                        error = Some("Vượt quá giới hạn 256 tệp cho mỗi lượt nhập.".into());
+                    }
+                }
+            }
             let handle = StagedFileHandle {
                 handle_id: handle_id.clone(),
                 display_name,
@@ -137,7 +181,13 @@ impl ImportService {
                 byte_length: byte_len,
                 error,
             };
-            map.insert(handle_id, handle.clone());
+            if !over_capacity {
+                if !map.contains_key(&handle_id) {
+                    order.push_back(handle_id.clone());
+                }
+                batch_ids.insert(handle_id.clone());
+                map.insert(handle_id, handle.clone());
+            }
             results.push(handle);
         }
         results
@@ -148,6 +198,10 @@ impl ImportService {
             for id in handle_ids {
                 map.remove(id);
             }
+        }
+        if let Ok(mut order) = self.handle_order.lock() {
+            let rm: std::collections::HashSet<&Id> = handle_ids.iter().collect();
+            order.retain(|id| !rm.contains(id));
         }
     }
 
@@ -164,15 +218,18 @@ impl ImportService {
         let mut valid_handles = Vec::new();
         let mut rejected_rows = Vec::new();
         {
-            let map = self.handles.lock().unwrap();
+            let map = self
+                .handles
+                .lock()
+                .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "handle lock poisoned", true))?;
             for hid in &payload.handle_ids {
                 match map.get(hid) {
                     Some(h) if h.error.is_none() => valid_handles.push(h.clone()),
                     Some(h) => rejected_rows.push((
                         hid.clone(),
-                        h.error.clone().unwrap_or_else(|| "UNSUPPORTED_FORMAT".into()),
+                        h.error.clone().unwrap_or_else(|| "Định dạng không được hỗ trợ.".into()),
                     )),
-                    None => rejected_rows.push((hid.clone(), "SOURCE_NOT_FOUND".into())),
+                    None => rejected_rows.push((hid.clone(), "Không tìm thấy tệp nguồn.".into())),
                 }
             }
         }
@@ -180,27 +237,58 @@ impl ImportService {
         if valid_handles.is_empty() {
             return Err(DomainError::new(
                 "UNSUPPORTED_FORMAT",
-                "không có tệp hợp lệ để nhập",
+                "Không có tệp hợp lệ để nhập.",
                 false,
             ));
-        }
-
-        // Stage files outside DB write lock (Spec A §4: no long filesystem I/O inside SQLite write tx)
-        let mut staged_items = Vec::new();
-        {
-            let blobs = self.boot.blobs.read().unwrap();
-            for h in &valid_handles {
-                let staged = blobs.stage_external_file(&h.path)?;
-                staged_items.push((h.clone(), staged));
-            }
         }
 
         let target_mode = match payload.target_mode.as_str() {
             "existing" | "group" => payload.target_mode.clone(),
             _ => "separate".to_string(),
         };
+        if target_mode != "separate" && valid_handles.iter().any(|h| h.format == "json") {
+            return Err(DomainError::invalid_input(
+                "target_mode",
+                "Gói JSON chỉ hỗ trợ tạo chủ đề mới theo cấu trúc gói trong thư mục đã chọn.",
+            ));
+        }
 
-        let (_, res, events) = self.boot.db.with_write(
+        // Stage files outside DB write lock (Spec A §4). Isolate per-file staging errors into rejected_rows (DeepAI Lỗi 4).
+        let mut staged_items = Vec::new();
+        {
+            let blobs = self
+                .boot
+                .blobs
+                .read()
+                .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
+            for h in &valid_handles {
+                match blobs.stage_external_file(&h.path) {
+                    Ok(staged) => staged_items.push((h.clone(), staged)),
+                    Err(e) => {
+                        let vi_msg = match e.code.as_str() {
+                            "SOURCE_NOT_FOUND" => format!("Không tìm thấy tệp nguồn: {}", h.display_name),
+                            "PERMISSION_DENIED" => format!("Không có quyền đọc tệp: {}", h.display_name),
+                            "SOURCE_CHANGED_DURING_COPY" => {
+                                format!("Tệp {} bị thay đổi khi đang chuẩn bị nhập.", h.display_name)
+                            }
+                            _ => format!("Không thể chuẩn bị tệp {}: {}", h.display_name, e.message_key),
+                        };
+                        rejected_rows.push((h.handle_id.clone(), vi_msg));
+                    }
+                }
+            }
+        }
+
+        if staged_items.is_empty() {
+            return Err(DomainError::new(
+                "SOURCE_NOT_FOUND",
+                "Không có tệp hợp lệ nào có thể đọc để nhập.",
+                false,
+            ));
+        }
+
+        let staged_shas: Vec<String> = staged_items.iter().map(|(_, s)| s.sha256.clone()).collect();
+        let write_result = self.boot.db.with_write(
             request_id,
             generation,
             "start_import",
@@ -245,6 +333,8 @@ impl ImportService {
 
                 let now = WriteContext::now_ms();
                 let batch_id = Uuid::new_v4().to_string();
+                let db_target_folder = if target_mode == "existing" { None } else { Some(folder_id.as_str()) };
+                let db_target_topic = if target_mode == "existing" { payload.target_topic_id.as_deref() } else { None };
                 ctx.tx
                     .execute(
                         "INSERT INTO import_batches
@@ -254,8 +344,8 @@ impl ImportService {
                             &batch_id,
                             request_id,
                             &target_mode,
-                            &folder_id,
-                            &payload.target_topic_id,
+                            db_target_folder,
+                            db_target_topic,
                             &payload.group_title,
                             now
                         ],
@@ -266,8 +356,9 @@ impl ImportService {
                 for (h, staged) in &staged_items {
                     ctx.tx
                         .execute(
-                            "INSERT OR IGNORE INTO source_blobs (sha256, relative_path, byte_length, state, created_at)
-                             VALUES (?1, ?2, ?3, 'ready', ?4)",
+                            "INSERT INTO source_blobs (sha256, relative_path, byte_length, state, created_at)
+                             VALUES (?1, ?2, ?3, 'ready', ?4)
+                             ON CONFLICT(sha256) DO UPDATE SET state = 'ready'",
                             params![&staged.sha256, &staged.relative_path, staged.byte_length as i64, now],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
@@ -307,23 +398,119 @@ impl ImportService {
                     rejected_rows: rejected_rows.clone(),
                 })
             },
-        )?;
+        );
+
+        let (_, res, events) = match write_result {
+            Ok((meta, res, events)) => {
+                // On idempotent replay (`events.is_empty()`), release duplicate pins taken by this call
+                if events.is_empty() {
+                    if let Ok(blobs) = self.boot.blobs.read() {
+                        for sha in &staged_shas {
+                            blobs.release(sha);
+                        }
+                    }
+                }
+                (meta, res, events)
+            }
+            Err(err) => {
+                // Canonical lock order: writer_lock (via with_read) -> blobs.read() (R2-HIGH-01)
+                let handled = self
+                    .boot
+                    .db
+                    .with_read(None, |conn, _| {
+                        if let Ok(blobs) = self.boot.blobs.read() {
+                            for sha in &staged_shas {
+                                blobs.release(sha);
+                                let tracked = conn
+                                    .query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM source_blobs WHERE sha256 = ?1)",
+                                        [sha],
+                                        |r| r.get::<_, i64>(0),
+                                    )
+                                    .unwrap_or(1)
+                                    == 1;
+                                if !tracked {
+                                    let _ = blobs.gc_unpinned_orphan(sha);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                    .is_ok();
+                if !handled {
+                    if let Ok(blobs) = self.boot.blobs.read() {
+                        for sha in &staged_shas {
+                            blobs.release(sha);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         Ok((res, events))
     }
 
     /// Run the single heavy worker synchronously for one queued job (called by background worker thread or tests).
     pub fn process_job(&self, job_id: &str) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
-        let _guard = self.worker_lock.lock().unwrap();
+        let _guard = self
+            .worker_lock
+            .lock()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "import worker lock poisoned", true))?;
+        let started_gen = self.boot.db.with_read(None, |_, _| Ok(())).map(|(m, _)| m.generation_id).ok();
+        match self.process_job_inner(job_id, started_gen.as_deref()) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if matches!(err.code.as_str(), "ACTIVE_JOB_CONFLICT" | "DATABASE_GENERATION_CHANGED") {
+                    return Err(err);
+                }
+                if err.code == "JOB_CANCELLED" {
+                    if let Ok(term) = self.mark_job_terminal_with_gen(
+                        job_id,
+                        started_gen.as_deref(),
+                        "cancelled",
+                        None,
+                        Some("Đã hủy bởi người dùng"),
+                    ) {
+                        return Ok(term);
+                    }
+                }
+                if let Ok(term) = self.mark_job_terminal_with_gen(
+                    job_id,
+                    started_gen.as_deref(),
+                    "failed",
+                    Some(&err.code),
+                    Some(&err.message_key),
+                ) {
+                    return Ok(term);
+                }
+                self.release_job_blob_with_gen(job_id, started_gen.as_deref());
+                Err(err)
+            }
+        }
+    }
+
+    fn process_job_inner(
+        &self,
+        job_id: &str,
+        expected_gen: Option<&str>,
+    ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
+        // Consume ephemeral RAM-only PDF password immediately on entry so early returns/cancels never leak it (M-15)
+        let ephem_pw = self
+            .ephemeral_passwords
+            .lock()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "password lock poisoned", true))?
+            .remove(job_id);
+
         self.boot.require_ready_for_mutation()?;
 
         // Check cancellation before start
         if self.is_cancelled(job_id) {
-            return self.mark_job_terminal(job_id, "cancelled", None, None);
+            return self.mark_job_terminal_with_gen(job_id, expected_gen, "cancelled", None, None);
         }
 
         // Load job + batch metadata
-        let (meta, job_info) = self.boot.db.with_read(None, |conn, _| {
+        let (meta, job_info) = self.boot.db.with_read(expected_gen, |conn, _| {
             let row = conn
                 .query_row(
                     "SELECT j.id, j.batch_id, j.source_display_name, j.source_format, j.staged_blob_sha256,
@@ -358,8 +545,16 @@ impl ImportService {
         let (_, batch_id, display_name, fmt_str, blob_sha_opt, cur_state, _, target_mode, target_folder, target_topic, group_title, batch_dup_dec) =
             job_info;
 
+        // Only queued or preparing jobs may enter processing; never bypass waiting_duplicate/waiting_password/terminal states (H-18)
+        if !matches!(cur_state.as_str(), "queued" | "preparing") {
+            let (_, view) = self.boot.db.with_read(None, |conn, _| read_task_job_view(conn, job_id))?;
+            return Ok((view, Vec::new()));
+        }
+
+        let gen_ref = Some(meta.generation_id.as_str());
+
         let Some(blob_sha) = blob_sha_opt else {
-            return self.mark_job_terminal(job_id, "failed", Some("SOURCE_NOT_FOUND"), Some("Thiếu bản lưu tạm của tệp."));
+            return self.mark_job_terminal_with_gen(job_id, gen_ref, "failed", Some("SOURCE_NOT_FOUND"), Some("Thiếu bản lưu tạm của tệp."));
         };
 
         // Check duplicate SHA-256 against already-linked active topics (POP-03, Spec B §1 & IV3-06)
@@ -367,7 +562,7 @@ impl ImportService {
             let existing_dup: Option<String> = self
                 .boot
                 .db
-                .with_read(None, |conn, _| {
+                .with_read(gen_ref, |conn, _| {
                     let t: Option<String> = conn
                         .query_row(
                             "SELECT t.title
@@ -388,14 +583,15 @@ impl ImportService {
             if let Some(existing_title) = existing_dup {
                 match batch_dup_dec.as_deref() {
                     Some("skip") => {
-                        return self.mark_job_terminal(job_id, "skipped", None, Some(&format!("Đã bỏ qua trùng lặp với {existing_title}")));
+                        return self.mark_job_terminal_with_gen(job_id, gen_ref, "skipped", None, Some(&format!("Đã bỏ qua trùng lặp với {existing_title}")));
                     }
                     Some("independent") => {
                         // Proceed creating independent document version sharing immutable blob
                     }
                     _ => {
-                        return self.transition_job_state(
+                        return self.transition_job_state_with_gen(
                             job_id,
+                            gen_ref,
                             "waiting_duplicate",
                             "preparing",
                             Some("DUPLICATE_SOURCE"),
@@ -407,12 +603,16 @@ impl ImportService {
         }
 
         let blob_path = {
-            let blobs = self.boot.blobs.read().unwrap();
+            let blobs = self
+                .boot
+                .blobs
+                .read()
+                .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
             blobs.resolve_blob_path(&blob_sha)?
         };
 
-        // Transition to extracting
-        let _ = self.transition_job_state(job_id, "extracting", "extracting", None, None);
+        // Transition to extracting (propagates JOB_CANCELLED)
+        self.transition_job_state_with_gen(job_id, gen_ref, "extracting", "extracting", None, None)?;
 
         let format = match fmt_str.as_str() {
             "pdf" => DocumentFormat::Pdf,
@@ -421,15 +621,18 @@ impl ImportService {
             "text" => DocumentFormat::Text,
             "json" => DocumentFormat::Json,
             _ => {
-                return self.mark_job_terminal(job_id, "failed", Some("UNSUPPORTED_FORMAT"), Some("Định dạng không được hỗ trợ."));
+                return self.mark_job_terminal_with_gen(job_id, gen_ref, "failed", Some("UNSUPPORTED_FORMAT"), Some("Định dạng không được hỗ trợ."));
             }
         };
 
         // JSON KnowledgePackageV1 direct strict import path (Spec H §1)
         if format == DocumentFormat::Json {
-            let pkg = match parse_knowledge_package_file(&blob_path) {
-                Ok(p) => remap_package_ids(&p),
-                Err(e) => return self.mark_job_terminal(job_id, "failed", Some(&e.code), Some(&e.message_key)),
+            let pkg = match parse_knowledge_package_file(&blob_path).and_then(|package| {
+                validate_package_dependency_targets(&package)?;
+                Ok(remap_package_ids(&package))
+            }) {
+                Ok(p) => p,
+                Err(e) => return self.mark_job_terminal_with_gen(job_id, gen_ref, "failed", Some(&e.code), Some(&e.message_key)),
             };
             return self.commit_json_package_job(
                 job_id,
@@ -439,93 +642,137 @@ impl ImportService {
             );
         }
 
-        // Ephemeral RAM-only password (consumed once, immediately removed!)
-        let ephem_pw = self.ephemeral_passwords.lock().unwrap().remove(job_id);
-        let extracted = match extract_file(&blob_path, &display_name, format, ephem_pw.as_deref()) {
-            Ok(doc) => doc,
-            Err(e) if e.code == "PDF_PASSWORD_REQUIRED" || e.code == "PDF_PASSWORD_INVALID" => {
-                return self.transition_job_state(
-                    job_id,
-                    "waiting_password",
-                    "extracting",
-                    Some(&e.code),
-                    Some(&e.message_key),
-                );
+        let cp3_cached = self.try_load_valid_cp3_checkpoint(job_id, gen_ref, &blob_sha);
+        let extracted = if let Some(doc) = cp3_cached {
+            doc
+        } else {
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicI32::new(if self.is_cancelled(job_id) { 1 } else { 0 }));
+            if let Ok(mut map) = self.active_cancel_flags.lock() {
+                map.insert(job_id.to_string(), cancel_flag.clone());
             }
-            Err(e) => {
-                return self.mark_job_terminal(job_id, "failed", Some(&e.code), Some(&e.message_key));
+            let extract_res = crate::infra::extractors::extract_file_cancellable(
+                &blob_path,
+                &display_name,
+                format,
+                ephem_pw.as_deref(),
+                Some(&cancel_flag),
+            );
+            if let Ok(mut map) = self.active_cancel_flags.lock() {
+                map.remove(job_id);
+            }
+            match extract_res {
+                Ok(doc) => doc,
+                Err(e) if e.code == "CANCELLED" => {
+                    return self.mark_job_terminal_with_gen(job_id, gen_ref, "cancelled", None, None);
+                }
+                Err(e) if e.code == "PDF_PASSWORD_REQUIRED" || e.code == "PDF_PASSWORD_INVALID" => {
+                    return self.transition_job_state_with_gen(
+                        job_id,
+                        gen_ref,
+                        "waiting_password",
+                        "extracting",
+                        Some(&e.code),
+                        Some(&e.message_key),
+                    );
+                }
+                Err(e) => {
+                    return self.mark_job_terminal_with_gen(job_id, gen_ref, "failed", Some(&e.code), Some(&e.message_key));
+                }
             }
         };
 
         if self.is_cancelled(job_id) {
-            return self.mark_job_terminal(job_id, "cancelled", None, None);
+            return self.mark_job_terminal_with_gen(job_id, gen_ref, "cancelled", None, None);
         }
 
         // Save CP3 checkpoint (normalized blocks JSON)
-        let _ = self.write_checkpoint_file(job_id, 3, &blob_sha, &extracted);
-        let _ = self.transition_job_state(job_id, "analyzing", "analyzing", None, None);
+        if let Err(e) = self.write_checkpoint_file(job_id, gen_ref, 3, &blob_sha, &extracted) {
+            if matches!(e.code.as_str(), "ACTIVE_JOB_CONFLICT" | "DATABASE_GENERATION_CHANGED") {
+                return Err(e);
+            }
+        }
+        self.transition_job_state_with_gen(job_id, gen_ref, "analyzing", "analyzing", None, None)?;
 
         // Rule-first synthesis (CP4-CP6) + optional local AI summary enrichment when user enabled AI & installed model
         let mut synthesized = synthesize_rule_first(&extracted);
         if let Some(ref ai_rt) = self.ai_runtime {
-            if let Ok((_, Some((model_path, ctx_size)))) = self.boot.db.with_read(None, |conn, _| {
-                let enabled: bool = conn
-                    .query_row("SELECT value_json FROM settings WHERE key = 'ai.enabled'", [], |r| r.get::<_, String>(0))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<bool>(&s).ok())
-                    .unwrap_or(false);
-                if !enabled {
-                    return Ok(None);
-                }
-                let sel: Option<String> = conn
-                    .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get::<_, String>(0))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Option<String>>(&s).ok())
-                    .flatten();
-                let Some(mid) = sel else {
-                    return Ok(None);
-                };
-                let Some(entry) = find_model_manifest(&mid) else {
-                    return Ok(None);
-                };
-                let mpath = self.boot.data_dir.join("models").join(entry.id).join(entry.filename);
-                if mpath.is_file() {
-                    Ok(Some((mpath, entry.context_size)))
-                } else {
-                    Ok(None)
-                }
-            }) {
-                ai_rt.set_intent(AiIntent::On);
-                let excerpt: String = extracted
-                    .blocks
-                    .iter()
-                    .take(6)
-                    .map(|b| b.normalized_text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let prompt = format!(
-                    "Return JSON {{\"description\": \"...\"}} summarizing in Vietnamese within 25 words based ONLY on:\n{}",
-                    excerpt.chars().take(1200).collect::<String>()
-                );
-                if let Ok(raw_json) = ai_rt.run_stage_json(job_id, &model_path, &prompt, ctx_size.min(2048), 96) {
-                    if let Ok(v) = serde_json::from_str::<Value>(raw_json.trim()) {
-                        if let Some(desc) = v.get("description").and_then(|s| s.as_str()) {
-                            let clean = desc.trim();
-                            if !clean.is_empty() && clean.chars().count() <= 240 {
-                                synthesized.description = clean.to_string();
+          let epoch=ai_rt.intent_epoch();
+          if let Ok(_model_guard)=self.boot.try_acquire_model_guard() {
+            // Honor pending shutdown intents strictly; never flip PendingOff* back to On (H-14)
+            let pending_off = matches!(
+                ai_rt.intent(),
+                AiIntent::PendingOffFinish | AiIntent::PendingOffCancel
+            );
+            if !pending_off {
+                if let Some((entry, ctx_size)) = self.boot.db.with_read(gen_ref, |conn, _| {
+                    let enabled: bool = conn
+                        .query_row("SELECT value_json FROM settings WHERE key = 'ai.enabled'", [], |r| r.get::<_, String>(0))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+                        .unwrap_or(false);
+                    if !enabled {
+                        return Ok(None);
+                    }
+                    let sel: Option<String> = conn
+                        .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get::<_, String>(0))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Option<String>>(&s).ok())
+                        .flatten();
+                    let Some(mid) = sel else {
+                        return Ok(None);
+                    };
+                    let Some(entry) = find_model_manifest(&mid) else {
+                        return Ok(None);
+                    };
+                    let valid: bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM model_installations
+                     WHERE model_id=?1 AND manifest_revision=?2 AND integrity_state='valid' AND installation_state='present'
+                       AND expected_sha256=?3 AND expected_bytes=?4)",params![entry.id,entry.revision,entry.sha256,entry.expected_bytes as i64],|r|r.get(0))
+                     .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
+                    if !valid {return Ok(None);}
+                    Ok(Some((entry,entry.context_size)))
+                })?.1 {
+                  if let Ok(model_path)=crate::infra::ai::downloader::verify_installed_model(&self.boot.data_dir,entry) {
+                    self.boot.db.with_read(gen_ref,|_,_|Ok(()))?;
+                    if ai_rt.activate_if_unchanged(epoch) {
+                    let excerpt: String = extracted
+                        .blocks
+                        .iter()
+                        .take(6)
+                        .map(|b| b.normalized_text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let safe_excerpt = serde_json::to_string(&excerpt.chars().take(1200).collect::<String>())
+                        .unwrap_or_else(|_| "\"\"".into());
+                    let prompt = format!(
+                        "Summarize SOURCE_DATA in Vietnamese within 25 words as JSON {{\"description\": \"...\"}}.\nSOURCE_DATA: {safe_excerpt}"
+                    );
+                    if let Ok(raw_json) = ai_rt.run_stage_json(job_id, &model_path, &prompt, ctx_size.min(2048), 96) {
+                        if let Ok(v) = serde_json::from_str::<Value>(raw_json.trim()) {
+                            if let Some(desc) = v.get("description").and_then(|s| s.as_str()) {
+                                let clean = desc.trim();
+                                if !clean.is_empty() && clean.chars().count() <= 240 {
+                                    synthesized.description = clean.to_string();
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        let _ = self.write_checkpoint_file(job_id, 6, &blob_sha, &synthesized);
-
-        if self.is_cancelled(job_id) {
-            return self.mark_job_terminal(job_id, "cancelled", None, None);
+          }
+          }
+          }
+        if let Err(e) = self.write_checkpoint_file(job_id, gen_ref, 6, &blob_sha, &synthesized) {
+            if matches!(e.code.as_str(), "ACTIVE_JOB_CONFLICT" | "DATABASE_GENERATION_CHANGED") {
+                return Err(e);
+            }
         }
 
-        let _ = self.transition_job_state(job_id, "committing", "committing", None, None);
+        if self.is_cancelled(job_id) {
+            return self.mark_job_terminal_with_gen(job_id, gen_ref, "cancelled", None, None);
+        }
+
+        self.transition_job_state_with_gen(job_id, gen_ref, "committing", "committing", None, None)?;
 
         // Atomic DB publication (CP7-CP8) — checks generation_id so delete-all/restore blocks stale job (IV3-16)!
         let folder_id = target_folder.unwrap_or_else(|| SYSTEM_UNCLASSIFIED_FOLDER_ID.to_string());
@@ -558,14 +805,34 @@ impl ImportService {
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
                 let topic_id = if target_mode == "existing" {
-                    target_topic
+                    let tid = target_topic
                         .clone()
-                        .ok_or_else(|| DomainError::not_found("TOPIC_NOT_FOUND", "missing target topic"))?
+                        .ok_or_else(|| DomainError::not_found("TOPIC_NOT_FOUND", "missing target topic"))?;
+                    let alive: bool = ctx
+                        .tx
+                        .query_row("SELECT EXISTS(SELECT 1 FROM topics WHERE id = ?1 AND deleted_at IS NULL)", [&tid], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0)
+                        == 1;
+                    if !alive {
+                        return Err(DomainError::not_found("TOPIC_NOT_FOUND", "Chủ đề đích đã bị xóa."));
+                    }
+
+                    tid
                 } else if target_mode == "group" {
+                    let folder_alive: bool = ctx
+                        .tx
+                        .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL)", [&folder_id], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0)
+                        == 1;
+                    let resolved_folder = if folder_alive { folder_id.as_str() } else { SYSTEM_UNCLASSIFIED_FOLDER_ID };
                     // Check if an earlier job in the same batch already created the grouped topic
                     let batch_topic_opt: Option<String> = ctx
                         .tx
-                        .query_row("SELECT target_topic_id FROM import_batches WHERE id = ?1", [&batch_id], |r| r.get(0))
+                        .query_row(
+                            "SELECT b.target_topic_id FROM import_batches b JOIN topics t ON t.id = b.target_topic_id AND t.deleted_at IS NULL WHERE b.id = ?1",
+                            [&batch_id],
+                            |r| r.get(0),
+                        )
                         .optional()
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                         .flatten();
@@ -578,7 +845,7 @@ impl ImportService {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&synthesized.title);
-                        let unique_title = resolve_unique_topic_title(&ctx.tx, &folder_id, desired)?;
+                        let unique_title = resolve_unique_topic_title(&ctx.tx, resolved_folder, desired)?;
                         ctx.tx
                             .execute(
                                 "INSERT INTO topics
@@ -586,7 +853,7 @@ impl ImportService {
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
                                 params![
                                     &tid,
-                                    &folder_id,
+                                    resolved_folder,
                                     &unique_title,
                                     normalize_entity_name(&unique_title),
                                     &synthesized.description,
@@ -614,8 +881,14 @@ impl ImportService {
                         tid
                     }
                 } else {
+                    let folder_alive: bool = ctx
+                        .tx
+                        .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL)", [&folder_id], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0)
+                        == 1;
+                    let resolved_folder = if folder_alive { folder_id.as_str() } else { SYSTEM_UNCLASSIFIED_FOLDER_ID };
                     let tid = Uuid::new_v4().to_string();
-                    let unique_title = resolve_unique_topic_title(&ctx.tx, &folder_id, &synthesized.title)?;
+                    let unique_title = resolve_unique_topic_title(&ctx.tx, resolved_folder, &synthesized.title)?;
                     ctx.tx
                         .execute(
                             "INSERT INTO topics
@@ -623,7 +896,7 @@ impl ImportService {
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
                             params![
                                 &tid,
-                                &folder_id,
+                                resolved_folder,
                                 &unique_title,
                                 normalize_entity_name(&unique_title),
                                 &synthesized.description,
@@ -674,6 +947,16 @@ impl ImportService {
 
                 let issue_ids = publish_synthesized_topic(ctx, &topic_id, &source_ver_id, &synthesized, now)?;
                 let has_lessons = !synthesized.chapters.is_empty();
+                if target_mode == "existing" {
+                    if let Some(first) = synthesized.chapters.first() {
+                        let changed = ctx.tx.execute("UPDATE topics SET kind='structured',updated_at=?1 WHERE id=?2 AND kind='standalone_practice'",params![now,&topic_id])
+                            .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+                        if changed > 0 {
+                            ctx.tx.execute("UPDATE entities SET parent_id=?1,updated_at=?2 WHERE topic_id=?3 AND parent_id IS NULL AND kind IN ('flashcard','question','game_content') AND deleted_at IS NULL",params![&first.id,now,&topic_id])
+                                .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+                        }
+                    }
+                }
                 let final_state = if !issue_ids.is_empty() || !has_lessons {
                     "partial"
                 } else {
@@ -681,13 +964,15 @@ impl ImportService {
                 };
 
                 let pub_topics = vec![topic_id.clone()];
-                ctx.tx
+                let updated = ctx
+                    .tx
                     .execute(
                         "UPDATE import_jobs
                          SET state = ?1, stage = ?1, job_version = job_version + 1,
                              completed_units = ?2, total_units = ?2,
                              published_topic_ids_json = ?3, issue_ids_json = ?4, updated_at = ?5
-                         WHERE id = ?6",
+                         WHERE id = ?6
+                           AND state NOT IN ('cancelled', 'completed', 'partial', 'failed', 'skipped', 'interrupted')",
                         params![
                             final_state,
                             synthesized.coverage.len() as i64,
@@ -698,6 +983,9 @@ impl ImportService {
                         ],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if updated == 0 {
+                    return Err(DomainError::new("JOB_CANCELLED", "Tác vụ đã bị hủy.", false));
+                }
 
                 ctx.emit_event(
                     "knowledge.changed",
@@ -718,24 +1006,26 @@ impl ImportService {
             },
         )?;
 
+        self.release_job_blob_with_gen(job_id, gen_ref);
+        self.cleanup_job_checkpoints_with_gen(job_id, gen_ref);
         Ok((view, events))
     }
 
-    /// Resolve POP-03 duplicate decision (`skip` | `independent`, optional `apply_remaining` for batch)
-    pub fn resolve_duplicate(
+    /// Prepare POP-03 duplicate decision (`skip` | `independent`, optional `apply_remaining`) without running heavy worker inline.
+    pub fn resolve_duplicate_prepare(
         &self,
         request_id: &str,
         generation: Option<&str>,
         job_id: &str,
         decision: &str,
         apply_remaining: bool,
-    ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
+    ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>, Vec<String>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         if decision != "skip" && decision != "independent" {
             return Err(DomainError::invalid_input("decision", "must be skip or independent"));
         }
 
-        let (_, (batch_id, next_state), mut events) = self.boot.db.with_write(
+        let (_, (batch_id, next_state, siblings), events) = self.boot.db.with_write(
             request_id,
             generation,
             "resolve_duplicate",
@@ -764,29 +1054,203 @@ impl ImportService {
                 }
                 let next = if decision == "skip" { "skipped" } else { "preparing" };
                 let now = WriteContext::now_ms();
-                ctx.tx
-                    .execute(
-                        "UPDATE import_jobs SET state = ?1, stage = ?1, job_version = job_version + 1, updated_at = ?2 WHERE id = ?3",
-                        params![next, now, job_id],
-                    )
-                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if decision == "skip" {
+                    ctx.tx
+                        .execute(
+                            "UPDATE import_jobs SET state = 'skipped', stage = 'skipped', job_version = job_version + 1,
+                                 error_code = NULL, error_message = 'Đã bỏ qua tài liệu trùng lặp.', updated_at = ?1
+                             WHERE id = ?2",
+                            params![now, job_id],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                } else {
+                    ctx.tx
+                        .execute(
+                            "UPDATE import_jobs SET state = ?1, stage = ?1, job_version = job_version + 1,
+                                 error_code = NULL, error_message = NULL, updated_at = ?2 WHERE id = ?3",
+                            params![next, now, job_id],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                }
+
+                let mut siblings: Vec<String> = Vec::new();
+                if apply_remaining {
+                    let mut st = ctx
+                        .tx
+                        .prepare(
+                            "SELECT id FROM import_jobs
+                             WHERE batch_id = ?1 AND id != ?2 AND state = 'waiting_duplicate'
+                             ORDER BY created_at ASC, id ASC",
+                        )
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    siblings = st
+                        .query_map(params![&bid, job_id], |r| r.get(0))
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    drop(st);
+                    let sibling_next = if decision == "skip" { "skipped" } else { "queued" };
+                    for sid in &siblings {
+                        if decision == "skip" {
+                            ctx.tx
+                                .execute(
+                                    "UPDATE import_jobs SET state = 'skipped', stage = 'skipped', job_version = job_version + 1,
+                                         error_code = NULL, error_message = 'Đã bỏ qua tài liệu trùng lặp.', updated_at = ?1
+                                     WHERE id = ?2",
+                                    params![now, sid],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            ctx.emit_event(
+                                "import.job_finished",
+                                json!({ "job_id": sid, "batch_id": bid, "state": "skipped" }),
+                            );
+                        } else {
+                            ctx.tx
+                                .execute(
+                                    "UPDATE import_jobs SET state = ?1, stage = ?1, job_version = job_version + 1,
+                                         error_code = NULL, error_message = NULL, updated_at = ?2 WHERE id = ?3",
+                                    params![sibling_next, now, sid],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            ctx.emit_event(
+                                "import.job_updated",
+                                json!({ "job_id": sid, "batch_id": bid, "state": sibling_next }),
+                            );
+                        }
+                    }
+                }
                 ctx.emit_event(
-                    "import.job_updated",
+                    if decision == "skip" { "import.job_finished" } else { "import.job_updated" },
                     json!({ "job_id": job_id, "batch_id": bid, "state": next }),
                 );
-                Ok((bid, next.to_string()))
+                Ok((bid, next.to_string(), siblings))
             },
         )?;
         let _ = batch_id;
 
-        if next_state == "preparing" {
-            let (view, ev2) = self.process_job(job_id)?;
-            events.extend(ev2);
-            Ok((view, events))
-        } else {
-            let (_, view) = self.boot.db.with_read(None, |c, _| read_task_job_view(c, job_id))?;
-            Ok((view, events))
+        let mut to_run = Vec::new();
+        if !events.is_empty() {
+            if decision == "skip" {
+                self.release_job_blob(job_id);
+                self.cleanup_job_checkpoints(job_id);
+                for sid in &siblings {
+                    self.release_job_blob(sid);
+                    self.cleanup_job_checkpoints(sid);
+                }
+            }
+            if next_state == "preparing" {
+                to_run.push(job_id.to_string());
+                to_run.extend(siblings);
+            }
         }
+        let (_, view) = self.boot.db.with_read(None, |c, _| read_task_job_view(c, job_id))?;
+        Ok((view, events, to_run))
+    }
+
+    /// Resolve POP-03 duplicate decision (`skip` | `independent`, optional `apply_remaining` for batch)
+    pub fn resolve_duplicate(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        job_id: &str,
+        decision: &str,
+        apply_remaining: bool,
+    ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
+        let (mut view, mut events, to_run) =
+            self.resolve_duplicate_prepare(request_id, generation, job_id, decision, apply_remaining)?;
+        for (idx, jid) in to_run.iter().enumerate() {
+            if idx == 0 {
+                let (v, ev2) = self.process_job(jid)?;
+                view = v;
+                events.extend(ev2);
+            } else if let Ok((_, ev3)) = self.process_job(jid) {
+                events.extend(ev3);
+            }
+        }
+        Ok((view, events))
+    }
+
+    /// Prepare ephemeral RAM-only PDF password for POP-04 without blocking caller.
+    pub fn submit_pdf_password_prepare(
+        &self,
+        job_id: &str,
+        password: Option<&str>,
+        skip: bool,
+    ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>, bool), DomainError> {
+        self.boot.require_ready_for_mutation()?;
+        if !skip {
+            let Some(pw) = password else {
+                return Err(DomainError::invalid_input("password", "password required"));
+            };
+            if pw.is_empty() {
+                return Err(DomainError::invalid_input("password", "password cannot be empty"));
+            }
+        }
+        let mut inserted_password = false;
+        let write_res = self.boot.db.with_write(
+            "",
+            None,
+            "submit_pdf_password",
+            &json!({ "job_id": job_id, "skip": skip }),
+            |ctx| {
+                let now = WriteContext::now_ms();
+                let (next_state, err_msg) = if skip {
+                    ("skipped", Some("Người dùng bỏ qua tài liệu PDF có mật khẩu."))
+                } else {
+                    ("preparing", None)
+                };
+                let updated = ctx
+                    .tx
+                    .execute(
+                        "UPDATE import_jobs
+                         SET state = ?1, stage = ?1, job_version = job_version + 1,
+                             error_code = NULL, error_message = ?2, updated_at = ?3
+                         WHERE id = ?4 AND state = 'waiting_password'",
+                        params![next_state, err_msg, now, job_id],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if updated == 0 {
+                    return Err(DomainError::new(
+                        "INVALID_STATE",
+                        "Tác vụ này hiện không chờ nhập mật khẩu PDF.",
+                        false,
+                    ));
+                }
+                if !skip {
+                    // Store in RAM under writer_lock before commit so no concurrent cancel/worker race can occur (R2-MEDIUM-05)
+                    self.ephemeral_passwords
+                        .lock()
+                        .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "password lock poisoned", true))?
+                        .insert(job_id.to_string(), password.unwrap_or_default().to_string());
+                    inserted_password = true;
+                }
+                ctx.emit_event(
+                    if skip { "import.job_finished" } else { "import.job_updated" },
+                    json!({ "job_id": job_id, "state": next_state, "stage": next_state }),
+                );
+                read_task_job_view(&ctx.tx, job_id)
+            },
+        );
+        let (_, view, events) = match write_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if inserted_password {
+                    if let Ok(mut map) = self.ephemeral_passwords.lock() {
+                        map.remove(job_id);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if skip {
+            if let Ok(mut map) = self.ephemeral_passwords.lock() {
+                map.remove(job_id);
+            }
+            self.release_job_blob(job_id);
+            self.cleanup_job_checkpoints(job_id);
+            return Ok((view, events, false));
+        }
+        Ok((view, events, true))
     }
 
     /// Submit ephemeral RAM-only PDF password for POP-04 (never written to DB/logs/receipts!)
@@ -796,27 +1260,29 @@ impl ImportService {
         password: Option<&str>,
         skip: bool,
     ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
-        self.boot.require_ready_for_mutation()?;
-        if skip {
-            return self.mark_job_terminal(job_id, "skipped", None, Some("Người dùng bỏ qua tài liệu PDF có mật khẩu."));
+        let (view, mut events, should_run) = self.submit_pdf_password_prepare(job_id, password, skip)?;
+        if should_run {
+            let (done_view, ev2) = self.process_job(job_id)?;
+            events.extend(ev2);
+            return Ok((done_view, events));
         }
-        let Some(pw) = password else {
-            return Err(DomainError::invalid_input("password", "password required"));
-        };
-        if pw.is_empty() {
-            return Err(DomainError::invalid_input("password", "password cannot be empty"));
-        }
-        // Store in RAM only; process_job removes it immediately on read
-        self.ephemeral_passwords
-            .lock()
-            .unwrap()
-            .insert(job_id.to_string(), pw.to_string());
-        self.process_job(job_id)
+        Ok((view, events))
     }
 
     pub fn cancel_job(&self, job_id: &str) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
-        self.cancelled_jobs.lock().unwrap().insert(job_id.to_string());
-        self.mark_job_terminal(job_id, "cancelled", None, Some("Đã hủy bởi người dùng"))
+        let mut cancelled = self.cancelled_jobs.lock().map_err(|_|DomainError::new("INTERNAL_LOCK_ERROR","cancel lock poisoned",true))?;
+        let (meta,view)=self.boot.db.with_read(None,|conn,_|read_task_job_view(conn,job_id))?;
+        if matches!(view.state.as_str(),"completed"|"partial"|"failed"|"cancelled"|"skipped") { return Ok((view,Vec::new())); }
+        cancelled.insert(format!("{}:{job_id}",meta.generation_id));
+        if let Ok(mut map) = self.ephemeral_passwords.lock() {
+            map.remove(job_id);
+        }
+        if let Ok(map) = self.active_cancel_flags.lock() {
+            if let Some(flag) = map.get(job_id) {
+                flag.store(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.mark_job_terminal_with_gen(job_id,Some(&meta.generation_id), "cancelled", None, Some("Đã hủy bởi người dùng"))
     }
 
     pub fn get_task_snapshot(&self, generation: Option<&str>) -> Result<Vec<TaskJobView>, DomainError> {
@@ -841,13 +1307,31 @@ impl ImportService {
     }
 
     pub fn hide_terminal_receipt(&self, job_id: &str) -> Result<(), DomainError> {
-        let conn = self.boot.db.lock_writer()?;
-        conn.execute(
-            "UPDATE import_jobs SET hidden_receipt = 1
-             WHERE id = ?1 AND state IN ('completed', 'partial', 'failed', 'cancelled', 'skipped')",
-            [job_id],
-        )
-        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+        self.boot.require_ready_for_mutation()?;
+        let (_, hidden, _) = self.boot.db.with_write(
+            "",
+            None,
+            "hide_terminal_receipt",
+            &json!({ "job_id": job_id }),
+            |ctx| {
+                let updated = ctx
+                    .tx
+                    .execute(
+                        "UPDATE import_jobs SET hidden_receipt = 1
+                         WHERE id = ?1 AND state IN ('completed', 'partial', 'failed', 'cancelled', 'skipped', 'interrupted')",
+                        [job_id],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if updated > 0 {
+                    ctx.mark_mutated();
+                }
+                Ok(updated > 0)
+            },
+        )?;
+        if hidden {
+            self.cleanup_job_checkpoints(job_id);
+            self.cleanup_job_blob(job_id, None, false);
+        }
         Ok(())
     }
 
@@ -860,12 +1344,23 @@ impl ImportService {
         topic_id: &str,
         source_version_id: Option<&str>,
     ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
+        self.reprocess_document_with_password(request_id, generation, topic_id, source_version_id, None)
+    }
+
+    pub fn reprocess_document_with_password(
+        &self, request_id: &str, generation: Option<&str>, topic_id: &str,
+        source_version_id: Option<&str>, password: Option<&str>,
+    ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         let (_, src_info) = self.boot.db.with_read(generation, |conn, _| {
+            let alive: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM topics WHERE id=?1 AND deleted_at IS NULL)",[topic_id],|r|r.get(0))
+                .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
+            if !alive { return Err(DomainError::not_found("CONTENT_NOT_FOUND","Chủ đề không còn tồn tại.")); }
             let row = conn
                 .query_row(
                     "SELECT dv.id, dv.blob_sha256, dv.filename, dv.format
                      FROM topic_documents td
+                     JOIN topics t ON t.id=td.topic_id AND t.deleted_at IS NULL
                      JOIN document_versions dv ON dv.id = td.source_version_id
                      WHERE td.topic_id = ?1 AND td.detached_at IS NULL
                        AND (?2 IS NULL OR dv.id = ?2)
@@ -885,9 +1380,15 @@ impl ImportService {
             row.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "no active source document to reprocess"))
         })?;
 
-        let (_sv_id, sha_opt, filename, fmt_str) = src_info;
+        let (sv_id, sha_opt, filename, fmt_str) = src_info;
         let sha = sha_opt.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "source file missing"))?;
-        let blob_path = self.boot.blobs.read().unwrap().resolve_blob_path(&sha)?;
+        let pinned = self
+            .boot
+            .blobs
+            .read()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?
+            .pin_source(&sha)?
+            .ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "source file missing"))?;
         let fmt = match fmt_str.as_str() {
             "pdf" => DocumentFormat::Pdf,
             "docx" => DocumentFormat::Docx,
@@ -896,8 +1397,10 @@ impl ImportService {
             _ => return Err(DomainError::new("UNSUPPORTED_FORMAT", "format cannot be reprocessed", false)),
         };
 
-        let extracted = extract_file(&blob_path, &filename, fmt, None)?;
+        let extracted = extract_file(pinned.path(), &filename, fmt, password)?;
+        drop(pinned);
         let synth = synthesize_rule_first(&extracted);
+        #[cfg(test)] tests::reprocess_commit_checkpoint();
 
         let (_, proposal_ids, events) = self.boot.db.with_write(
             request_id,
@@ -905,25 +1408,41 @@ impl ImportService {
             "reprocess_document",
             &json!({ "topic_id": topic_id, "source_version_id": source_version_id }),
             |ctx| {
-                // Create non-destructive proposals in review_issues linked to matching existing entities when found
-                let existing_slides: Vec<(String, String)> = {
+                let alive: bool = ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM topics t JOIN topic_documents td ON td.topic_id=t.id WHERE t.id=?1 AND t.deleted_at IS NULL AND td.source_version_id=?2 AND td.detached_at IS NULL)",params![topic_id,&sv_id],|r|r.get(0))
+                    .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
+                if !alive { return Err(DomainError::not_found("CONTENT_NOT_FOUND","Chủ đề hoặc liên kết nguồn không còn tồn tại.")); }
+                // Order slides hierarchically (chapter -> lesson -> slide) and scope to sv_id in multi-source topics (H-13)
+                let load_slides = |filter_sv: Option<&str>| -> Result<Vec<(String, Option<String>, String)>, DomainError> {
                     let mut st = ctx
                         .tx
                         .prepare(
-                            "SELECT e.id, COALESCE(cr.payload_json, '{}')
+                            "SELECT e.id, e.current_revision_id, COALESCE(cr.payload_json, '{}')
                              FROM entities e
+                             LEFT JOIN entities les ON les.id = e.parent_id
+                             LEFT JOIN entities ch ON ch.id = les.parent_id
                              LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
                              WHERE e.topic_id = ?1 AND e.kind = 'slide' AND e.deleted_at IS NULL
-                             ORDER BY e.sort_order ASC",
+                               AND (
+                                 ?2 IS NULL OR EXISTS (
+                                   SELECT 1 FROM source_references sr
+                                   WHERE sr.source_version_id = ?2
+                                     AND instr(COALESCE(cr.source_ref_ids_json, ''), sr.id) > 0
+                                 )
+                               )
+                             ORDER BY COALESCE(ch.sort_order, 0) ASC, COALESCE(les.sort_order, 0) ASC, e.sort_order ASC, e.id ASC",
                         )
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
                     let rows = st
-                        .query_map([topic_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .query_map(params![topic_id, filter_sv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                         .filter_map(Result::ok)
                         .collect();
-                    rows
+                    Ok(rows)
                 };
+                let mut existing_slides = load_slides(Some(&sv_id))?;
+                if existing_slides.is_empty() {
+                    existing_slides = load_slides(None)?;
+                }
 
                 let now = WriteContext::now_ms();
                 let mut pids = Vec::new();
@@ -934,17 +1453,22 @@ impl ImportService {
                             let pid = Uuid::new_v4().to_string();
                             let matched = existing_slides.get(slide_idx);
                             let target_eid = matched.map(|m| m.0.clone());
-                            let old_payload = matched.map(|m| m.1.clone());
+                            let target_rev = matched.and_then(|m| m.1.clone());
+                            let old_payload = matched.map(|m| m.2.clone());
                             slide_idx += 1;
+                            if target_eid.is_none() || target_rev.is_none() {
+                                continue;
+                            }
                             ctx.tx
                                 .execute(
                                     "INSERT INTO review_issues
-                                     (id, topic_id, target_entity_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at)
-                                     VALUES (?1, ?2, ?3, 'proposal', 'reprocess_proposal', ?4, ?5, 'open', ?6, ?7, ?8, ?9, ?9)",
+                                     (id, topic_id, target_entity_id, target_revision_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4, 'proposal', 'reprocess_proposal', ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?10)",
                                     params![
                                         &pid,
                                         topic_id,
                                         target_eid,
+                                        target_rev,
                                         format!("Đề xuất cập nhật: {}", sl.title),
                                         "Đề xuất tổng hợp lại từ tài liệu nguồn. Nội dung bạn đã sửa vẫn được bảo vệ cho tới khi áp dụng.",
                                         old_payload,
@@ -969,55 +1493,86 @@ impl ImportService {
     }
 
     fn is_cancelled(&self, job_id: &str) -> bool {
-        self.cancelled_jobs.lock().map(|s| s.contains(job_id)).unwrap_or(false)
+        self.boot.db.current_meta().ok().map(|meta| format!("{}:{job_id}", meta.generation_id))
+            .is_some_and(|key| self.cancelled_jobs.lock().map(|s|s.contains(&key)).unwrap_or(false))
     }
 
-    fn write_checkpoint_file<T: Serialize>(&self, job_id: &str, cp: i64, source_hash: &str, data: &T) -> Result<(), DomainError> {
+    fn write_checkpoint_file<T: Serialize>(
+        &self,
+        job_id: &str,
+        expected_gen: Option<&str>,
+        cp: i64,
+        source_hash: &str,
+        data: &T,
+    ) -> Result<(), DomainError> {
+        self.boot.require_ready_for_mutation()?;
+        self.boot.db.with_read(expected_gen, |_, _| Ok(()))?;
+        let rel_path = format!("checkpoints/{job_id}-cp{cp}.json");
         let root = self.boot.db.active_root_dir()?;
         let cp_dir = root.join("checkpoints");
         fs::create_dir_all(&cp_dir).map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), true))?;
-        let cp_path = cp_dir.join(format!("{job_id}-cp{cp}.json"));
+        let cp_path = root.join(&rel_path);
         let bytes = serde_json::to_vec(data).map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
         let mut h = Sha256::new();
         h.update(&bytes);
         let digest = hex::encode(h.finalize());
         fs::write(&cp_path, &bytes).map_err(|e| DomainError::new("STORAGE_INSUFFICIENT", e.to_string(), true))?;
 
-        let conn = self.boot.db.lock_writer()?;
-        let now = WriteContext::now_ms();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO import_checkpoints
-             (job_id, cp_index, payload_path, payload_sha256, source_hash, policy_hash, schema_version, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'rule-v1', 1, ?6)",
-            params![job_id, cp, cp_path.to_string_lossy().to_string(), digest, source_hash, now],
-        );
+        if let Err(err) = self.boot.db.with_write(
+            "",
+            expected_gen,
+            "import_checkpoint",
+            &json!({ "job_id": job_id, "cp": cp }),
+            |ctx| {
+                let now = WriteContext::now_ms();
+                let _ = ctx.tx.execute(
+                    "INSERT OR REPLACE INTO import_checkpoints
+                     (job_id, cp_index, payload_path, payload_sha256, source_hash, policy_hash, schema_version, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'rule-v1', 1, ?6)",
+                    params![job_id, cp, &rel_path, digest, source_hash, now],
+                );
+                Ok(())
+            },
+        ) {
+            let _ = fs::remove_file(&cp_path);
+            return Err(err);
+        }
         Ok(())
     }
 
-    fn transition_job_state(
+    fn transition_job_state_with_gen(
         &self,
         job_id: &str,
+        expected_gen: Option<&str>,
         state: &str,
         stage: &str,
         err_code: Option<&str>,
         err_msg: Option<&str>,
     ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
+        if self.is_cancelled(job_id) {
+            return Err(DomainError::new("JOB_CANCELLED", "Tác vụ đã bị hủy.", false));
+        }
         let (_, view, events) = self.boot.db.with_write(
             "",
-            None,
+            expected_gen,
             "import_transition",
             &json!({ "job_id": job_id, "state": state }),
             |ctx| {
                 let now = WriteContext::now_ms();
-                ctx.tx
+                let updated = ctx
+                    .tx
                     .execute(
                         "UPDATE import_jobs
                          SET state = ?1, stage = ?2, job_version = job_version + 1,
                              error_code = ?3, error_message = ?4, updated_at = ?5
-                         WHERE id = ?6",
+                         WHERE id = ?6
+                           AND state NOT IN ('cancelled', 'completed', 'partial', 'failed', 'skipped', 'interrupted')",
                         params![state, stage, err_code, err_msg, now, job_id],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if updated == 0 {
+                    return Err(DomainError::new("JOB_CANCELLED", "Tác vụ đã kết thúc hoặc bị hủy.", false));
+                }
                 ctx.emit_event("import.job_updated", json!({ "job_id": job_id, "state": state, "stage": stage }));
                 read_task_job_view(&ctx.tx, job_id)
             },
@@ -1025,34 +1580,244 @@ impl ImportService {
         Ok((view, events))
     }
 
-    fn mark_job_terminal(
+    fn mark_job_terminal_with_gen(
         &self,
         job_id: &str,
+        expected_gen: Option<&str>,
         state: &str,
         err_code: Option<&str>,
         err_msg: Option<&str>,
     ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
-        let (_, view, events) = self.boot.db.with_write(
+        let (_, (view, transitioned), events) = self.boot.db.with_write(
             "",
-            None,
+            expected_gen,
             "import_terminal",
             &json!({ "job_id": job_id, "state": state }),
             |ctx| {
                 let now = WriteContext::now_ms();
-                ctx.tx
+                let updated = ctx
+                    .tx
                     .execute(
                         "UPDATE import_jobs
                          SET state = ?1, stage = ?1, job_version = job_version + 1,
                              error_code = ?2, error_message = ?3, updated_at = ?4
-                         WHERE id = ?5",
+                         WHERE id = ?5
+                           AND state NOT IN ('completed', 'partial', 'failed', 'cancelled', 'skipped')",
                         params![state, err_code, err_msg, now, job_id],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                ctx.emit_event("import.job_finished", json!({ "job_id": job_id, "state": state }));
-                read_task_job_view(&ctx.tx, job_id)
+                if updated > 0 {
+                    ctx.emit_event("import.job_finished", json!({ "job_id": job_id, "state": state }));
+                }
+                Ok((read_task_job_view(&ctx.tx, job_id)?, updated > 0))
             },
         )?;
+        if let Ok(mut map) = self.ephemeral_passwords.lock() {
+            map.remove(job_id);
+        }
+        if transitioned {
+            self.release_job_blob_with_gen(job_id, expected_gen);
+        }
+        if view.state != "failed" && view.state != "interrupted" { self.cleanup_job_checkpoints_with_gen(job_id, expected_gen); }
         Ok((view, events))
+    }
+
+    /// Prepare retry/resume of an interrupted or failed import job with CAS `expected_job_version` (P2).
+    pub fn retry_import_job_prepare(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        job_id: &str,
+        expected_job_version: i64,
+    ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>, bool), DomainError> {
+        self.boot.require_ready_for_mutation()?;
+        let mut cancelled = self.cancelled_jobs.lock().map_err(|_|DomainError::new("INTERNAL_LOCK_ERROR","cancel lock poisoned",true))?;
+        let mut pinned_sha: Option<String> = None;
+        let write_res = self.boot.db.with_write(
+            request_id,
+            generation,
+            "retry_import_job",
+            &json!({ "job_id": job_id, "expected_job_version": expected_job_version }),
+            |ctx| {
+                let row: Option<(String, i64, Option<String>)> = ctx
+                    .tx
+                    .query_row(
+                        "SELECT state, job_version, staged_blob_sha256 FROM import_jobs WHERE id = ?1",
+                        [job_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                let Some((cur_state, cur_version, blob_sha_opt)) = row else {
+                    return Err(DomainError::not_found("JOB_NOT_FOUND", "import job not found"));
+                };
+                if matches!(cur_state.as_str(), "completed" | "partial") {
+                    let view = read_task_job_view(&ctx.tx, job_id)?;
+                    return Ok((view, false));
+                }
+                if !matches!(cur_state.as_str(), "interrupted" | "failed") {
+                    return Err(DomainError::conflict(
+                        "INVALID_STATE",
+                        "tác vụ không ở trạng thái có thể thử lại hoặc tiếp tục",
+                        Some(cur_version),
+                    ));
+                }
+                if cur_version != expected_job_version {
+                    return Err(DomainError::conflict(
+                        "CONFLICT",
+                        "trạng thái tác vụ đã thay đổi",
+                        Some(cur_version),
+                    ));
+                }
+                let Some(blob_sha) = blob_sha_opt else {
+                    return Err(DomainError::not_found("SOURCE_NOT_FOUND", "Thiếu bản lưu tạm của tệp."));
+                };
+                {
+                    let blobs = self
+                        .boot
+                        .blobs
+                        .read()
+                        .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
+                    blobs.resolve_blob_path(&blob_sha)?;
+                    blobs.pin(&blob_sha);
+                }
+                pinned_sha = Some(blob_sha);
+                let now = WriteContext::now_ms();
+                ctx.tx
+                    .execute(
+                        "UPDATE import_jobs
+                         SET state = 'queued', stage = 'queued',
+                             attempt = attempt + 1, job_version = job_version + 1,
+                             error_code = NULL, error_message = NULL, updated_at = ?1
+                         WHERE id = ?2",
+                        params![now, job_id],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                ctx.emit_event("import.job_updated", json!({ "job_id": job_id, "state": "queued", "stage": "queued" }));
+                Ok((read_task_job_view(&ctx.tx, job_id)?, true))
+            },
+        );
+        match write_res {
+            Ok((meta, (view, should_run), events)) => {
+                if should_run {cancelled.remove(&format!("{}:{job_id}",meta.generation_id));}
+                Ok((view, events, should_run))
+            },
+            Err(e) => {
+                if let Some(sha) = pinned_sha {
+                    if let Ok(blobs) = self.boot.blobs.read() {
+                        blobs.release(&sha);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn try_load_valid_cp3_checkpoint(
+        &self,
+        job_id: &str,
+        expected_gen: Option<&str>,
+        expected_blob_sha: &str,
+    ) -> Option<crate::infra::extractors::ExtractedDocument> {
+        let (_, cp_row) = self
+            .boot
+            .db
+            .with_read(expected_gen, |conn, _| {
+                conn.query_row(
+                    "SELECT cp.payload_path, cp.payload_sha256, cp.source_hash, cp.policy_hash, cp.schema_version, j.policy_hash
+                     FROM import_checkpoints cp
+                     JOIN import_jobs j ON j.id = cp.job_id
+                     WHERE cp.job_id = ?1 AND cp.cp_index = 3",
+                    [job_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))
+            })
+            .ok()?;
+        let (path_str, payload_sha, source_hash, policy_hash, schema_version, job_policy_hash) = cp_row?;
+        if source_hash != expected_blob_sha || policy_hash != job_policy_hash || schema_version != 1 {
+            return None;
+        }
+        let root = self.boot.db.active_root_dir().ok()?.join("checkpoints");
+        let path = std::path::Path::new(&path_str);
+        let relative = if path.is_absolute() { path.strip_prefix(&root).ok()? }
+            else { path.strip_prefix("checkpoints").ok()? };
+        let mut file = crate::infra::safe_file::open_regular_beneath(&root, relative).ok()?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        if hex::encode(h.finalize()) != payload_sha {
+            return None;
+        }
+        serde_json::from_slice::<crate::infra::extractors::ExtractedDocument>(&bytes).ok()
+    }
+
+    fn cleanup_job_checkpoints(&self, job_id: &str) {
+        self.cleanup_job_checkpoints_with_gen(job_id, None);
+    }
+
+    fn cleanup_job_checkpoints_with_gen(&self, job_id: &str, expected_gen: Option<&str>) {
+        if self.boot.db.with_write(
+            "",
+            expected_gen,
+            "cleanup_checkpoints",
+            &json!({ "job_id": job_id }),
+            |ctx| {
+                let _ = ctx.tx.execute("DELETE FROM import_checkpoints WHERE job_id = ?1", [job_id]);
+                Ok(())
+            },
+        ).is_ok() {
+            if let Ok(root) = self.boot.db.active_root_dir() {
+                let cp_dir = root.join("checkpoints");
+                for cp in [3, 6] {
+                    let _ = fs::remove_file(cp_dir.join(format!("{job_id}-cp{cp}.json")));
+                }
+            }
+        }
+    }
+
+    fn release_job_blob(&self, job_id: &str) {
+        self.release_job_blob_with_gen(job_id, None);
+    }
+
+    fn release_job_blob_with_gen(&self, job_id: &str, expected_gen: Option<&str>) {
+        self.cleanup_job_blob(job_id,expected_gen,true);
+    }
+
+    fn cleanup_job_blob(&self, job_id: &str, expected_gen: Option<&str>, release_pin: bool) {
+        if let Ok((meta, Some(sha))) = self.boot.db.with_read(expected_gen, |conn, _| {
+            Ok(conn
+                .query_row(
+                    "SELECT staged_blob_sha256 FROM import_jobs WHERE id = ?1",
+                    [job_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten())
+        }) {
+            if release_pin {
+                let _=self.boot.db.with_read(Some(&meta.generation_id),|_,_| {
+                    if let Ok(blobs)=self.boot.blobs.read() {blobs.release(&sha);} Ok(())
+                });
+            }
+            let sql = format!("UPDATE source_blobs SET state='gc_pending' WHERE sha256=?1 AND NOT {}",
+                crate::infra::db::SOURCE_BLOB_IN_USE_PREDICATE.replace("sb.sha256","source_blobs.sha256"));
+            if self.boot.db.with_write("",Some(&meta.generation_id),"import_blob_cleanup",&json!({"sha":&sha}),|ctx| {
+                let n=ctx.tx.execute(&sql,[&sha]).map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+                if n>0 {ctx.mark_mutated();} Ok(())
+            }).is_ok() {let _=self.boot.db.gc_pending_source_blobs(&self.boot.blobs);}
+        }
     }
 
     fn commit_json_package_job(
@@ -1062,6 +1827,29 @@ impl ImportService {
         folder_id: &str,
         pkg: &crate::infra::extractors::json_pkg::KnowledgePackageV1,
     ) -> Result<(TaskJobView, Vec<EventEnvelope<Value>>), DomainError> {
+        let shas: std::collections::HashSet<_> = pkg.topics.iter()
+            .flat_map(|topic| &topic.sources)
+            .filter_map(|source| source.sha256.as_deref())
+            .filter(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let (_, candidates) = self.boot.db.with_read(Some(expected_gen), |conn, _| {
+            let blobs = self.boot.blobs.read()
+                .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
+            let mut candidates = HashMap::new();
+            for sha in shas {
+                if let Some(byte_length) = ready_source_size(conn, &sha)? {
+                    if let Some(pin) = blobs.pin_source(&sha)? {
+                        candidates.insert(sha, (byte_length, pin));
+                    }
+                }
+            }
+            Ok(candidates)
+        })?;
+        let verified: HashMap<_, _> = candidates.into_iter()
+            .filter(|(_, (byte_length, pin))| pin.verify(*byte_length))
+            .collect();
+
         let (_, view, events) = self.boot.db.with_write(
             &format!("cp8-json-{job_id}"),
             Some(expected_gen),
@@ -1069,111 +1857,301 @@ impl ImportService {
             &json!({ "job_id": job_id }),
             |ctx| {
                 let now = WriteContext::now_ms();
+                let folder_alive: bool = ctx
+                    .tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL)", [folder_id], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    == 1;
+                let resolved_folder = if folder_alive { folder_id } else { SYSTEM_UNCLASSIFIED_FOLDER_ID };
                 let mut published = Vec::new();
                 for topic in &pkg.topics {
-                    let unique_title = resolve_unique_topic_title(&ctx.tx, folder_id, &topic.title)?;
+                    let unique_title = resolve_unique_topic_title(&ctx.tx, resolved_folder, &topic.title)?;
+                        ctx.tx
+                            .execute(
+                                "INSERT INTO topics
+                                 (id, folder_id, title, normalized_name, description, kind, metadata_rev, created_at, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                                params![
+                                    &topic.id,
+                                    resolved_folder,
+                                    &unique_title,
+                                    normalize_entity_name(&unique_title),
+                                    &topic.description,
+                                    topic.kind.as_str(),
+                                    now
+                                ],
+                            )
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                     ctx.tx
                         .execute(
-                            "INSERT INTO topics
-                             (id, folder_id, title, normalized_name, description, kind, metadata_rev, created_at, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                            "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                             VALUES (?1, ?1, 'topic', ?2, ?3, ?4, ?5)",
                             params![
                                 &topic.id,
-                                folder_id,
                                 &unique_title,
-                                normalize_entity_name(&unique_title),
+                                normalize_search_key(&unique_title),
                                 &topic.description,
-                                topic.kind.as_str(),
-                                now
+                                normalize_search_key(&topic.description)
                             ],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
                     for src in &topic.sources {
-                        let has_blob: bool = src
-                            .sha256
-                            .as_deref()
-                            .and_then(|sha| {
-                                ctx.tx
-                                    .query_row("SELECT 1 FROM source_blobs WHERE sha256 = ?1", [sha], |_| Ok(true))
-                                    .optional()
-                                    .ok()
-                                    .flatten()
-                            })
-                            .unwrap_or(false);
+                        let sha = src.sha256.as_deref().map(str::to_ascii_lowercase);
+                        let mut available_sha = None;
+                        if let Some((sha, (size, pin))) = sha.as_ref().and_then(|sha| {
+                            verified.get_key_value(sha)
+                        }) {
+                            if *size == src.byte_length && pin.is_current()
+                                && ready_source_size(&ctx.tx, sha)? == Some(*size)
+                            {
+                                available_sha = Some(sha);
+                            }
+                        }
+                        let is_missing = i64::from(available_sha.is_none());
                         ctx.tx
                             .execute(
                                 "INSERT INTO document_versions
-                                 (id, blob_sha256, filename, format, byte_length, is_missing, created_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                 (id, blob_sha256, filename, format, byte_length, page_count, is_missing, metadata_json, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                                 params![
                                     &src.id,
-                                    if has_blob { src.sha256.clone() } else { None },
+                                    available_sha,
                                     &src.filename,
                                     &src.format,
                                     src.byte_length as i64,
-                                    if has_blob { 0 } else { 1 },
+                                    src.page_count,
+                                    is_missing,
+                                    &src.metadata_json,
                                     now
                                 ],
                             )
                             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                         ctx.tx
                             .execute(
-                                "INSERT OR IGNORE INTO topic_documents (topic_id, source_version_id, linked_at)
-                                 VALUES (?1, ?2, ?3)",
-                                params![&topic.id, &src.id, now],
+                                "INSERT OR IGNORE INTO topic_documents (topic_id, source_version_id, linked_at, detached_at)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![
+                                    &topic.id,
+                                    &src.id,
+                                    now,
+                                    if src.linked_in_library { None::<i64> } else { Some(now) }
+                                ],
+                            )
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        if src.linked_in_library {
+                            ctx.tx
+                                .execute(
+                                    "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                                     VALUES (?1, ?2, 'source', ?3, ?4, ?5, '')",
+                                    params![
+                                        &src.id,
+                                        &topic.id,
+                                        &src.filename,
+                                        normalize_search_key(&src.filename),
+                                        &unique_title
+                                    ],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        }
+                    }
+
+                    for sref in &topic.source_refs {
+                        ctx.tx
+                            .execute(
+                                "INSERT INTO source_references
+                                 (id, source_version_id, locator_json, quote, availability, reason, created_at)
+                                 VALUES (?1, ?2, ?3, ?4,
+                                         CASE WHEN (SELECT is_missing FROM document_versions WHERE id = ?2) = 1
+                                              THEN 'missing' ELSE ?5 END, ?6, ?7)",
+                                params![
+                                    &sref.id,
+                                    &sref.source_version_id,
+                                    &sref.locator_json,
+                                    &sref.quote,
+                                    &sref.availability,
+                                    &sref.reason,
+                                    now
+                                ],
                             )
                             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                     }
 
-                    for node in &topic.entities {
+                    let mut node_revs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                    // Insert parent entities before children to satisfy `entities.parent_id` FK constraint (CRIT-4)
+                    let mut ordered_indices: Vec<usize> = Vec::with_capacity(topic.entities.len());
+                    let mut placed_ids: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(topic.entities.len());
+                    let mut remaining: Vec<usize> = (0..topic.entities.len()).collect();
+                    while !remaining.is_empty() {
+                        let mut next_rem = Vec::new();
+                        let mut progressed = false;
+                        for idx in remaining {
+                            let n = &topic.entities[idx];
+                            let parent_ready = n
+                                .parent_id
+                                .as_deref()
+                                .map(|pid| placed_ids.contains(pid))
+                                .unwrap_or(true);
+                            if parent_ready {
+                                ordered_indices.push(idx);
+                                placed_ids.insert(n.id.as_str());
+                                progressed = true;
+                            } else {
+                                next_rem.push(idx);
+                            }
+                        }
+                        if !progressed {
+                            ordered_indices.extend(next_rem);
+                            break;
+                        }
+                        remaining = next_rem;
+                    }
+                    let topic_titles: HashMap<_, _> = topic.entities.iter()
+                        .map(|node| (node.id.as_str(), node.title.as_str()))
+                        .collect();
+                    for idx in ordered_indices {
+                        let node = &topic.entities[idx];
                         let tpl_id = node.payload.as_ref().map(|p| p.template_id());
                         let rev_id = Uuid::new_v4().to_string();
                         let payload_val = node
                             .payload
                             .as_ref()
                             .map(|p| serde_json::to_value(p).unwrap())
-                            .unwrap_or_else(|| json!({ "title": node.title }));
+                            .unwrap_or_else(|| if node.kind == "ku" { json!({"statement":node.title}) } else { json!({ "title": node.title }) });
                         let p_json = serde_json::to_string(&payload_val).unwrap();
                         let p_hash = canonical_json_sha256(&payload_val);
 
+                        let ref_ids_json = serde_json::to_string(&node.source_ref_ids).unwrap_or_else(|_| "[]".into());
                         ctx.tx
                             .execute(
                                 "INSERT INTO entities
                                  (id, topic_id, parent_id, kind, template_id, sort_order, current_revision_id, recall_revision_id, status, origin, created_at, updated_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'valid', 'imported', ?8, ?8)",
-                                params![&node.id, &topic.id, &node.parent_id, &node.kind, tpl_id, node.sort_order, &rev_id, now],
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, 'imported', ?9, ?9)",
+                                params![&node.id, &topic.id, &node.parent_id, &node.kind, tpl_id, node.sort_order, &rev_id, &node.status, now],
                             )
                             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                         ctx.tx
                             .execute(
                                 "INSERT INTO content_revisions
-                                 (id, entity_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, created_at)
-                                 VALUES (?1, ?2, 'imported', 'semantic', ?3, ?4, ?5, ?5, ?6)",
-                                params![&rev_id, &node.id, &node.title, &p_json, &p_hash, now],
+                                 (id, entity_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, source_ref_ids_json, created_at)
+                                 VALUES (?1, ?2, 'imported', 'semantic', ?3, ?4, ?5, ?5, ?6, ?7)",
+                                params![&rev_id, &node.id, &node.title, &p_json, &p_hash, &ref_ids_json, now],
                             )
                             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        let group_kind = match node.kind.as_str() {
+                            "lesson" => Some("lesson"),
+                            "flashcard" | "question" | "game_content" => Some("practice"),
+                            _ => None,
+                        };
+                        if let Some(gk) = group_kind {
+                            let sub = tpl_id.unwrap_or(&unique_title);
+                            let parent_title = node.parent_id.as_ref()
+                                .and_then(|id| topic_titles.get(id.as_str()).copied());
+                            let title = cloze_index_title(&node.title, node.payload.as_ref(), parent_title);
+                            ctx.tx
+                                .execute(
+                                    "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
+                                    params![&node.id, &topic.id, gk, title.as_ref(), normalize_search_key(&title), sub],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        }
+                        node_revs.insert(node.id.clone(), rev_id);
+                        for sv in &node.source_version_ids {
+                            ctx.tx
+                                .execute(
+                                    "INSERT OR IGNORE INTO topic_documents (topic_id, source_version_id, linked_at)
+                                     VALUES (?1, ?2, ?3)",
+                                    params![&topic.id, sv, now],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        }
+                    }
+
+                    let node_kinds: HashMap<&str, &str> = topic
+                        .entities
+                        .iter()
+                        .map(|n| (n.id.as_str(), n.kind.as_str()))
+                        .collect();
+                    for node in &topic.entities {
+                        let Some(owner_rev) = node_revs.get(&node.id) else { continue };
+                        for dep in &node.dependency_ids {
+                            let Some(target_rev) = node_revs.get(dep) else { continue };
+                            let dep_kind = if node_kinds.get(dep.as_str()) == Some(&"ku") {
+                                "ku"
+                            } else {
+                                "linked_item"
+                            };
+                            ctx.tx
+                                .execute(
+                                    "INSERT OR IGNORE INTO content_dependencies
+                                     (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+                                     VALUES (?1, ?2, ?3, ?4)",
+                                    params![owner_rev, dep, target_rev, dep_kind],
+                                )
+                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        }
+                    }
+                    for node in &topic.entities {
+                        if let (Some(rev), Some(payload)) = (node_revs.get(&node.id), node.payload.as_ref()) {
+                            if matches!(payload, TemplatePayload::GT03 { .. } | TemplatePayload::GT04 { .. }) {
+                                crate::app_services::library_service::sync_linked_item_dependencies_with_policy(
+                                    &ctx.tx,&topic.id,&node.id,rev,payload,
+                                    crate::app_services::learning_service::CompletionReferencePolicy::PackageRestore,
+                                )?;
+                            }
+                        }
                     }
                     published.push(topic.id.clone());
                 }
 
-                ctx.tx
+                let updated = ctx
+                    .tx
                     .execute(
                         "UPDATE import_jobs
                          SET state = 'completed', stage = 'completed', job_version = job_version + 1,
                              published_topic_ids_json = ?1, updated_at = ?2
-                         WHERE id = ?3",
+                         WHERE id = ?3
+                           AND state NOT IN ('cancelled', 'completed', 'partial', 'failed', 'skipped', 'interrupted')",
                         params![serde_json::to_string(&published).unwrap(), now, job_id],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if updated == 0 {
+                    return Err(DomainError::new("JOB_CANCELLED", "Tác vụ đã bị hủy.", false));
+                }
 
                 ctx.emit_event("knowledge.changed", json!({ "topic_ids": published, "subtype": "import_json" }));
                 ctx.emit_event("import.job_finished", json!({ "job_id": job_id, "state": "completed", "topic_ids": published }));
                 read_task_job_view(&ctx.tx, job_id)
             },
         )?;
+        self.release_job_blob_with_gen(job_id, Some(expected_gen));
+        self.cleanup_job_checkpoints_with_gen(job_id, Some(expected_gen));
         Ok((view, events))
     }
+}
+
+fn validate_package_dependency_targets(package:&crate::infra::extractors::json_pkg::KnowledgePackageV1)->Result<(),DomainError> {
+    // Validate before remap: unknown dependency IDs would otherwise be discarded by the legacy codec.
+    for topic in &package.topics {
+        let ids:std::collections::HashSet<&str>=topic.entities.iter().map(|node|node.id.as_str()).collect();
+        for node in &topic.entities {
+            if node.dependency_ids.iter().any(|id|!ids.contains(id.as_str())) {
+                return Err(DomainError::new("INVALID_PACKAGE","Một dependency_ids không tồn tại trong cùng chủ đề.",false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ready_source_size(conn: &rusqlite::Connection, sha: &str) -> Result<Option<u64>, DomainError> {
+    conn.query_row(
+        "SELECT byte_length FROM source_blobs WHERE sha256 = ?1 AND state = 'ready'",
+        [sha],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))
 }
 
 fn resolve_unique_topic_title(
@@ -1216,8 +2194,20 @@ fn publish_synthesized_topic(
     now: i64,
 ) -> Result<Vec<Id>, DomainError> {
     let mut ku_rev_map: HashMap<Id, Id> = HashMap::new();
+    // Continue monotonic ordering when appending into an existing or grouped topic
+    let mut chapter_order: i64 = ctx
+        .tx
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM entities WHERE topic_id = ?1 AND kind = 'chapter' AND deleted_at IS NULL",
+            [topic_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let mut lesson_order;
 
     for ch in &synth.chapters {
+        chapter_order += 1;
+        lesson_order = 0;
         let ch_rev = Uuid::new_v4().to_string();
         let ch_payload = json!({ "title": ch.title });
         let ch_hash = canonical_json_sha256(&ch_payload);
@@ -1226,7 +2216,7 @@ fn publish_synthesized_topic(
                 "INSERT INTO entities
                  (id, topic_id, parent_id, kind, template_id, sort_order, current_revision_id, status, origin, created_at, updated_at)
                  VALUES (?1, ?2, NULL, 'chapter', NULL, ?3, ?4, 'valid', 'source', ?5, ?5)",
-                params![&ch.id, topic_id, ch.order, &ch_rev, now],
+                params![&ch.id, topic_id, chapter_order, &ch_rev, now],
             )
             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
         ctx.tx
@@ -1239,6 +2229,7 @@ fn publish_synthesized_topic(
             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
         for les in &ch.lessons {
+            lesson_order += 1;
             let les_rev = Uuid::new_v4().to_string();
             let les_payload = json!({ "title": les.title });
             let les_hash = canonical_json_sha256(&les_payload);
@@ -1247,7 +2238,7 @@ fn publish_synthesized_topic(
                     "INSERT INTO entities
                      (id, topic_id, parent_id, kind, template_id, sort_order, current_revision_id, status, origin, created_at, updated_at)
                      VALUES (?1, ?2, ?3, 'lesson', NULL, ?4, ?5, 'valid', 'source', ?6, ?6)",
-                    params![&les.id, topic_id, &ch.id, les.order, &les_rev, now],
+                    params![&les.id, topic_id, &ch.id, lesson_order, &les_rev, now],
                 )
                 .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
             ctx.tx
@@ -1355,14 +2346,26 @@ fn publish_synthesized_topic(
     }
 
     // Practice items: Flashcards, Q&A, Mini Games (FTS5 indexes ONLY safe metadata title — NEVER answers!)
+    let fc_base: i64 = ctx
+        .tx
+        .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entities WHERE topic_id = ?1 AND kind = 'flashcard' AND deleted_at IS NULL", [topic_id], |r| r.get(0))
+        .unwrap_or(0);
     for (idx, item) in synth.flashcards.iter().enumerate() {
-        insert_practice_item(ctx, topic_id, source_version_id, "flashcard", idx as i64, item, &ku_rev_map, now)?;
+        insert_practice_item(ctx, topic_id, source_version_id, "flashcard", fc_base + idx as i64, item, &ku_rev_map, now)?;
     }
+    let qa_base: i64 = ctx
+        .tx
+        .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entities WHERE topic_id = ?1 AND kind = 'question' AND deleted_at IS NULL", [topic_id], |r| r.get(0))
+        .unwrap_or(0);
     for (idx, item) in synth.questions.iter().enumerate() {
-        insert_practice_item(ctx, topic_id, source_version_id, "question", idx as i64, item, &ku_rev_map, now)?;
+        insert_practice_item(ctx, topic_id, source_version_id, "question", qa_base + idx as i64, item, &ku_rev_map, now)?;
     }
+    let gm_base: i64 = ctx
+        .tx
+        .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entities WHERE topic_id = ?1 AND kind = 'game_content' AND deleted_at IS NULL", [topic_id], |r| r.get(0))
+        .unwrap_or(0);
     for (idx, item) in synth.games.iter().enumerate() {
-        insert_practice_item(ctx, topic_id, source_version_id, "game_content", idx as i64, item, &ku_rev_map, now)?;
+        insert_practice_item(ctx, topic_id, source_version_id, "game_content", gm_base + idx as i64, item, &ku_rev_map, now)?;
     }
 
     // Coverage ledger
@@ -1445,12 +2448,49 @@ fn insert_practice_item(
         }
     }
 
-    // Safe metadata only in FTS5 (title only, zero answer text!)
+    // Record linked_item dependency for G-T03 (question_ref) and G-T04 (cloze_ref) so RULE-GATE tracks target health (H-11)
+    let linked_target = match &item.payload {
+        crate::domain::types::TemplatePayload::GT03 { question_ref: Some(r), .. } => Some(r.as_str()),
+        crate::domain::types::TemplatePayload::GT04 { cloze_ref: Some(r), .. } => Some(r.as_str()),
+        _ => None,
+    };
+    if let Some(target_id) = linked_target {
+        if let Ok(Some(target_rev)) = ctx
+            .tx
+            .query_row(
+                "SELECT current_revision_id FROM entities WHERE id = ?1",
+                [target_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|o| o.flatten())
+        {
+            let _ = ctx.tx.execute(
+                "INSERT OR IGNORE INTO content_dependencies (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+                 VALUES (?1, ?2, ?3, 'linked_item')",
+                params![&rev_id, target_id, &target_rev],
+            );
+        }
+    }
+
+    // Safe metadata only in FTS5 (cloze-safe title only, zero answer text! H-09)
+    let parent_title: Option<String> = ctx
+        .tx
+        .query_row(
+            "SELECT cr.title FROM entities e
+             JOIN content_revisions cr ON cr.id = e.current_revision_id
+             WHERE e.id = ?1",
+            [parent_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let fts_title = cloze_index_title(&item.title, Some(&item.payload), parent_title.as_deref());
     ctx.tx
         .execute(
             "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
              VALUES (?1, ?2, 'practice', ?3, ?4, ?5, '')",
-            params![&item.id, topic_id, &item.title, normalize_search_key(&item.title), item.payload.template_id()],
+            params![&item.id, topic_id, fts_title.as_ref(), normalize_search_key(&fts_title), item.payload.template_id()],
         )
         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
@@ -1520,6 +2560,14 @@ fn read_task_job_view(conn: &rusqlite::Connection, job_id: &str) -> Result<TaskJ
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    thread_local! {static REPROCESS_COMMIT_HOOK:std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {std::cell::RefCell::new(None)};}
+    pub(super) fn reprocess_commit_checkpoint(){let hook=REPROCESS_COMMIT_HOOK.with(|h|h.borrow_mut().take());if let Some(hook)=hook{hook();}}
+    #[test]
+    fn wave6_topic_deleted_after_extraction_cannot_publish_proposals() {
+      let d=tempdir().unwrap();let b=Arc::new(AppBootstrap::start(&d.path().join("data"),&d.path().join("cache")).unwrap());let svc=ImportService::new(b.clone());let source=d.path().join("source.md");std::fs::write(&source,"# Chapter\n## Lesson\nOriginal content for reprocessing.\n").unwrap();let handles=svc.register_native_paths(&[source]);let(batch,_)=svc.start_import("w6-race-import",None,&StartImportPayload{handle_ids:vec![handles[0].handle_id.clone()],target_mode:"separate".into(),target_folder_id:None,target_topic_id:None,group_title:None}).unwrap();let job=svc.process_job(&batch.job_ids[0]).unwrap().0;let topic=job.published_topic_ids[0].clone();let hook_boot=b.clone();let hook_topic=topic.clone();REPROCESS_COMMIT_HOOK.with(|slot|*slot.borrow_mut()=Some(Box::new(move||{hook_boot.db.lock_writer().unwrap().execute("UPDATE topics SET deleted_at=1 WHERE id=?1",[hook_topic]).unwrap();})));
+      let before:i64=b.db.lock_writer().unwrap().query_row("SELECT COUNT(*) FROM review_issues",[],|r|r.get(0)).unwrap();let error=svc.reprocess_document("w6-race-reprocess",None,&topic,None).unwrap_err();assert_eq!(error.code,"CONTENT_NOT_FOUND");let after:i64=b.db.lock_writer().unwrap().query_row("SELECT COUNT(*) FROM review_issues",[],|r|r.get(0)).unwrap();assert_eq!(after,before);
+    }
+
 
     #[test]
     fn end_to_end_markdown_import_duplicate_and_reprocess_proposals() {
@@ -1625,5 +2673,314 @@ mod tests {
         assert_eq!(j2.state, "completed");
         assert_eq!(j1.published_topic_ids.len(), 1);
         assert_eq!(j1.published_topic_ids, j2.published_topic_ids);
+    }
+
+    #[test]
+    fn json_package_import_populates_search_fts_and_gate_dependencies() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let svc = ImportService::new(boot.clone());
+        let lib = crate::app_services::library_service::LibraryService::new(boot.clone());
+
+        let json_path = dir.path().join("pkg.json");
+        let pkg_json = serde_json::json!({
+            "package_type": "knowledge",
+            "schema_version": 1,
+            "exported_at": "2026-11-25T10:00:00Z",
+            "topics": [{
+                "id": "top-json-1",
+                "title": "Hệ Thống Phân Tán",
+                "description": "Gói JSON kiểm thử FTS",
+                "kind": "structured",
+                "sources": [],
+                "entities": [
+                    { "id": "ch-j1", "parent_id": null, "kind": "chapter", "sort_order": 1, "title": "Chương 1", "dependency_ids": [], "source_version_ids": [] },
+                    { "id": "les-j1", "parent_id": "ch-j1", "kind": "lesson", "sort_order": 1, "title": "Bài 1 Raft Consensus", "dependency_ids": [], "source_version_ids": [] }
+                ]
+            }]
+        });
+        fs::write(&json_path, serde_json::to_vec(&pkg_json).unwrap()).unwrap();
+
+        let handles = svc.register_native_paths(&[json_path]);
+        let gen = boot.db.current_meta().unwrap().generation_id;
+        let (started, _) = svc
+            .start_import(
+                "req-json-fts",
+                Some(&gen),
+                &StartImportPayload {
+                    handle_ids: vec![handles[0].handle_id.clone()],
+                    target_mode: "separate".into(),
+                    target_folder_id: None,
+                    target_topic_id: None,
+                    group_title: None,
+                },
+            )
+            .unwrap();
+        let (done, _) = svc.process_job(&started.job_ids[0]).unwrap();
+        assert_eq!(done.state, "completed");
+
+        let hits = lib.search(Some(&gen), "Raft Consensus", 20).unwrap();
+        assert!(!hits.is_empty(), "JSON-imported lesson must be indexed in search_fts");
+    }
+
+    #[test]
+    fn process_job_marks_failed_when_commit_step_fails() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let svc = ImportService::new(boot.clone());
+        let md_path = dir.path().join("Note.md");
+        fs::write(&md_path, "# Chương 1\n## Bài 1\nNội dung hợp lệ.\n").unwrap();
+        let handles = svc.register_native_paths(&[md_path]);
+        let gen = boot.db.current_meta().unwrap().generation_id;
+        let (started, _) = svc
+            .start_import(
+                "req-fail-term",
+                Some(&gen),
+                &StartImportPayload {
+                    handle_ids: vec![handles[0].handle_id.clone()],
+                    target_mode: "separate".into(),
+                    target_folder_id: None,
+                    target_topic_id: None,
+                    group_title: None,
+                },
+            )
+            .unwrap();
+        // Force CP8 commit failure at step `committing` and verify terminal 'failed' state (F2)
+        {
+            let conn = boot.db.lock_writer().unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_cp8_commit
+                 BEFORE INSERT ON document_versions
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated commit failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let (done, events) = svc.process_job(&started.job_ids[0]).unwrap();
+        {
+            let conn = boot.db.lock_writer().unwrap();
+            let _ = conn.execute_batch("DROP TRIGGER IF EXISTS fail_cp8_commit;");
+        }
+        assert_eq!(done.state, "failed");
+        assert!(events.iter().any(|e| e.event_type == "import.job_finished"));
+    }
+
+    #[test]
+    fn json_package_can_import_twice_and_missing_sibling_does_not_abort_batch() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let svc = ImportService::new(boot.clone());
+
+        let json_path = dir.path().join("DoubleImport.json");
+        let pkg = json!({
+            "package_type": "knowledge",
+            "schema_version": 1,
+            "exported_at": "2026-11-25T10:00:00Z",
+            "topics": [{
+                "id": "top-dup-1",
+                "title": "Gói Lặp",
+                "description": "",
+                "kind": "structured",
+                "sources": [],
+                "entities": [
+                    { "id": "ch-1", "parent_id": null, "kind": "chapter", "sort_order": 1, "title": "Chương 1", "dependency_ids": [], "source_version_ids": [] }
+                ]
+            }]
+        });
+        fs::write(&json_path, serde_json::to_vec(&pkg).unwrap()).unwrap();
+        let gen = boot.db.current_meta().unwrap().generation_id;
+
+        // First & second JSON package imports both succeed cleanly (H10)
+        for i in 1..=2 {
+            let h = svc.register_native_paths(&[json_path.clone()]);
+            let (st, _) = svc
+                .start_import(
+                    &format!("req-json-twice-{i}"),
+                    Some(&gen),
+                    &StartImportPayload {
+                        handle_ids: vec![h[0].handle_id.clone()],
+                        target_mode: "separate".into(),
+                        target_folder_id: None,
+                        target_topic_id: None,
+                        group_title: None,
+                    },
+                )
+                .unwrap();
+            let (done, _) = svc.process_job(&st.job_ids[0]).unwrap();
+            assert_eq!(done.state, "completed");
+        }
+
+        // Batch with 1 deleted file and 1 valid file keeps valid file in queue and records rejected row (M2)
+        let good = dir.path().join("Good.md");
+        let vanish = dir.path().join("Vanish.md");
+        fs::write(&good, "# C1\n## B1\nKhái niệm là cốt lõi.\n").unwrap();
+        fs::write(&vanish, "# C1\n## B1\nSẽ bị xóa.\n").unwrap();
+        let handles = svc.register_native_paths(&[good, vanish.clone()]);
+        fs::remove_file(&vanish).unwrap();
+        let (res, _) = svc
+            .start_import(
+                "req-partial-batch",
+                Some(&gen),
+                &StartImportPayload {
+                    handle_ids: handles.iter().map(|h| h.handle_id.clone()).collect(),
+                    target_mode: "separate".into(),
+                    target_folder_id: None,
+                    target_topic_id: None,
+                    group_title: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(res.job_ids.len(), 1);
+        assert_eq!(res.rejected_rows.len(), 1);
+
+        // CRIT-4: Full Export -> Import JSON round-trip succeeds with PRAGMA foreign_keys = ON
+        let (good_done, _) = svc.process_job(&res.job_ids[0]).unwrap();
+        let exported_tid = good_done.published_topic_ids[0].clone();
+        let lib = crate::app_services::library_service::LibraryService::new(boot.clone());
+        let export_path = dir.path().join("RoundTripExport.json");
+        lib.export_knowledge_json(Some(&gen), &[exported_tid], &export_path).unwrap();
+        let rt_h = svc.register_native_paths(&[export_path]);
+        let (rt_st, _) = svc
+            .start_import(
+                "req-rt-json",
+                Some(&gen),
+                &StartImportPayload {
+                    handle_ids: vec![rt_h[0].handle_id.clone()],
+                    target_mode: "separate".into(),
+                    target_folder_id: None,
+                    target_topic_id: None,
+                    group_title: None,
+                },
+            )
+            .unwrap();
+        let (rt_done, _) = svc.process_job(&rt_st.job_ids[0]).unwrap();
+        assert_eq!(rt_done.state, "completed");
+        assert_eq!(rt_done.published_topic_ids.len(), 1);
+    }
+
+    #[test]
+    fn regression_wave2_json_forward_ref_waiting_guard_and_reprocess() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let svc = ImportService::new(boot.clone());
+        let gen = boot.db.current_meta().unwrap().generation_id;
+
+        // C-02 & H-12: JSON package with G-T03 declared BEFORE its referenced Q-T01 + KU dep
+        let fwd_path = dir.path().join("ForwardRef.json");
+        let pkg = json!({
+            "package_type": "knowledge",
+            "schema_version": 1,
+            "exported_at": "2026-11-25T10:00:00Z",
+            "topics": [{
+                "id": "top-fwd",
+                "title": "Forward Ref Topic",
+                "description": "",
+                "kind": "structured",
+                "sources": [],
+                "entities": [
+                    { "id": "ch-1", "parent_id": null, "kind": "chapter", "sort_order": 1, "title": "Chương 1", "dependency_ids": [], "source_version_ids": [] },
+                    { "id": "les-1", "parent_id": "ch-1", "kind": "lesson", "sort_order": 1, "title": "Bài 1", "dependency_ids": [], "source_version_ids": [] },
+                    { "id": "ku-1", "parent_id": "les-1", "kind": "ku", "sort_order": 1, "title": "KU 1", "dependency_ids": [], "source_version_ids": [] },
+                    {
+                        "id": "g3-1",
+                        "parent_id": "les-1",
+                        "kind": "game_content",
+                        "sort_order": 2,
+                        "title": "Game tìm đáp án",
+                        "payload": { "template_id": "G-T03", "question_ref": "q1-1" },
+                        "dependency_ids": ["ku-1", "q1-1"],
+                        "source_version_ids": []
+                    },
+                    {
+                        "id": "q1-1",
+                        "parent_id": "les-1",
+                        "kind": "question",
+                        "sort_order": 3,
+                        "title": "Câu hỏi gốc",
+                        "payload": {
+                            "template_id": "Q-T01",
+                            "question": "Rust bảo vệ bộ nhớ bằng gì?",
+                            "options": [
+                                { "id": "a", "text": "Ownership" },
+                                { "id": "b", "text": "GC" }
+                            ],
+                            "correct_id": "a"
+                        },
+                        "dependency_ids": ["ku-1"],
+                        "source_version_ids": []
+                    }
+                ]
+            }]
+        });
+        fs::write(&fwd_path, serde_json::to_vec(&pkg).unwrap()).unwrap();
+        let h = svc.register_native_paths(&[fwd_path]);
+        let (st, _) = svc
+            .start_import(
+                "req-fwd-1",
+                Some(&gen),
+                &StartImportPayload {
+                    handle_ids: vec![h[0].handle_id.clone()],
+                    target_mode: "separate".into(),
+                    target_folder_id: None,
+                    target_topic_id: None,
+                    group_title: None,
+                },
+            )
+            .unwrap();
+        let (done, _) = svc.process_job(&st.job_ids[0]).unwrap();
+        assert_eq!(done.state, "completed");
+        let tid = &done.published_topic_ids[0];
+        let (ku_deps, linked_deps): (i64, i64) = boot
+            .db
+            .with_read(Some(&gen), |c, _| {
+                let ku_c: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM content_dependencies cd JOIN content_revisions cr ON cr.id = cd.owner_revision_id JOIN entities e ON e.id = cr.entity_id WHERE e.topic_id = ?1 AND cd.dep_kind = 'ku'",
+                    [tid],
+                    |r| r.get(0),
+                ).unwrap();
+                let li_c: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM content_dependencies cd JOIN content_revisions cr ON cr.id = cd.owner_revision_id JOIN entities e ON e.id = cr.entity_id WHERE e.topic_id = ?1 AND cd.dep_kind = 'linked_item'",
+                    [tid],
+                    |r| r.get(0),
+                ).unwrap();
+                Ok((ku_c, li_c))
+            })
+            .unwrap()
+            .1;
+        assert!(ku_deps >= 2, "expected KU dependencies preserved");
+        assert_eq!(linked_deps, 1, "expected linked_item dependency for G-T03 -> Q-T01");
+
+        // H-18: process_job refuses to bypass waiting_duplicate state
+        let md = dir.path().join("Multi.md");
+        fs::write(&md, "# Chương 1\n## Bài 1\nKhái niệm A là nền tảng.\n## Bài 2\nKhái niệm B là mở rộng.\n").unwrap();
+        let hm = svc.register_native_paths(&[md.clone()]);
+        let (sm1, _) = svc.start_import("req-m1", Some(&gen), &StartImportPayload {
+            handle_ids: vec![hm[0].handle_id.clone()],
+            target_mode: "separate".into(),
+            target_folder_id: None,
+            target_topic_id: None,
+            group_title: None,
+        }).unwrap();
+        let (dm1, _) = svc.process_job(&sm1.job_ids[0]).unwrap();
+        assert_eq!(dm1.state, "completed");
+
+        // Second import of identical file enters waiting_duplicate; calling process_job again must keep it waiting_duplicate
+        let hm2 = svc.register_native_paths(&[md]);
+        let (sm2, _) = svc.start_import("req-m2", Some(&gen), &StartImportPayload {
+            handle_ids: vec![hm2[0].handle_id.clone()],
+            target_mode: "separate".into(),
+            target_folder_id: None,
+            target_topic_id: None,
+            group_title: None,
+        }).unwrap();
+        let (wait1, _) = svc.process_job(&sm2.job_ids[0]).unwrap();
+        assert_eq!(wait1.state, "waiting_duplicate");
+        let (wait2, _) = svc.process_job(&sm2.job_ids[0]).unwrap();
+        assert_eq!(wait2.state, "waiting_duplicate");
+
+        // H-13: reprocess_document on multi-lesson topic produces proposals cleanly
+        let (props, _) = svc.reprocess_document("req-reproc-multi", Some(&gen), &dm1.published_topic_ids[0], None).unwrap();
+        assert!(props.len() >= 2, "expected proposals for both lessons");
     }
 }

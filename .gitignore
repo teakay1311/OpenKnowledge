@@ -6,3 +6,6 @@ app/src-tauri/gen/
 app/test-results/
 app/playwright-report/
 app/.visual-output/
+
+# Local release installers
+/release/

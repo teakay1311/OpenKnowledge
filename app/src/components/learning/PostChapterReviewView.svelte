@@ -5,6 +5,7 @@
   interface Props {
     chapterOrder?: number;
     flashcardCount?: number;
+    flashcardAction?: "resume" | "scheduled" | "extra" | "unavailable";
     qaCount?: number;
     gameTypeCount?: number;
     onStartFlashcard?: () => void;
@@ -18,6 +19,7 @@
   let {
     chapterOrder = 1,
     flashcardCount = 12,
+    flashcardAction,
     qaCount = 10,
     gameTypeCount = 3,
     onStartFlashcard,
@@ -44,25 +46,25 @@
     <div class="post-ch__row">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Flashcard</div>
-        <div class="t-caption t-text-muted">{flashcardCount} thẻ ghi nhớ · Chưa luyện</div>
+        <div class="t-caption t-text-muted">{flashcardCount} thẻ ghi nhớ · {flashcardAction === 'resume' ? 'Đang ôn' : flashcardAction === 'extra' ? 'Đã có lịch' : flashcardAction === 'unavailable' ? 'Chưa khả dụng' : 'Chưa luyện'}</div>
       </div>
-      <Button variant="primary" size="sm" onclick={onStartFlashcard}>Bắt đầu</Button>
+      <Button variant="primary" size="sm" disabled={flashcardCount <= 0 || flashcardAction === 'unavailable'} onclick={onStartFlashcard}>{flashcardAction === 'resume' ? 'Tiếp tục' : flashcardAction === 'extra' ? 'Ôn lại' : 'Bắt đầu'}</Button>
     </div>
 
     <div class="post-ch__row post-ch__row--bordered">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Q&amp;A</div>
-        <div class="t-caption t-text-muted">{qaCount} câu hỏi · Chưa luyện</div>
+        <div class="t-caption t-text-muted">{qaCount} câu hỏi · {qaCount > 0 ? 'Sẵn sàng luyện' : 'Chưa có câu hỏi'}</div>
       </div>
-      <Button variant="secondary" size="sm" onclick={onStartQa}>Bắt đầu</Button>
+      <Button variant="secondary" size="sm" disabled={qaCount <= 0} onclick={onStartQa}>Bắt đầu</Button>
     </div>
 
     <div class="post-ch__row post-ch__row--bordered">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Mini Game</div>
-        <div class="t-caption t-text-muted">{gameTypeCount} loại game phù hợp · Chưa luyện</div>
+        <div class="t-caption t-text-muted">{gameTypeCount} loại game phù hợp · {gameTypeCount > 0 ? 'Sẵn sàng luyện' : 'Chưa có game'}</div>
       </div>
-      <Button variant="secondary" size="sm" onclick={onStartGame}>Chọn game</Button>
+      <Button variant="secondary" size="sm" disabled={gameTypeCount <= 0} onclick={onStartGame}>Chọn game</Button>
     </div>
   </div>
 

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import Button from '../primitives/Button.svelte';
   import Icon, { type IconName } from '../primitives/Icon.svelte';
   import ProgressBar from '../primitives/ProgressBar.svelte';
@@ -48,73 +51,73 @@
     secondary?: string;
   }
 
-  const PRESETS: Record<Exclude<CommonStateVariant, 'toast-tooltip'>, StatePreset> = {
+  const PRESETS: Record<Exclude<CommonStateVariant, 'toast-tooltip'>, StatePreset> = $derived({
     empty: {
       icon: 'book-open',
       tone: 'accent',
-      title: 'Bắt đầu kiến thức đầu tiên',
-      description: 'Nhập tài liệu PDF, DOCX, Markdown, TXT hoặc JSON để tự động chuẩn bị lộ trình học.',
-      primary: '+ Nhập tài liệu',
+      title: t("Bắt đầu kiến thức đầu tiên"),
+      description: t("Nhập tài liệu PDF, DOCX, Markdown, TXT hoặc JSON để tự động chuẩn bị lộ trình học."),
+      primary: t("+ Nhập tài liệu"),
     },
     loading: {
       icon: 'loader',
       tone: 'neutral',
-      title: 'Đang tải không gian học tập…',
-      description: 'Ứng dụng đang đọc dữ liệu cục bộ trên máy Mac.',
+      title: t("Đang tải không gian học tập…"),
+      description: t("Ứng dụng đang đọc dữ liệu cục bộ trên máy Mac."),
     },
     error: {
       icon: 'alert-circle',
       tone: 'error',
-      title: 'Không thể đọc dữ liệu',
-      description: 'Đã xảy ra lỗi khi đọc kho kiến thức cục bộ. Dữ liệu hiện có vẫn được giữ nguyên.',
-      primary: 'Thử lại',
+      title: t("Không thể đọc dữ liệu"),
+      description: t("Đã xảy ra lỗi khi đọc kho kiến thức cục bộ. Dữ liệu hiện có vẫn được giữ nguyên."),
+      primary: t("Thử lại"),
     },
     no_due: {
       icon: 'check-circle',
       tone: 'success',
-      title: 'Đã hết thẻ đến hạn hôm nay',
-      description: 'Bạn có thể học thẻ mới đủ điều kiện hoặc ôn thêm các thẻ đã lên lịch.',
-      primary: 'Học thẻ mới',
-      secondary: 'Ôn thêm',
+      title: t("Đã hết thẻ đến hạn hôm nay"),
+      description: t("Bạn có thể học thẻ mới đủ điều kiện hoặc ôn thêm các thẻ đã lên lịch."),
+      primary: t("Học thẻ mới"),
+      secondary: t("Ôn thêm"),
     },
     partial: {
       icon: 'alert-triangle',
       tone: 'warning',
-      title: 'Một phần nội dung đã sẵn sàng',
-      description: 'Bạn có thể học ngay phần hợp lệ; các phần chưa rõ được giữ tại Phần cần kiểm tra.',
-      primary: 'Học phần hợp lệ',
-      secondary: 'Phần cần kiểm tra',
+      title: t("Một phần nội dung đã sẵn sàng"),
+      description: t("Bạn có thể học ngay phần hợp lệ; các phần chưa rõ được giữ tại Phần cần kiểm tra."),
+      primary: t("Học phần hợp lệ"),
+      secondary: t("Phần cần kiểm tra"),
     },
     no_game: {
       icon: 'gamepad',
       tone: 'neutral',
-      title: 'Chưa có trò chơi phù hợp cho chương này',
-      description: 'Dữ liệu hiện có chưa đủ điều kiện tạo vòng chơi chính xác. Hãy dùng Flashcard hoặc Q&A.',
-      primary: 'Quay về ôn luyện',
+      title: t("Chưa có trò chơi phù hợp cho chương này"),
+      description: t("Dữ liệu hiện có chưa đủ điều kiện tạo vòng chơi chính xác. Hãy dùng Flashcard hoặc Q&A."),
+      primary: t("Quay về ôn luyện"),
     },
     locked: {
       icon: 'lock',
       tone: 'warning',
-      title: 'Chưa mở khóa ôn luyện',
-      description: 'Hoàn thành toàn bộ bài học bắt buộc và Tổng kết chương để mở Flashcard, Q&A và Mini Game.',
-      primary: 'Học tiếp nội dung',
+      title: t("Chưa mở khóa ôn luyện"),
+      description: t("Hoàn thành toàn bộ bài học bắt buộc và Tổng kết chương để mở Flashcard, Q&A và Mini Game."),
+      primary: t("Học tiếp nội dung"),
     },
     saved: {
       icon: 'check-circle',
       tone: 'success',
-      title: 'Phiên học đã được lưu',
-      description: 'Tiến độ gần nhất đã được ghi cục bộ. Bạn có thể tiếp tục bất kỳ lúc nào.',
-      primary: 'Tiếp tục học',
+      title: t("Phiên học đã được lưu"),
+      description: t("Tiến độ gần nhất đã được ghi cục bộ. Bạn có thể tiếp tục bất kỳ lúc nào."),
+      primary: t("Tiếp tục học"),
     },
     'save-error': {
       icon: 'alert-circle',
       tone: 'error',
-      title: 'Chưa thể lưu tiến độ',
-      description: 'Nội dung vừa nhập vẫn được giữ tạm. Hãy thử lưu lại trước khi rời màn hình.',
-      primary: 'Thử lưu lại',
-      secondary: 'Ở lại',
+      title: t("Chưa thể lưu tiến độ"),
+      description: t("Nội dung vừa nhập vẫn được giữ tạm. Hãy thử lưu lại trước khi rời màn hình."),
+      primary: t("Thử lưu lại"),
+      secondary: t("Ở lại"),
     },
-  };
+  });
 
   const preset = $derived(variant === 'toast-tooltip' ? null : PRESETS[variant]);
 </script>
@@ -122,8 +125,8 @@
 {#if variant === 'toast-tooltip'}
   <div class="k-toast-demo" data-ui-id="UI-046">
     <div class="k-toast-demo__row">
-      <Tooltip text="Ẩn/hiện thanh bên" shortcut="⌘B" forceOpen>
-        <Button variant="secondary">Thanh bên</Button>
+      <Tooltip text={t("Ẩn/hiện thanh bên")} shortcut="⌘B" forceOpen>
+        <Button variant="secondary">{t("Thanh bên")}</Button>
       </Tooltip>
     </div>
     <ToastHost
@@ -131,15 +134,15 @@
         {
           id: 'p1',
           variant: 'success',
-          title: 'Đã lưu tiến độ học tập',
-          description: 'Tự động ẩn sau 3 giây.',
+          title: t("Đã lưu tiến độ học tập"),
+          description: t("Tự động ẩn sau 3 giây."),
         },
         {
           id: 'p2',
           variant: 'error',
-          title: 'Chưa thể lưu thay đổi',
-          description: 'Giữ đến khi xử lý hoặc đóng.',
-          actionLabel: 'Thử lại',
+          title: t("Chưa thể lưu thay đổi"),
+          description: t("Giữ đến khi xử lý hoặc đóng."),
+          actionLabel: t("Thử lại"),
           onAction: () => {},
         },
       ]}
@@ -155,7 +158,7 @@
       <p class="k-state__desc">{description ?? preset.description}</p>
       {#if variant === 'loading'}
         <div class="k-state__bar">
-          <ProgressBar value={null} height={6} ariaLabel="Đang tải dữ liệu" />
+          <ProgressBar value={null} height={6} ariaLabel={t("Đang tải dữ liệu")} />
         </div>
       {/if}
       {#if primaryLabel ?? preset.primary}

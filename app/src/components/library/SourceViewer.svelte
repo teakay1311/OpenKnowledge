@@ -1,4 +1,10 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+  import { tick, onMount, untrack } from 'svelte';
+  import ImportDialogs from '../common/ImportDialogs.svelte';
+  import { IpcCallError } from '../../lib/ipc/client';
   import IconButton from '../primitives/IconButton.svelte';
   import Button from '../primitives/Button.svelte';
   import Icon from '../primitives/Icon.svelte';
@@ -14,57 +20,143 @@
     onOpenExternal?: () => void;
     onOpenLibrary?: () => void;
     onClose: () => void;
+    onContentShown?: (sourceId: string) => void;
   }
 
   let {
     sourceVersionId = null,
-    filename = 'Prompt.pdf',
-    page = 7,
-    totalPages = 24,
+    filename = '',
+    page = 1,
+    totalPages = 1,
     missing = false,
     onOpenExternal,
     onOpenLibrary,
     onClose,
+    onContentShown,
   }: Props = $props();
 
-  let currentPage = $state(7);
+  let currentPage = $state(1);
   let zoom = $state(100);
+  let findInput = $state<HTMLInputElement | undefined>();
+  onMount(() => {
+    const openFind = async () => { showFind = true; await tick(); findInput?.focus(); findInput?.select(); };
+    window.addEventListener('knowledge:source-find', openFind);
+    return () => window.removeEventListener('knowledge:source-find', openFind);
+  });
   let showFind = $state(false);
   let findText = $state('');
+  let debouncedFind = $state('');
   let rendered = $state<SourcePageRender | null>(null);
+  let lastSourceVersionId: string | null = null;
+  let password: string | null = null;
+  let unlockAttempt = $state(0);
+  let pdfLock = $state<'POP-04' | 'POP-04-wrong' | null>(null);
+  let renderError = $state<string | null>(null);
 
   $effect(() => {
+    const srcChanged = sourceVersionId !== lastSourceVersionId;
+    lastSourceVersionId = sourceVersionId;
     currentPage = page;
+    if (srcChanged) {
+      rendered = null;
+      zoom = 100;
+      findText = '';
+      debouncedFind = '';
+      password = null;
+      pdfLock = null;
+      renderError = null;
+    }
   });
 
   $effect(() => {
-    if (!sourceVersionId || !isTauriRuntime()) {
-      rendered = null;
+    const q = findText;
+    if (!q.trim()) {
+      debouncedFind = '';
       return;
     }
-    let cancelled = false;
-    void ipcCommands
-      .renderSourcePage(sourceVersionId, currentPage, zoom)
-      .then((res) => {
-        if (!cancelled) rendered = res;
-      })
-      .catch(() => {
-        if (!cancelled) rendered = null;
-      });
-    return () => {
-      cancelled = true;
-    };
+    const timer = setTimeout(() => {
+      debouncedFind = q;
+    }, 150);
+    return () => clearTimeout(timer);
   });
+
+  let renderSequence = 0;
+  async function loadPage(sourceId: string, requestedPage: number, requestedZoom: number, secret: string | null) {
+    const sequence = ++renderSequence;
+    renderError = null;
+    try {
+      const res = await ipcCommands.renderSourcePage(sourceId, requestedPage, requestedZoom, secret);
+      if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
+      pdfLock = null; rendered = res;
+      const maxPage = Math.max(1, res.total_pages || 1);
+      currentPage = Math.min(Math.max(1,currentPage),maxPage);
+      if (!res.is_missing && (res.image_data_url || res.text_content?.trim())) {
+        await tick();
+        if (sequence === renderSequence && sourceVersionId === sourceId) onContentShown?.(sourceId);
+      }
+    } catch (error) {
+      if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
+      rendered = null;
+      if (error instanceof IpcCallError && ['PDF_PASSWORD_REQUIRED','PDF_PASSWORD_INVALID'].includes(error.code)) {
+        pdfLock = error.code === 'PDF_PASSWORD_INVALID' ? 'POP-04-wrong' : 'POP-04';
+        password = null; unlockAttempt++;
+      } else {
+        pdfLock = null;
+        renderError = error instanceof Error ? error.message : t("Không thể đọc tài liệu nguồn.");
+      }
+    }
+  }
+  $effect(() => {
+    const sourceId = sourceVersionId;
+    if (!sourceId || !isTauriRuntime()) { rendered = null; return; }
+    void loadPage(sourceId,currentPage,zoom,untrack(() => password));
+    return () => { renderSequence++; };
+  });
+  async function handlePassword(action: string, payload?: Record<string, unknown>) {
+    if (action === 'skip') { renderSequence++; password = null; onClose(); }
+    else if (action === 'unlock' && sourceVersionId && typeof payload?.password === 'string' && payload.password.length > 0) {
+      password = payload.password;
+      await loadPage(sourceVersionId,currentPage,zoom,password);
+    }
+  }
 
   const effectiveMissing = $derived(missing || Boolean(rendered?.is_missing));
   const effectiveFilename = $derived(rendered?.filename || filename);
   const effectiveTotalPages = $derived(rendered?.total_pages || totalPages);
+
+  type TextMatchSegment = { text: string; hit: boolean };
+  const findQuery = $derived(debouncedFind.trim());
+  const textMatchInfo = $derived.by(() => {
+    const raw = rendered?.text_content ?? '';
+    if (!raw || !findQuery) {
+      return { segments: [{ text: raw, hit: false }] as TextMatchSegment[], count: 0 };
+    }
+    const lowerRaw = raw.toLowerCase();
+    const lowerQ = findQuery.toLowerCase();
+    const segments: TextMatchSegment[] = [];
+    let cursor = 0;
+    let count = 0;
+    while (cursor < raw.length) {
+      const idx = lowerRaw.indexOf(lowerQ, cursor);
+      if (idx === -1) {
+        segments.push({ text: raw.slice(cursor), hit: false });
+        break;
+      }
+      if (idx > cursor) {
+        segments.push({ text: raw.slice(cursor, idx), hit: false });
+      }
+      segments.push({ text: raw.slice(idx, idx + findQuery.length), hit: true });
+      count += 1;
+      cursor = idx + findQuery.length;
+    }
+    return { segments, count };
+  });
 </script>
 
-<aside class="sv" aria-label="Xem tài liệu nguồn" data-ui-id="UI-009" data-state={effectiveMissing ? 'missing-source' : 'default'}>
+<aside class="sv" aria-label={t("Xem tài liệu nguồn")} data-ui-id="UI-009" data-state={effectiveMissing ? 'missing-source' : 'default'}>
   <div class="sv__head">
     <span class="sv__title">{effectiveFilename}</span>
-    <IconButton icon="x" ariaLabel="Đóng xem nguồn" actionId="UI-009.close" onclick={onClose} />
+    <IconButton icon="x" ariaLabel={t("Đóng xem nguồn")} actionId="UI-009.close" onclick={onClose} />
   </div>
 
   {#if effectiveMissing}
@@ -72,14 +164,14 @@
       <div class="sv__missing-icon">
         <Icon name="alert-triangle" size={24} />
       </div>
-      <h3 class="t-card-title">Nguồn không khả dụng</h3>
+      <h3 class="t-card-title">{t("Nguồn không khả dụng")}</h3>
       <p class="t-muted">
-        Không tìm thấy bản lưu tài liệu nguồn để đối chiếu. Nội dung học hợp lệ vẫn sử dụng bình thường.
+        {t("Không tìm thấy bản lưu tài liệu nguồn để đối chiếu. Nội dung học hợp lệ vẫn sử dụng bình thường.")}
       </p>
       <div class="sv__missing-btns">
-        <Button variant="secondary" onclick={onClose}>Đóng</Button>
+        <Button variant="secondary" onclick={onClose}>{t("Đóng")}</Button>
         {#if onOpenLibrary}
-          <Button variant="primary" onclick={onOpenLibrary}>Mở Thư viện</Button>
+          <Button variant="primary" onclick={onOpenLibrary}>{t("Mở Thư viện")}</Button>
         {/if}
       </div>
     </div>
@@ -91,7 +183,7 @@
             type="button"
             class="sv__tool-btn"
             disabled={currentPage <= 1}
-            aria-label="Trang trước"
+            aria-label={t("Trang trước")}
             data-action-id="UI-009.page-prev"
             onclick={() => (currentPage = Math.max(1, currentPage - 1))}
           >
@@ -112,7 +204,7 @@
           <button
             type="button"
             class="sv__tool-btn"
-            aria-label="Thu nhỏ"
+            aria-label={t("Thu nhỏ")}
             onclick={() => (zoom = Math.max(50, zoom - 10))}
           >
             −
@@ -121,57 +213,87 @@
           <button
             type="button"
             class="sv__tool-btn"
-            aria-label="Phóng to"
+            aria-label={t("Phóng to")}
             onclick={() => (zoom = Math.min(200, zoom + 10))}
           >
             +
           </button>
         </div>
-        <button type="button" class="sv__accent-link" data-action-id="UI-009.open-external" onclick={onOpenExternal}>
-          Mở ngoài
-        </button>
+        {#if onOpenExternal}
+          <button type="button" class="sv__accent-link" data-action-id="UI-009.open-external" onclick={onOpenExternal}>
+            {t("Mở ngoài")}
+          </button>
+        {/if}
       </div>
 
       <div class="sv__tool-row">
-        <button type="button" class="sv__accent-link" onclick={() => (zoom = 100)}>Vừa chiều rộng</button>
-        <button type="button" class="sv__accent-link" onclick={() => (showFind = !showFind)}>Tìm trong nguồn</button>
+        <button type="button" class="sv__accent-link" onclick={() => (zoom = 100)}>{t("Vừa chiều rộng")}</button>
+        <button type="button" class="sv__accent-link" onclick={() => (showFind = !showFind)}>{t("Tìm trong nguồn")}</button>
       </div>
 
       {#if showFind}
-        <input
-          type="search"
-          class="sv__find"
-          placeholder="Tìm văn bản trong nguồn (⌘F)…"
-          bind:value={findText}
-        />
+        <div class="sv__find-row">
+          <input
+            type="search"
+            class="sv__find"
+            bind:this={findInput}
+            placeholder={t("Tìm văn bản trong nguồn (⌘F)…")}
+            bind:value={findText}
+          />
+          {#if findQuery}
+            <span class="t-caption t-text-muted">{textMatchInfo.count} {t("kết quả")}</span>
+          {/if}
+        </div>
       {/if}
     </div>
 
     <div class="sv__body">
       <div class="sv__page">
-        {#if rendered?.image_data_url}
+        {#if renderError}
+          <p class="t-body-sm t-text-muted" role="status">{renderError}</p>
+        {:else if rendered?.image_data_url}
           <img
             src={rendered.image_data_url}
             alt={`Trang ${currentPage} — ${effectiveFilename}`}
             class="sv__pdf-img"
             style:width={`${zoom}%`}
           />
-        {:else if rendered?.text_content}
-          <pre class="sv__doc-pre">{rendered.text_content}</pre>
+        {:else if rendered?.text_content !== undefined && rendered?.text_content !== null}
+          {#if rendered.text_content.trim().length > 0}
+            <pre class="sv__doc-pre" style:font-size={`${Math.round((14 * zoom) / 100)}px`}>{#each textMatchInfo.segments as seg}{#if seg.hit}<mark class="sv__mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}</pre>
+          {:else}
+            <div class="sv__empty">
+              <Icon name="file-text" size={24} />
+              <p class="t-card-title">{t("Chưa có nội dung văn bản")}</p>
+              <p class="t-caption t-text-muted">{t("Tài liệu không có văn bản trích xuất được để hiển thị trực tiếp.")}</p>
+            </div>
+          {/if}
         {:else}
-          <h3 class="sv__doc-h">2. Context</h3>
-          <p class="sv__doc-p sv__doc-highlight">
-            Context provides background information to help the model understand the request.
-          </p>
-          <p class="sv__doc-p">
-            The context may contain relevant details about the task, expected output and constraints.
-          </p>
+          <div class="sv__empty">
+            <Icon name="file-text" size={24} />
+            <p class="t-card-title">{t("Chưa có bản xem trước")}</p>
+            <p class="t-caption t-text-muted">
+              {sourceVersionId
+                ? t("Không thể hiển thị trang nguồn này. Bạn có thể mở tài liệu gốc bên ngoài ứng dụng.")
+                : t("Tài liệu nguồn chưa được liên kết với chủ đề này.")}
+            </p>
+          </div>
         {/if}
         <span class="sv__doc-page-num">{currentPage}</span>
       </div>
     </div>
   {/if}
 </aside>
+
+{#if pdfLock}
+  <ImportDialogs
+    kind={pdfLock}
+    filename={effectiveFilename}
+    jobId={String(unlockAttempt)}
+    onAction={handlePassword}
+    onClose={() => { password = null; onClose(); }}
+  />
+{/if}
 
 <style>
   .sv {
@@ -263,12 +385,15 @@
 
   .sv__body {
     flex: 1;
-    overflow-y: auto;
+    overflow: auto;
     padding: 16px;
   }
 
   .sv__page {
     min-height: 460px;
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
     background: #FFFFFF;
     border: 1px solid var(--border);
     border-radius: var(--radius-button);
@@ -278,23 +403,15 @@
     gap: 14px;
   }
 
-  .sv__doc-h {
-    font-size: 18px;
-    font-weight: 600;
-    color: #292925;
-  }
-
-  .sv__doc-p {
-    font-size: 14px;
-    line-height: 1.55;
-    color: #292925;
-  }
-
-  .sv__doc-highlight {
-    background: #F1E3BC;
-    color: #292925;
-    padding: 10px 12px;
-    border-radius: var(--radius-sm);
+  .sv__empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 48px 24px;
+    text-align: center;
+    color: var(--muted);
   }
 
   .sv__doc-page-num {
@@ -305,7 +422,6 @@
   }
 
   .sv__pdf-img {
-    max-width: 100%;
     height: auto;
     display: block;
     margin: 0 auto;
@@ -320,6 +436,23 @@
     color: #292925;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .sv__find-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sv__find-row .sv__find {
+    flex: 1;
+  }
+
+  .sv__mark {
+    background: var(--warning-soft);
+    color: inherit;
+    padding: 0 2px;
+    border-radius: 2px;
   }
 
   .sv__missing {

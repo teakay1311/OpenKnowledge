@@ -22,6 +22,11 @@ function createToastStore() {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   function scheduleDismiss(item: ToastItem) {
+    const existing = timers.get(item.id);
+    if (existing) {
+      clearTimeout(existing);
+      timers.delete(item.id);
+    }
     const duration = TOAST_DURATION_MS[item.variant];
     if (duration === null) return;
     const handle = setTimeout(() => {

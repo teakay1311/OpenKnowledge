@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import Button from '../primitives/Button.svelte';
   import IconButton from '../primitives/IconButton.svelte';
   import Icon from '../primitives/Icon.svelte';
@@ -6,7 +9,7 @@
   import ContextMenu from '../primitives/ContextMenu.svelte';
   import TopicContentTabs from './TopicContentTabs.svelte';
   import type { LibrarySubTab } from '../../lib/stores/app-state.svelte';
-  import type { TopicItem } from '../../lib/types/domain';
+  import type { GameTemplateId, TopicItem } from '../../lib/types/domain';
 
   interface Props {
     topic: TopicItem;
@@ -15,13 +18,17 @@
     onBack: () => void;
     onSelectSubTab: (tab: LibrarySubTab) => void;
     onToggleAdvanced: () => void;
-    onStartStudy: () => void;
+    onStartStudy: (lessonId?: string) => void;
+    onStartPractice?: (kind: 'slide' | 'flashcard' | 'qa' | 'game', gameType?: GameTemplateId) => void;
     onAddDocument: () => void;
     onOpenSourceViewer: (sourceId: string) => void;
     onOpenExternalSource?: (sourceId: string) => void;
+    onExportOriginalSource?: (sourceId: string) => void;
     onOpenReviewPanel: () => void;
     onOpenLessonEditor: (lessonId: string) => void;
-    onOpenPopup: (popId: string) => void;
+    onOpenPopup: (popId: string, targetEntityId?: string | null) => void;
+    onAddSlide?: (lessonId?: string) => void;
+    onEditSlide?: (slideId: string) => void;
   }
 
   let {
@@ -32,29 +39,56 @@
     onSelectSubTab,
     onToggleAdvanced,
     onStartStudy,
+    onStartPractice,
     onAddDocument,
     onOpenSourceViewer,
     onOpenExternalSource,
+    onExportOriginalSource,
     onOpenReviewPanel,
     onOpenLessonEditor,
     onOpenPopup,
+    onAddSlide,
+    onEditSlide,
   }: Props = $props();
 
-  let expandedChapters = $state<Record<string, boolean>>({ 'ch-1': true });
+  let expandedChapters = $state<Record<string, boolean>>({});
+  let lastTopicId = '';
   let topicMenuOpen = $state(false);
   let openSourceMenuId = $state<string | null>(null);
+
+  $effect(() => {
+    const tid = topic.id;
+    const firstChId = topic.chapters[0]?.id;
+    if (tid !== lastTopicId) {
+      lastTopicId = tid;
+      expandedChapters = firstChId ? { [firstChId]: true } : {};
+    }
+  });
+
+  const readinessLabel = $derived.by(() => {
+    if (topic.readiness === 'ready') return t("Sẵn sàng học");
+    if (topic.readiness === 'needs_review') return t("Cần kiểm tra");
+    if (topic.readiness === 'processing') return t("Đang xử lý");
+    return t("Chưa có bài học");
+  });
 
   const pct = $derived(
     topic.validLessons > 0 ? Math.round((100 * topic.completedLessons) / topic.validLessons) : 0,
   );
+  const canStartStudy = $derived(
+    topic.validLessons > 0 ||
+      topic.flashcards.length > 0 ||
+      topic.questions.length > 0 ||
+      (topic.games?.length ?? 0) > 0,
+  );
 
-  const TABS: { id: LibrarySubTab; label: string }[] = [
-    { id: 'content', label: 'Nội dung' },
+  const TABS: { id: LibrarySubTab; label: string }[] = $derived([
+    { id: 'content', label: t("Nội dung") },
     { id: 'slides', label: 'Slide' },
     { id: 'flashcards', label: 'Flashcard' },
     { id: 'qa', label: 'Q&A' },
     { id: 'games', label: 'Mini Game' },
-  ];
+  ]);
 
   function toggleChapter(id: string) {
     expandedChapters = { ...expandedChapters, [id]: !expandedChapters[id] };
@@ -63,37 +97,51 @@
 
 <div class="td" data-ui-id="UI-008">
   <button type="button" class="td__crumb" data-action-id="TOP-01" onclick={onBack}>
-    ← Thư viện / {topic.folderName}
+    {t("← Thư viện /")} {topic.folderName}
   </button>
 
   <div class="td__head">
     <div class="td__head-left">
       <h1 class="t-page-title">{topic.title}</h1>
       <p class="t-caption">
-        {topic.sources.length} nguồn · {topic.chapters.length} chương · {topic.completedLessons}/{topic.validLessons} bài · Sẵn sàng học
+        {topic.sources.length} {t("nguồn ·")} {topic.chapters.length} {t("chương ·")} {topic.completedLessons}/{topic.validLessons} {t("bài ·")} {readinessLabel}
       </p>
     </div>
 
     <div class="td__head-right">
-      <Button variant="primary" actionId="TOP-02" onclick={onStartStudy}>Học tiếp →</Button>
+      <Button
+        variant="primary"
+        actionId="TOP-02"
+        disabled={!canStartStudy}
+        title={!canStartStudy ? t("Chủ đề chưa có bài học hoặc câu hỏi để bắt đầu") : undefined}
+        onclick={() => onStartStudy()}
+      >
+        {t("Học tiếp →")}
+      </Button>
       <div class="td__menu-wrap">
         <IconButton
           icon="more-horizontal"
-          ariaLabel="Menu chủ đề"
+          ariaLabel={t("Menu chủ đề")}
+          ariaHaspopup="menu"
+          ariaExpanded={topicMenuOpen}
           actionId="TOP-03"
-          onclick={() => (topicMenuOpen = !topicMenuOpen)}
+          onclick={(e) => {
+            e.stopPropagation();
+            openSourceMenuId = null;
+            topicMenuOpen = !topicMenuOpen;
+          }}
         />
         {#if topicMenuOpen}
           <div class="td__menu-pop">
             <ContextMenu
               popId="POP-07"
               items={[
-                { id: 'edit', label: 'Sửa thông tin chủ đề', onSelect: () => onOpenPopup('POP-08') },
-                { id: 'move', label: 'Di chuyển thư mục', onSelect: () => onOpenPopup('POP-09') },
-                { id: 'dup', label: 'Nhân bản chủ đề', onSelect: () => onOpenPopup('POP-10') },
-                { id: 'reproc', label: 'Tổng hợp lại', onSelect: () => onOpenPopup('POP-18') },
-                { id: 'export', label: 'Xuất kiến thức (JSON)', onSelect: () => onOpenPopup('POP-21') },
-                { id: 'delete', label: 'Xóa chủ đề', destructive: true, separatorBefore: true, onSelect: () => onOpenPopup('POP-11') },
+                { id: 'edit', label: t("Sửa thông tin chủ đề"), onSelect: () => onOpenPopup('POP-08') },
+                { id: 'move', label: t("Di chuyển thư mục"), onSelect: () => onOpenPopup('POP-09') },
+                { id: 'dup', label: t("Nhân bản chủ đề"), onSelect: () => onOpenPopup('POP-10') },
+                { id: 'reproc', label: t("Tổng hợp lại"), onSelect: () => onOpenPopup('POP-18') },
+                { id: 'export', label: t("Xuất kiến thức (JSON)"), onSelect: () => onOpenPopup('POP-21') },
+                { id: 'delete', label: t("Xóa chủ đề"), destructive: true, separatorBefore: true, onSelect: () => onOpenPopup('POP-11') },
               ]}
               onClose={() => (topicMenuOpen = false)}
             />
@@ -103,9 +151,9 @@
     </div>
   </div>
 
-  <ProgressBar value={pct} height={5} ariaLabel="Tiến độ đọc chủ đề" />
+  <ProgressBar value={pct} height={5} ariaLabel={t("Tiến độ đọc chủ đề")} />
 
-  <div class="td__tabs" role="tablist" aria-label="Thành phần chủ đề">
+  <div class="td__tabs" role="tablist" aria-label={t("Thành phần chủ đề")}>
     {#each TABS as t (t.id)}
       <button
         type="button"
@@ -125,9 +173,9 @@
   {#if activeSubTab === 'content'}
     <section class="td__section">
       <div class="td__sec-head">
-        <h2 class="t-section-title">Tài liệu nguồn</h2>
+        <h2 class="t-section-title">{t("Tài liệu nguồn")}</h2>
         <Button variant="secondary" size="sm" actionId="TOP-05" onclick={onAddDocument}>
-          + Thêm tài liệu
+          {t("+ Thêm tài liệu")}
         </Button>
       </div>
       <div class="k-card td__box">
@@ -135,7 +183,7 @@
           <div class="td__src-row">
             <span class="td__src-name">{src.filename}</span>
             <span class="t-caption td__src-meta">
-              {src.pageCount ? `${src.pageCount} trang · ` : ''}Đã chuẩn bị
+              {src.pageCount ? `${src.pageCount} ${settingsStore.values['appearance.locale'] === 'en' ? 'pages' : 'trang'} · ` : ''}{t(src.status === 'missing' ? 'Nguồn không khả dụng' : src.status === 'processing' ? 'Đang xử lý' : src.status === 'needs_review' ? 'Cần kiểm tra' : 'Đã chuẩn bị')}
             </span>
             <div class="td__src-actions">
               <Button
@@ -145,15 +193,21 @@
                 entityId={src.id}
                 onclick={() => onOpenSourceViewer(src.id)}
               >
-                Xem nguồn
+                {t("Xem nguồn")}
               </Button>
               <div class="td__menu-wrap">
                 <IconButton
                   icon="more-horizontal"
-                  ariaLabel="Tùy chọn nguồn {src.filename}"
+                  ariaLabel="{t("Tùy chọn nguồn")} {src.filename}"
+                  ariaHaspopup="menu"
+                  ariaExpanded={openSourceMenuId === src.id}
                   actionId="TOP-07"
                   entityId={src.id}
-                  onclick={() => (openSourceMenuId = openSourceMenuId === src.id ? null : src.id)}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    topicMenuOpen = false;
+                    openSourceMenuId = openSourceMenuId === src.id ? null : src.id;
+                  }}
                 />
                 {#if openSourceMenuId === src.id}
                   <div class="td__menu-pop">
@@ -162,7 +216,7 @@
                       items={[
                         {
                           id: 'open-ext',
-                          label: 'Mở ngoài ứng dụng',
+                          label: t("Mở ngoài ứng dụng"),
                           onSelect: () => {
                             openSourceMenuId = null;
                             onOpenExternalSource?.(src.id);
@@ -170,28 +224,29 @@
                         },
                         {
                           id: 'reproc',
-                          label: 'Tổng hợp lại từ nguồn này',
+                          label: t("Tổng hợp lại từ nguồn này"),
                           onSelect: () => {
                             openSourceMenuId = null;
-                            onOpenPopup('POP-18');
+                            onOpenPopup('POP-18', src.id);
                           },
                         },
                         {
                           id: 'export-orig',
-                          label: 'Xuất bản gốc',
+                          label: t("Xuất bản gốc"),
                           onSelect: () => {
                             openSourceMenuId = null;
-                            onOpenPopup('POP-21');
+                            if (onExportOriginalSource) onExportOriginalSource(src.id);
+                            else onOpenExternalSource?.(src.id);
                           },
                         },
                         {
                           id: 'detach',
-                          label: 'Gỡ liên kết nguồn',
+                          label: t("Gỡ liên kết nguồn"),
                           destructive: true,
                           separatorBefore: true,
                           onSelect: () => {
                             openSourceMenuId = null;
-                            onOpenPopup('POP-12');
+                            onOpenPopup('POP-12', src.id);
                           },
                         },
                       ]}
@@ -208,9 +263,9 @@
 
     <section class="td__section">
       <div class="td__sec-head">
-        <h2 class="t-section-title">Lộ trình kiến thức</h2>
+        <h2 class="t-section-title">{t("Lộ trình kiến thức")}</h2>
         <button type="button" class="td__adv-link" data-action-id="TOP-11" onclick={onToggleAdvanced}>
-          {advancedMode ? 'Thoát chỉnh sửa nâng cao' : 'Chỉnh sửa nâng cao ›'}
+          {advancedMode ? t("Thoát chỉnh sửa nâng cao") : t("Chỉnh sửa nâng cao ›")}
         </button>
       </div>
 
@@ -229,7 +284,7 @@
             >
               <Icon name={open ? 'chevron-down' : 'chevron-right'} size={16} />
               <span class="td__ch-title">{ch.title}</span>
-              <span class="t-caption">{doneLessons}/{ch.lessons.length} bài</span>
+              <span class="t-caption">{doneLessons}/{ch.lessons.length} {t("bài")}</span>
             </button>
 
             {#if open}
@@ -245,17 +300,17 @@
                       class:td__les-title--done={les.completed}
                       data-action-id="TOP-09"
                       data-entity-id={les.id}
-                      onclick={() => (advancedMode ? onOpenLessonEditor(les.id) : onStartStudy())}
+                      onclick={() => (advancedMode ? onOpenLessonEditor(les.id) : onStartStudy(les.id))}
                     >
                       {les.title}
                     </button>
-                    {#if les.inProgress}
-                      <Button variant="secondary" size="sm" actionId="TOP-10" onclick={onStartStudy}>
-                        Học tiếp
-                      </Button>
-                    {:else if advancedMode}
+                    {#if advancedMode}
                       <Button variant="secondary" size="sm" onclick={() => onOpenLessonEditor(les.id)}>
-                        Sửa bài
+                        {t("Sửa bài")}
+                      </Button>
+                    {:else if les.inProgress}
+                      <Button variant="secondary" size="sm" actionId="TOP-10" onclick={() => onStartStudy(les.id)}>
+                        {t("Học tiếp")}
                       </Button>
                     {/if}
                     <span class="t-caption td__les-slides">{les.slideCount} Slide</span>
@@ -263,8 +318,8 @@
                 {/each}
                 <div class="td__les-row">
                   <span class="td__les-icon"><Icon name="layers" size={14} /></span>
-                  <span class="td__les-title">Tổng kết chương</span>
-                  <span class="t-caption">{ch.summaryCompleted ? 'Đã hoàn thành' : 'Chưa hoàn thành'}</span>
+                  <span class="td__les-title">{t("Tổng kết chương")}</span>
+                  <span class="t-caption">{ch.summaryCompleted ? t("Đã hoàn thành") : t("Chưa hoàn thành")}</span>
                 </div>
               </div>
             {/if}
@@ -276,7 +331,7 @@
     {#if topic.issues.length > 0}
       <button type="button" class="td__issues-btn" data-action-id="TOP-12" onclick={onOpenReviewPanel}>
         <Icon name="alert-triangle" size={16} />
-        <span>Phần cần kiểm tra · {topic.issues.length} mục</span>
+        <span>{t("Phần cần kiểm tra ·")} {topic.issues.length} {t("mục")}</span>
         <Icon name="chevron-right" size={16} />
       </button>
     {/if}
@@ -286,8 +341,10 @@
       {topic}
       advanced={advancedMode}
       {onStartStudy}
+      {onStartPractice}
       {onOpenPopup}
-      onOpenEditor={() => onOpenLessonEditor(topic.chapters[0]?.lessons[0]?.id ?? 'les-3')}
+      {onAddSlide}
+      {onEditSlide}
     />
   {/if}
 </div>

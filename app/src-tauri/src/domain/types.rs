@@ -39,6 +39,8 @@ pub enum IpcResult<T> {
         database_generation_id: Id,
         data_revision: i64,
         sequence: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_generation: Option<Id>,
         data: T,
     },
     Cancelled {
@@ -65,6 +67,7 @@ impl<T> IpcResult<T> {
             database_generation_id,
             data_revision,
             sequence,
+            previous_generation: None,
             data,
         }
     }

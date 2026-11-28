@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { appStore } from './lib/stores/app-state.svelte';
   import { settingsStore } from './lib/stores/settings.svelte';
   import { tasksStore } from './lib/stores/tasks.svelte';
   import { toastStore } from './lib/stores/toast.svelte';
-  import { isTypingTarget } from './lib/stores/shortcuts.svelte';
+  import { isTypingTarget, matchesShortcut } from './lib/stores/shortcuts.svelte';
+  import { getMessages, translateUi } from './lib/i18n';
   import {
     applyNativePlatformAttribute,
     isTauriRuntime,
@@ -15,7 +16,7 @@
     openSettingsNativeWindow,
     toggleNativeFullScreen,
   } from './lib/adapters/tauri-native';
-  import { bootstrapApp, IpcCallError } from './lib/ipc/client';
+  import { isCurrentDatabaseGeneration, getDatabaseGenerationId, generateRequestId, bootstrapApp, IpcCallError } from './lib/ipc/client';
   import { subscribeDomainEvents } from './lib/ipc/events';
   import {
     formatBytesLabel,
@@ -23,6 +24,11 @@
     mapSessionFlashcardItem,
     mapSessionGameRound,
     mapSessionQaItem,
+    mapSlidePayload,
+    mapTopicProjectionToTopicItem,
+    type TopicProjection,
+    type EntityNodeProjection,
+    type SessionSnapshot,
   } from './lib/ipc/commands';
   import { playSoundCue } from './lib/ipc/audio';
   import {
@@ -30,7 +36,21 @@
     FIXTURE_FLASHCARDS,
     FIXTURE_QA_ITEMS,
   } from './lib/fixtures/app.fixture';
-  import type { GameTemplateId, TopicItem } from './lib/types/domain';
+  import type { GameTemplateId, SlideTemplateId, TopicItem } from './lib/types/domain';
+  import {
+    ContentValidationError,
+    buildFlashcardPayload,
+    readFlashcardClozeBlanks,
+    buildGamePayload,
+    buildQaPayload,
+    GAME_COMPLETION_INPUT_ERROR,
+    parseGameCompletionInput,
+    gameRawFromRound,
+    buildSlidePayload,
+    slideKeywordsOf,
+    slideMarkdownOf,
+  } from './lib/content/payloads';
+  import StateView from './components/common/StateView.svelte';
 
   import AppShell from './components/common/AppShell.svelte';
   import Button from './components/primitives/Button.svelte';
@@ -65,53 +85,568 @@
 
   let searchOpen = $state(false);
   let importOpen = $state(false);
+  let importDefaultTarget = $state('auto');
+  let importSubmitting = $state(false);
+  let librarySelectionReset = $state(0);
   let stagedImportFiles = $state<PendingImportFile[] | undefined>(undefined);
   let dragDepth = $state(0);
   const draggingOver = $derived(dragDepth > 0);
   let topicPickerOpen = $state(false);
+  let topicPickerFromDashboard = $state(false);
   let libraryPopup = $state<LibraryPopupSpec | null>(null);
+  let libraryPopupSubmitting = $state(false);
+  let libraryPopupEpoch = 0;
   let learningPopup = $state<LearningPopupSpec | null>(null);
+  let learningPopupBusy = $state(false);
+  let learningPopupOperation = 0;
+  type PendingFinish = {requestId:string;generation:string;sessionId:string;sessionVersion:number;leaseId:string|null;action:string;segmentMs:number;practiceSeq:number};
+  let pendingFinish = $state<PendingFinish | null>(null);
+  type PendingReport = {requestId:string;generation:string;sessionId:string|null;practiceSeq:number;mode:string;
+    args:Parameters<typeof ipcCommands.reportContentIssue>[0];resume:Parameters<typeof ipcCommands.startOrResumeSession>[0]|null;
+    segmentMs:number;durationBaseMs:number;needsRefresh:boolean;sourceRevisionId:string|null;sourcePhase:string|null;refreshRequestId:string|null};
+  let pendingReport = $state<PendingReport|null>(null);
+
+
   let popupTargetTopic = $state<TopicItem | null>(null);
   let popupTargetFolderId = $state<string | null>(null);
+  let popupTargetEntityId = $state<string | null>(null);
   let bulkTargetTopicIds = $state<string[]>([]);
   let pendingLessonDraft = $state<{ title: string; markdown: string; keywords: string } | null>(null);
+  let lessonEditorDirty = $state(false);
+  let pendingTabAfterEditorLeave = $state<'dashboard' | 'library' | 'learning' | null>(null);
+  let pendingEditorLeaveAction = $state<(() => void) | null>(null);
+  let practiceStartSeq = 0;
+  let popupDraftSeq = 0;
+  let editorDraftSeq = 0;
+  let wasFcWaitingOnly = false;
+  let editorDraftPayload = $state<Record<string, unknown> | null>(null);
+  let editorDraftKey = $state('');
+  let editorSnapshot = $state<{ generation: number; projection: TopicProjection } | null>(null);
+  let popupEditorProjection = $state<TopicProjection | null>(null);
+  let editorRefreshSeq = $state(0);
+  const activeEditorProjection = $derived(
+    appStore.libraryAdvancedMode &&
+      editorSnapshot?.generation === appStore.generationSeq &&
+      editorSnapshot.projection.id === appStore.selectedTopicId
+      ? editorSnapshot.projection
+      : null,
+  );
+  const editorTopic = $derived(
+    activeEditorProjection ? mapTopicProjectionToTopicItem(activeEditorProjection,settingsStore.values['appearance.locale']) : null,
+  );
+  $effect(() => {
+    const topicId = appStore.selectedTopicId;
+    const generation = appStore.generationSeq;
+    const refresh = editorRefreshSeq;
+    editorSnapshot = null;
+    if (!isTauriRuntime() || appStore.activeTab !== 'library' || !appStore.libraryAdvancedMode || !topicId) return;
+    let cancelled = false;
+    void ipcCommands.getTopicDetail(topicId, { forEditor: true }).then((projection) => {
+      if (!cancelled && generation === appStore.generationSeq && topicId === appStore.selectedTopicId &&
+          refresh === editorRefreshSeq && appStore.libraryAdvancedMode) {
+        editorSnapshot = { generation, projection };
+      }
+    }).catch((err) => {
+      if (!cancelled) notifyError(err, 'Không thể tải nội dung biên tập.');
+    });
+    return () => { cancelled = true; };
+  });
+  $effect(() => {
+    const target = popupEditorProjection;
+    if (target && (appStore.selectedTopicId !== target.id || !appStore.libraryAdvancedMode || appStore.activeTab !== 'library')) {
+      libraryPopup = null;
+      clearLibraryPopupTargets();
+    }
+  });
+  let popupDraftValues = $state<Record<string, unknown> | null>(null);
+  const editorDraftSlide = $derived(
+    editorDraftPayload
+      ? mapSlidePayload({
+          payload: editorDraftPayload,
+          template_id: String(editorDraftPayload.template_id ?? 'S-T03'),
+          title: String(editorDraftPayload.title ?? ''),
+        } as unknown as EntityNodeProjection)
+      : null,
+  );
   let wrongPasswordJobId = $state<string | null>(null);
   let dismissedImportPromptIds = $state<Record<string, boolean>>({});
 
   // Interactive learning session state
+  let learningStage = $state<HTMLElement>();
+  let slideSession = $state<{ captureVisibleSlide: () => void; goToFirstUnread: () => boolean }>();
   let slideIndex = $state(0);
-  let slideNavOpen = $state(false);
+  let pendingGameScope = $state<string | null>(null);
+  let pendingLockedChapter = $state<string | null>(null);
+  $effect(() => { if (appStore.activeTab !== 'learning' || appStore.learningMode === 'none') pendingGameScope = null; });
   let fcIndex = $state(0);
   let fcFlipped = $state(false);
+  let fcBusy = $state(false);
   let qaIndex = $state(0);
+  let qaBusy = $state(false);
   let qaPhase = $state<'before' | 'after-correct' | 'after-wrong' | 'self-compare' | 'skipped' | 'assisted'>('before');
   let qaSelectedOpt = $state<string | null>(null);
   let qaBoolean = $state<boolean | null>(null);
   let qaFreeText = $state('');
-  let qaClozeAnswer = $state('');
+  let qaClozeAnswers = $state<Record<string, string>>({});
   let qaSelfRating = $state<'correct' | 'partial' | 'wrong' | null>(null);
   let resultVariant = $state<ResultSessionVariant>('qa');
+  let resultIsPartial = $state(false);
   let activeGameId = $state<GameTemplateId>('G-T01');
   let gameRoundIndex = $state(0);
+  let gameBusy = $state(false);
+  let lessonEditorRef = $state<{ saveCurrentDraft: () => boolean | void | Promise<boolean | void> } | undefined>(undefined);
   let sessionStartedAt = $state<number>(Date.now());
+  let activeForegroundMs = 0;
+  let foregroundDurationBaseMs = 0;
+  let foregroundSegmentStart = Date.now();
+  let isWindowForeground = true;
+  let isTimerBlockedByOverlay = false;
+  let waitingClockNow = $state(Date.now());
   let lastReportPayload = $state<{ reason: string; note: string; skipCurrent: boolean } | null>(null);
 
+  function flushForegroundSegment() {
+    if (isWindowForeground && appStore.inLearningSession && !isTimerBlockedByOverlay && !fcWaitingOnly) {
+      activeForegroundMs += Math.max(0, Date.now() - foregroundSegmentStart);
+    }
+    foregroundSegmentStart = Date.now();
+  }
+
+  function resetForegroundSegment(baseDurationMs = appStore.activeSession?.active_duration_ms ?? 0) {
+    activeForegroundMs = 0;
+    foregroundDurationBaseMs = baseDurationMs;
+    foregroundSegmentStart = Date.now();
+  }
+
+  function consumeForegroundSegmentMs(): number {
+    flushForegroundSegment();
+    const ms = Math.min(86_400_000, Math.max(0, activeForegroundMs));
+    activeForegroundMs = 0;
+    return ms;
+  }
+
+  function setPracticeBusy(mode: string, value: boolean) {
+    if (mode === 'flashcard') fcBusy = value;
+    else if (mode === 'qa') qaBusy = value;
+    else if (mode === 'game' || mode.startsWith('game-')) gameBusy = value;
+  }
+  async function confirmSessionExit(action: string) {
+    if (learningPopupBusy) return;
+    const session = appStore.activeSession;
+    if (!session) { learningPopup = null; appStore.exitLearningSession(); return; }
+    const generation = getDatabaseGenerationId();
+    if (!generation) return;
+    if (pendingFinish && (pendingFinish.generation !== generation || pendingFinish.sessionId !== session.id)) pendingFinish = null;
+    if (pendingFinish && pendingFinish.action !== action) return;
+    if (!pendingFinish) pendingFinish = {
+      requestId:generateRequestId(),generation,sessionId:session.id,sessionVersion:session.session_version,
+      leaseId:session.lease_id ?? null,action,segmentMs:consumeForegroundSegmentMs(),practiceSeq:practiceStartSeq,
+    };
+    const context = pendingFinish;
+    const operation = ++learningPopupOperation;
+    const mode = session.mode;
+    const current = () => operation === learningPopupOperation && context.generation === getDatabaseGenerationId()
+      && appStore.activeSession?.id === context.sessionId && practiceStartSeq === context.practiceSeq;
+    learningPopupBusy = true; setPracticeBusy(mode,true);
+    const send = () => ipcCommands.finishOrPauseSession(context.sessionId,context.action === 'finish-now',context.segmentMs,
+      context.leaseId,context.sessionVersion,{requestId:context.requestId,generation:context.generation});
+    try {
+      let snap: SessionSnapshot;
+      try { snap = await send(); }
+      catch (error) {
+        if (!(error instanceof IpcCallError) || error.raw.details?.transport !== true || !current()) throw error;
+        snap = await send();
+      }
+      if (!current()) return;
+      pendingFinish = null; learningPopup = null; appStore.activeSession = snap;
+      if (action === 'finish-now') openSessionResult(mode === 'flashcard' ? 'flash' : mode === 'game' ? 'game' : 'qa',true);
+      else appStore.exitLearningSession();
+    } catch (error) {
+      if (!current()) return;
+      const transport = error instanceof IpcCallError && error.raw.details?.transport === true;
+      if (!transport) {
+        // A definitive failed transaction can return its segment to the same local session exactly once.
+        if (appStore.activeSession?.session_version === context.sessionVersion && (appStore.activeSession?.lease_id ?? null) === context.leaseId)
+          activeForegroundMs += context.segmentMs;
+        pendingFinish = null;
+      }
+      notifyError(error,'Không thể lưu phiên học. Vui lòng thử lại.');
+    } finally {
+      if (operation === learningPopupOperation) {
+        learningPopupBusy = false;
+        if (practiceStartSeq === context.practiceSeq) setPracticeBusy(mode,false);
+      }
+    }
+  }
+
+  async function sendPendingReport() {
+    const context = pendingReport;
+    if (!context || learningPopupBusy) return;
+    const operation = ++learningPopupOperation;
+    const current = () => operation === learningPopupOperation && context.generation === getDatabaseGenerationId()
+      && context.practiceSeq === practiceStartSeq && (!context.sessionId || appStore.activeSession?.id === context.sessionId);
+    const retireRecovery = () => {
+      pendingReport = null;
+      learningPopup = null;
+      resetForegroundSegment(0);
+      appStore.exitLearningSession();
+    };
+    const usableReportSnapshot = (fresh:SessionSnapshot) => {
+      const nonnegative=(value:number)=>Number.isSafeInteger(value) && value>=0;
+      const text=(value:unknown)=>typeof value==='string' && value.trim().length>0;
+      const resume=context.resume;
+      return Boolean(fresh && resume && fresh.id===context.sessionId
+        && fresh.scope_kind===resume.scopeKind && fresh.mode===resume.mode && fresh.submode===resume.submode
+        && (fresh.topic_id ?? null)===(resume.topicId ?? null) && (fresh.chapter_id ?? null)===(resume.chapterId ?? null)
+        && (fresh.game_type ?? null)===(resume.gameType ?? null)
+        && ['active','paused','completed_full','completed_partial','invalidated','archived'].includes(fresh.status)
+        && Number.isSafeInteger(fresh.session_version) && fresh.session_version>0
+        && nonnegative(fresh.active_duration_ms) && nonnegative(fresh.cursor_index) && nonnegative(fresh.planned_count)
+        && (fresh.status==='active' ? text(fresh.lease_id) : fresh.lease_id===null || text(fresh.lease_id))
+        && Array.isArray(fresh.items) && fresh.items.every(item=>item && text(item.id) && text(item.entity_id)
+          && text(item.revision_id) && text(item.phase) && item.public_payload && typeof item.public_payload==='object'
+          && !Array.isArray(item.public_payload)));
+    };
+    const refreshForRetry = async () => {
+      if (!context.resume || !context.args.timeContext) { retireRecovery(); return; }
+      const refreshRequestId = context.refreshRequestId ?? generateRequestId();
+      pendingReport = {...context,needsRefresh:true,refreshRequestId};
+      try {
+        let fresh:SessionSnapshot;
+        let blocked=false;
+        try {
+          fresh = await ipcCommands.startOrResumeSession({...context.resume,resumeOnly:true},
+            {requestId:refreshRequestId,generation:context.generation});
+        } catch (error) {
+          const snapshot = error instanceof IpcCallError ? error.raw.details?.blocked_session as SessionSnapshot|undefined : undefined;
+          if (!snapshot) throw error;
+          fresh=snapshot; blocked=true;
+        }
+        if (!current()) return;
+        if (!usableReportSnapshot(fresh))
+          throw new IpcCallError({code:'INVALID_STATE',message_key:'INVALID_STATE',retryable:false});
+        if (isSessionTerminal(fresh.status)) {
+          // A definitive rejected report cannot bill the closed lease.
+          pendingReport = null;
+          learningPopup = null;
+          appStore.activeSession = fresh;
+          resetForegroundSegment(fresh.active_duration_ms);
+          resultVariant = fresh.mode === 'flashcard' ? 'flash' : fresh.mode === 'game' ? 'game' : 'qa';
+          appStore.startLearningMode('result-session');
+          return;
+        }
+        const item=Array.isArray(fresh.items) ? fresh.items.find(item=>item.id===context.args.itemId) : undefined;
+        if (blocked || fresh.status!=='active' || !fresh.lease_id || !item
+            || item.entity_id!==context.args.entityId || item.revision_id!==context.sourceRevisionId
+            || item.phase!==context.sourcePhase || item.phase==='invalidated' || item.public_payload?.unavailable_reason) {
+          throw new IpcCallError({code:'INVALID_STATE',message_key:'INVALID_STATE',retryable:false});
+        }
+        appStore.activeSession = fresh;
+        pendingReport = {...context,requestId:generateRequestId(),needsRefresh:false,refreshRequestId:null,args:{...context.args,
+          timeContext:{...context.args.timeContext,leaseId:fresh.lease_id,expectedSessionVersion:fresh.session_version}}};
+      } catch (error) {
+        if (!current()) return;
+        if (error instanceof IpcCallError && ['STALE_GENERATION','DATABASE_GENERATION_CHANGED'].includes(error.code)) {
+          retireRecovery();
+        } else {
+          const temporary=error instanceof IpcCallError && (error.raw.details?.transport===true || (error.retryable &&
+            ['READ_FAILED','COMMIT_FAILED','INTERNAL_LOCK_ERROR','ACTIVE_JOB_CONFLICT','READ_ONLY_MODE','STORAGE_UNAVAILABLE','INTERNAL_ERROR'].includes(error.code)));
+          if (!temporary) retireRecovery();
+        }
+        notifyError(error,'Không thể tải lại phiên học.');
+      }
+    };
+    learningPopupBusy = true;
+    if (context.sessionId) setPracticeBusy(context.mode,true);
+    let committed = false;
+    try {
+      if (context.needsRefresh) { await refreshForRetry(); return; }
+      const send = () => ipcCommands.reportContentIssue(context.args,{requestId:context.requestId,generation:context.generation});
+      try { await send(); }
+      catch (error) {
+        if (!(error instanceof IpcCallError) || error.raw.details?.transport !== true || !current()) throw error;
+        await send();
+      }
+      committed = true;
+      if (!current()) return;
+      pendingReport = null;
+      toastStore.push({title:'Đã ghi nhận báo lỗi vào mục Rà soát',variant:'info'});
+      if (context.resume) {
+        const fresh = await ipcCommands.startOrResumeSession({...context.resume,resumeOnly:true});
+        if (!current()) return;
+        if (!usableReportSnapshot(fresh) || (fresh.status!=='active' && !isSessionTerminal(fresh.status))) throw new IpcCallError({code:'INVALID_STATE',message_key:'INVALID_STATE',retryable:false});
+        const previousItem = appStore.activeSession?.items.find(item => item.id === context.args.itemId);
+        const nextIndex = Math.min(Math.max(0,fresh.cursor_index),Math.max(0,fresh.items.length-1));
+        const nextItem = fresh.items[nextIndex];
+        const unchangedItem = nextItem?.id === previousItem?.id && nextItem?.phase === previousItem?.phase;
+        appStore.activeSession = fresh;
+        resetForegroundSegment(fresh.active_duration_ms);
+        if (isSessionTerminal(fresh.status)) {
+          resultVariant = fresh.mode === 'flashcard' ? 'flash' : fresh.mode === 'game' ? 'game' : 'qa';
+          appStore.startLearningMode('result-session');
+        } else if (fresh.mode === 'flashcard') {
+          if (!unchangedItem) fcFlipped = nextItem?.phase === 'back';
+          fcIndex = nextIndex;
+        } else if (fresh.mode === 'qa') {
+          if (unchangedItem) qaIndex = nextIndex;
+          else syncQaItemState(nextIndex);
+        }
+        else if (fresh.mode === 'game') gameRoundIndex = Math.min(Math.max(0,fresh.cursor_index),Math.max(0,fresh.items.length-1));
+      }
+      if (current()) learningPopup = null;
+    } catch (error) {
+      if (!current()) return;
+      if (committed) {
+        // Issue and foreground segment are durable even if the refresh response is unavailable.
+        learningPopup = null;
+        appStore.exitLearningSession();
+      } else if (error instanceof IpcCallError && error.code==='REVISION_CONFLICT' && context.args.timeContext) {
+        // The occurrence shown to the user is no longer the published report target.
+        retireRecovery();
+      } else if (error instanceof IpcCallError && ['SESSION_LEASE_CONFLICT','SESSION_VERSION_CONFLICT'].includes(error.code)) {
+        await refreshForRetry();
+      } else if (!(error instanceof IpcCallError) || error.raw.details?.transport !== true) {
+        if (context.sessionId && appStore.activeSession?.id === context.sessionId) {
+          activeForegroundMs += context.segmentMs;
+          foregroundDurationBaseMs = context.durationBaseMs;
+        }
+        pendingReport = null;
+      }
+      notifyError(error,'Không thể gửi báo lỗi nội dung.');
+    } finally {
+      if (operation === learningPopupOperation) {
+        learningPopupBusy = false;
+        if (context.practiceSeq === practiceStartSeq && !pendingReport && context.sessionId) setPracticeBusy(context.mode,false);
+      }
+    }
+  }
+
+  function releaseAndClearStagedImports() {
+    if (importSubmitting) return;
+    const toRelease = (stagedImportFiles ?? []).map((f) => f.id);
+    stagedImportFiles = undefined;
+    if (isTauriRuntime() && toRelease.length > 0) {
+      void ipcCommands.releaseImportHandles(toRelease).catch(() => {});
+    }
+  }
+
+  function clearLibraryPopupTargets() {
+    popupEditorProjection = null;
+    popupTargetEntityId = null;
+    popupTargetFolderId = null;
+    popupTargetTopic = null;
+    bulkTargetTopicIds = [];
+    pendingLessonDraft = null;
+  }
+
+  function openSessionResult(variant: 'flash' | 'qa' | 'game', partial = false) {
+    resultIsPartial = partial;
+    resultVariant = variant;
+    appStore.startLearningMode('result-session');
+  }
+
+  async function pauseActiveSessionIfOpen() {
+    practiceStartSeq += 1;
+    const session = appStore.activeSession;
+    sourceAssistance = null;
+    if (isTauriRuntime() && session && !isSessionTerminal(session.status)) {
+      const elapsedMs = consumeForegroundSegmentMs();
+      appStore.activeSession = null;
+      try {
+        await ipcCommands.finishOrPauseSession(
+          session.id,
+          false,
+          elapsedMs,
+          session.lease_id ?? null,
+          session.session_version,
+        );
+      } catch {
+        // non-fatal on exit/switch
+      }
+    } else {
+      appStore.activeSession = null;
+    }
+  }
+
+  async function leaveActivePracticeSession(resetMode = false) {
+    const pause = pauseActiveSessionIfOpen();
+    if (resetMode) appStore.exitLearningSession();
+    await pause;
+  }
+
+  async function pauseActiveSessionAndExit() {
+    await leaveActivePracticeSession(true);
+  }
+
+  function guardEditorLeave(action: () => void) {
+    if (appStore.activeTab === 'library' && appStore.libraryEditorLessonId && lessonEditorDirty) {
+      popupTargetTopic = appStore.selectedTopic;
+      pendingEditorLeaveAction = action;
+      libraryPopup = 'POP-20';
+      return;
+    }
+    action();
+  }
+
+  function requestTabSwitch(tab: 'dashboard' | 'library' | 'learning') {
+    if (
+      appStore.activeTab === 'library' &&
+      appStore.libraryEditorLessonId &&
+      lessonEditorDirty &&
+      tab !== 'library'
+    ) {
+      popupTargetTopic = appStore.selectedTopic;
+      pendingTabAfterEditorLeave = tab;
+      libraryPopup = 'POP-20';
+      return;
+    }
+    if (appStore.inLearningSession && tab !== 'learning') {
+      void leaveActivePracticeSession(true);
+    }
+    appStore.setTab(tab);
+  }
+
+  async function retryBootstrap() {
+    if (!isTauriRuntime()) return;
+    appStore.hydrateError = null;
+    try {
+      await bootstrapApp();
+      await Promise.all([settingsStore.hydrateFromBackend(), appStore.hydrateAll()]);
+    } catch (err) {
+      appStore.hydrateError = err instanceof Error ? err.message : 'Không thể khởi tạo dữ liệu ứng dụng.';
+      notifyError(err, 'Không thể khởi tạo dữ liệu ứng dụng.');
+    }
+  }
+
+  function isSessionTerminal(status: string | null | undefined): boolean {
+    return (
+      status === 'completed_full' ||
+      status === 'completed_partial' ||
+      status === 'completed' ||
+      status === 'finished'
+    );
+  }
+
+  const msg = $derived(getMessages(settingsStore.values['appearance.locale']));
+  let mappedLocale = settingsStore.values['appearance.locale'];
+  $effect(() => {
+    const locale = settingsStore.values['appearance.locale'];
+    if (locale === mappedLocale) return;
+    mappedLocale = locale;
+    if (isTauriRuntime() && appStore.hydrated) void appStore.hydrateAll();
+  });
+
   const headerTitle = $derived.by(() => {
-    if (appStore.activeTab === 'library') return 'Thư viện';
-    if (appStore.activeTab === 'learning') return 'Học tập';
-    return 'Tổng quan';
+    if (appStore.activeTab === 'library') return msg.nav.library;
+    if (appStore.activeTab === 'learning') return msg.nav.learning;
+    return msg.nav.dashboard;
   });
 
   const activeTopic = $derived(appStore.learningTopic);
+  let sourceAssistance: { sourceId: string; sessionId: string; itemId: string; mode: 'flashcard' | 'qa' | 'game' } | null = null;
+
+  function resolvePracticeSource(mode: 'flashcard' | 'qa' | 'game') {
+    const session = appStore.activeSession;
+    const idx = mode === 'flashcard' ? fcIndex : mode === 'qa' ? qaIndex : gameRoundIndex;
+    const item = session?.items[idx];
+    const topicForItem =
+      (item &&
+        appStore.topics.find((t) =>
+          mode === 'flashcard'
+            ? t.flashcards.some((f) => f.id === item.entity_id)
+            : mode === 'qa'
+              ? t.questions.some((q) => q.id === item.entity_id)
+              : (t.games ?? []).some((g) => g.entityId === item.entity_id),
+        )) ??
+      activeTopic;
+    const source = topicForItem?.sources[0] ?? activeTopic?.sources[0];
+    return { session, item, source };
+  }
+
+  function openPracticeSource(mode: 'flashcard' | 'qa' | 'game') {
+    const { session, item, source } = resolvePracticeSource(mode);
+    const beforeAnswer =
+      mode === 'flashcard'
+        ? !fcFlipped && !fcWaitingOnly
+        : mode === 'qa'
+          ? qaPhase === 'before'
+          : Boolean(item && item.phase !== 'resolved' && item.phase !== 'skipped');
+    sourceAssistance =
+      isTauriRuntime() && source && session && item && beforeAnswer
+        ? { sourceId: source.id, sessionId: session.id, itemId: item.id, mode }
+        : null;
+    appStore.openSourceDocument(source?.id ?? null, source?.filename ?? '', 1);
+  }
+
+  async function markDisplayedSourceAssistance(sourceId: string) {
+    const pending = sourceAssistance;
+    if (!appStore.sourceViewerOpen || !pending || pending.sourceId !== sourceId) return;
+    sourceAssistance = null;
+    const session = appStore.activeSession;
+    const idx = pending.mode === 'flashcard' ? fcIndex : pending.mode === 'qa' ? qaIndex : gameRoundIndex;
+    const item = session?.items[idx];
+    const beforeAnswer =
+      pending.mode === 'flashcard'
+        ? !fcFlipped && !fcWaitingOnly
+        : pending.mode === 'qa'
+          ? qaPhase === 'before'
+          : Boolean(item && item.phase !== 'resolved' && item.phase !== 'skipped');
+    if (session?.id !== pending.sessionId || item?.id !== pending.itemId || !beforeAnswer) return;
+    try {
+      if (
+        await ipcCommands.markItemAssisted(
+          pending.sessionId,
+          pending.itemId,
+          session.lease_id ?? null,
+          session.session_version,
+        )
+      ) {
+        const current = appStore.activeSession;
+        const curIdx = pending.mode === 'flashcard' ? fcIndex : pending.mode === 'qa' ? qaIndex : gameRoundIndex;
+        const active = current?.items[curIdx];
+        if (current?.id === pending.sessionId && active?.id === pending.itemId) {
+          active.assisted = true;
+          if (pending.mode === 'qa' && qaPhase === 'before') qaPhase = 'assisted';
+        }
+      }
+    } catch (error) {
+      notifyError(error, 'Không thể cập nhật lượt xem nguồn.');
+    }
+  }
+
   const activeChapter = $derived(
     activeTopic?.chapters[appStore.learningChapterIndex] ?? activeTopic?.chapters[0],
   );
+  const popupChapter = $derived(
+    learningPopup === 'POP-23'
+      ? activeTopic?.chapters.find(ch => ch.id === pendingLockedChapter) ?? activeChapter
+      : activeChapter,
+  );
   const activeLesson = $derived(
-    activeChapter?.lessons[appStore.learningLessonIndex] ??
-      activeChapter?.lessons[2] ??
-      activeChapter?.lessons[0],
+    activeChapter?.lessons[appStore.learningLessonIndex] ?? activeChapter?.lessons[0],
   );
   const activeSlides = $derived(activeLesson?.slides ?? []);
+  const fcWaitingOnly = $derived(
+    isTauriRuntime() &&
+      appStore.activeSession?.mode === 'flashcard' &&
+      appStore.activeSession.items.length > 0 &&
+      appStore.activeSession.items.every(
+        (i) =>
+          !['front', 'back', 'ready'].includes(i.phase) &&
+          !(i.phase === 'waiting' && (i.waiting_until ?? 0) <= waitingClockNow),
+      ) &&
+      appStore.activeSession.items.some(
+        (i) => i.phase === 'waiting' && (i.waiting_until ?? 0) > waitingClockNow,
+      ),
+  );
+  const fcWaitingUntilLabel = $derived.by(() => {
+    if (!fcWaitingOnly || !appStore.activeSession) return '';
+    const times = appStore.activeSession.items
+      .filter((i) => i.phase === 'waiting' && typeof i.waiting_until === 'number' && i.waiting_until > waitingClockNow)
+      .map((i) => i.waiting_until as number);
+    if (times.length === 0) return '';
+    const earliest = Math.min(...times);
+    return new Date(earliest).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  });
   const activeFlashcards = $derived.by(() => {
     if (isTauriRuntime() && appStore.activeSession?.mode === 'flashcard') {
       return appStore.activeSession.items.map((it) =>
@@ -131,11 +666,10 @@
     return isTauriRuntime() ? [] : FIXTURE_QA_ITEMS;
   });
   const activeGameRound = $derived.by(() => {
-    if (
-      isTauriRuntime() &&
-      appStore.activeSession?.mode === 'game' &&
-      appStore.activeSession.items.length > 0
-    ) {
+    if (isTauriRuntime()) {
+      if (appStore.activeSession?.mode !== 'game' || appStore.activeSession.items.length === 0) {
+        return null;
+      }
       const it = appStore.activeSession.items[gameRoundIndex] ?? appStore.activeSession.items[0];
       return mapSessionGameRound(it);
     }
@@ -147,6 +681,8 @@
       if (idx === qaIndex) return 'current' as const;
       if (it.phase === 'skipped') return 'skipped' as const;
       if (it.latest_outcome === 'correct' || it.latest_outcome === 'self_correct') return 'correct' as const;
+      if (it.latest_outcome === 'self_partial') return 'partial' as const;
+      if (it.assisted) return 'assisted' as const;
       if (it.latest_outcome === 'wrong' || it.latest_outcome === 'self_wrong') return 'wrong' as const;
       return 'todo' as const;
     });
@@ -181,23 +717,59 @@
     }));
     return {
       total,
+      processedCount: rs?.processed_count ?? (correct + wrong),
       correct,
       wrong,
       skipped: rs?.skipped_count ?? 0,
       assisted: rs?.assisted_count ?? 0,
+      accuracyPercent: rs?.accuracy_percent ?? null,
+      canUndoLast: rs?.can_undo_last ?? false,
       durationMinutes: Math.max(1, Math.round((s.active_duration_ms || Date.now() - sessionStartedAt) / 60000)),
       detailItems,
     };
   });
 
   function notifyError(err: unknown, fallback: string) {
-    const msg = err instanceof IpcCallError ? err.message : fallback;
+    const msg = err instanceof IpcCallError ? err.message : err instanceof ContentValidationError ? translateUi(err.message, settingsStore.values['appearance.locale']) : fallback;
     toastStore.push({ title: msg, variant: 'error' });
+  }
+
+  let reprocessContext = 0;
+  let reprocessPassword = $state<{ filename: string; wrong: boolean; answer: (password: string | null) => void } | null>(null);
+  function cancelReprocess() {
+    reprocessContext += 1;
+    reprocessPassword?.answer(null);
+    reprocessPassword = null;
+  }
+  async function reprocessWithPassword(topicId: string, sourceId: string | null, filename: string) {
+    const context = ++reprocessContext;
+    let password: string | null = null;
+    for (;;) {
+      if (context !== reprocessContext) return null;
+      try {
+        const result = await ipcCommands.reprocessDocument(topicId, sourceId, password);
+        password = null;
+        return context === reprocessContext ? result : null;
+      } catch (error) {
+        password = null;
+        if (context !== reprocessContext) return null;
+        if (!(error instanceof IpcCallError) || !['PDF_PASSWORD_REQUIRED', 'PDF_PASSWORD_INVALID'].includes(error.code)) throw error;
+        const wrong = error.code === 'PDF_PASSWORD_INVALID';
+        password = await new Promise<string | null>(answer => { reprocessPassword = { filename, wrong, answer }; });
+        if (context !== reprocessContext) return null;
+        reprocessPassword = null;
+        if (password === null) return null;
+      }
+    }
   }
 
   async function openSettings(deepLink?: string) {
     const openedNative = await openSettingsNativeWindow(deepLink);
     if (!openedNative) {
+      if (isTauriRuntime()) {
+        toastStore.push({ title: translateUi('Không thể mở cửa sổ Cài đặt.', settingsStore.values['appearance.locale']), variant: 'error' });
+        return;
+      }
       if (deepLink === 'ai') appStore.fallbackSettingsGroup = 'ai';
       else if (deepLink === 'data') appStore.fallbackSettingsGroup = 'data';
       else appStore.fallbackSettingsGroup = 'general';
@@ -206,6 +778,7 @@
   }
 
   async function pickAndStageImportPaths(paths?: string[]) {
+    if (!importOpen) importDefaultTarget = 'auto';
     if (!isTauriRuntime()) {
       importOpen = true;
       return;
@@ -254,6 +827,13 @@
   function startSmartContinue(topicOverride?: TopicItem | null) {
     const t = topicOverride ?? activeTopic;
     if (!t) return;
+    if (t.validLessons === 0) {
+      appStore.learningTopicId = t.id;
+      const kind = t.flashcards.some(c => !c.locked) ? 'flashcard' : t.questions.some(q => !q.locked) ? 'qa' : (t.games?.length ?? 0) > 0 ? 'game' : null;
+      if (kind) void startRealPracticeSession(kind, undefined, { scopeKind: 'topic', submode: 'practice' });
+      else toastStore.push({ title: 'Không có nội dung phù hợp để học.', variant: 'warning' });
+      return;
+    }
     if (t.id !== appStore.learningTopicId) appStore.learningTopicId = t.id;
     let targetChIdx = 0;
     let targetLesIdx = 0;
@@ -271,6 +851,11 @@
         targetLesIdx = Math.max(0, ch.lessons.length - 1);
         goSummary = true;
       }
+    } else if (t.chapters.length > 0) {
+      // Every chapter is complete: land on the final chapter summary instead of slide 1 of chapter 1.
+      targetChIdx = t.chapters.length - 1;
+      targetLesIdx = Math.max(0, t.chapters[targetChIdx].lessons.length - 1);
+      goSummary = true;
     }
     appStore.learningChapterIndex = targetChIdx;
     appStore.learningLessonIndex = targetLesIdx;
@@ -279,20 +864,137 @@
     appStore.startLearningMode(goSummary ? 'summary' : 'slide', t.id);
   }
 
-  async function startRealPracticeSession(
-    kind: 'flashcard' | 'qa' | 'game',
-    gameType?: GameTemplateId,
-    options?: { scopeKind?: string; submode?: string },
-  ) {
-    const topic = activeTopic;
-    const ch = activeChapter;
-    sessionStartedAt = Date.now();
+  const qaAssistedCache = new Map<
+    string,
+    {
+      phase: 'after-correct' | 'after-wrong';
+      selectedOpt: string | null;
+      boolVal: boolean | null;
+      cloze: Record<string, string>;
+    }
+  >();
+
+  function syncQaItemState(idx: number) {
+    qaIndex = idx;
+    qaSelectedOpt = null;
     qaBoolean = null;
     qaFreeText = '';
-    qaClozeAnswer = '';
+    qaClozeAnswers = {};
+    qaSelfRating = null;
+    const item = isTauriRuntime() ? appStore.activeSession?.items[idx] : undefined;
+    if (!item) {
+      qaPhase = 'before';
+      return;
+    }
+    if (item.phase === 'self_compare' || item.phase === 'self_assessed') {
+      qaPhase = 'self-compare';
+      if (item.latest_outcome === 'self_correct') qaSelfRating = 'correct';
+      else if (item.latest_outcome === 'self_partial') qaSelfRating = 'partial';
+      else if (item.latest_outcome === 'self_wrong') qaSelfRating = 'wrong';
+    } else if (item.phase === 'feedback' || item.phase === 'resolved') {
+      if (item.latest_outcome === 'correct') {
+        qaPhase = 'after-correct';
+      } else if (item.latest_outcome === 'assisted') {
+        // Restore cached submitted answer & outcome so revisiting an assisted item shows exact feedback (R2-HIGH-03)
+        const cacheKey = `${appStore.activeSession?.id ?? ''}:${item.id}`;
+        const cached = qaAssistedCache.get(cacheKey);
+        if (cached) {
+          qaSelectedOpt = cached.selectedOpt;
+          qaBoolean = cached.boolVal;
+          qaClozeAnswers = { ...cached.cloze };
+          qaPhase = cached.phase;
+        } else {
+          qaPhase = 'after-wrong';
+        }
+      } else {
+        qaPhase = 'after-wrong';
+      }
+    } else if (item.phase === 'skipped') {
+      qaPhase = 'skipped';
+    } else if (item.assisted) {
+      qaPhase = 'assisted';
+    } else {
+      qaPhase = 'before';
+    }
+  }
+
+  $effect(() => {
+    const blocked = Boolean(
+      learningPopup ||
+        libraryPopup ||
+        searchOpen ||
+        importOpen ||
+        topicPickerOpen ||
+        activeImportPrompt ||
+        appStore.reviewPanelOpen ||
+        appStore.folderManagerOpen ||
+        appStore.fallbackSettingsOpen,
+    );
+    if (blocked && !isTimerBlockedByOverlay) {
+      // Flush pre-modal study time BEFORE blocking the timer (RULE-TIME H-09)
+      flushForegroundSegment();
+      isTimerBlockedByOverlay = true;
+    } else if (!blocked && isTimerBlockedByOverlay) {
+      isTimerBlockedByOverlay = false;
+      foregroundSegmentStart = Date.now();
+    }
+  });
+
+  $effect(() => {
+    if (fcWaitingOnly) {
+      if (!wasFcWaitingOnly) {
+        flushForegroundSegment();
+        wasFcWaitingOnly = true;
+      }
+      const timer = window.setInterval(() => {
+        const now = Date.now();
+        waitingClockNow = now;
+        const items = appStore.activeSession?.items ?? [];
+        const dueIdx = items.findIndex((i) => i.phase === 'waiting' && (i.waiting_until ?? 0) <= now);
+        if (dueIdx >= 0) {
+          fcIndex = dueIdx;
+          fcFlipped = false;
+        }
+      }, 1000);
+      return () => window.clearInterval(timer);
+    }
+    if (wasFcWaitingOnly) {
+      wasFcWaitingOnly = false;
+      foregroundSegmentStart = Date.now();
+    }
+  });
+
+  async function startRealPracticeSession(
+    kind: 'flashcard' | 'qa' | 'game',
+    gameType?: GameTemplateId | string,
+    options?: {
+      scopeKind?: string;
+      submode?: string;
+      maxCount?: number;
+      forceNew?: boolean;
+      resumeSessionId?: string | null;
+    },
+  ) {
+    const reqSeq = ++practiceStartSeq;
+    resultIsPartial = false;
+    const topic = activeTopic;
+    const ch = activeChapter;
+    qaBoolean = null;
+    qaFreeText = '';
+    qaClozeAnswers = {};
     qaSelfRating = null;
     gameRoundIndex = 0;
-    if (!isTauriRuntime() || !topic) {
+    const resolvedScope =
+      options?.scopeKind ??
+      (appStore.learningMode === 'total-review' || !ch ? 'topic' : 'chapter');
+    if (kind === 'game' && !gameType && !options?.resumeSessionId) {
+      pendingGameScope = resolvedScope;
+      appStore.startLearningMode('game-select', topic?.id);
+      return;
+    }
+    if (!isTauriRuntime() || (resolvedScope !== 'global' && !topic)) {
+      sessionStartedAt = Date.now();
+      resetForegroundSegment();
       if (kind === 'flashcard') {
         fcIndex = 0;
         fcFlipped = false;
@@ -307,39 +1009,69 @@
       }
       return;
     }
-    const resolvedScope =
-      options?.scopeKind ??
-      (appStore.learningMode === 'total-review' || !ch ? 'topic' : 'chapter');
     try {
+      if (options?.forceNew && appStore.activeSession && !isSessionTerminal(appStore.activeSession.status)) {
+        try {
+          await ipcCommands.finishOrPauseSession(
+            appStore.activeSession.id,
+            true,
+            consumeForegroundSegmentMs(),
+            appStore.activeSession.lease_id ?? null,
+            appStore.activeSession.session_version,
+          );
+        } catch {
+          // proceed to start fresh session
+        }
+      }
+      if (reqSeq !== practiceStartSeq) return;
+      sessionStartedAt = Date.now();
+      resetForegroundSegment();
       const snap = await ipcCommands.startOrResumeSession({
         scopeKind: resolvedScope,
-        topicId: topic.id,
+        topicId: resolvedScope === 'global' ? null : (topic?.id ?? null),
         chapterId: resolvedScope === 'chapter' ? (ch?.id ?? null) : null,
         mode: kind,
         submode: options?.submode ?? (kind === 'flashcard' ? 'due' : 'practice'),
         gameType: gameType ?? null,
+        maxCount: options?.maxCount ?? null,
+        resumeSessionId: options?.forceNew ? null : (options?.resumeSessionId ?? null),
       });
+      if (reqSeq !== practiceStartSeq) return;
       appStore.activeSession = snap;
+      waitingClockNow = Date.now();
+      resetForegroundSegment();
+      const targetTid =
+        resolvedScope === 'global'
+          ? (topic?.id ?? snap.topic_id ?? appStore.topics[0]?.id ?? undefined)
+          : (topic?.id ?? snap.topic_id ?? undefined);
       if (kind === 'flashcard') {
         fcIndex = Math.min(Math.max(0, snap.cursor_index), Math.max(0, snap.items.length - 1));
-        fcFlipped = false;
-        appStore.startLearningMode('flashcard', topic.id);
+        fcFlipped = snap.items[fcIndex]?.phase === 'back';
+        appStore.startLearningMode('flashcard', targetTid);
       } else if (kind === 'qa') {
-        qaIndex = Math.min(Math.max(0, snap.cursor_index), Math.max(0, snap.items.length - 1));
-        qaPhase = 'before';
-        qaSelectedOpt = null;
-        appStore.startLearningMode('qa', topic.id);
-      } else if (gameType) {
-        activeGameId = gameType;
-        gameRoundIndex = Math.min(Math.max(0, snap.cursor_index), Math.max(0, snap.items.length - 1));
-        if (gameType === 'G-T01') appStore.startLearningMode('game-match', topic.id);
-        else if (gameType === 'G-T02') appStore.startLearningMode('game-order', topic.id);
-        else if (gameType === 'G-T03') appStore.startLearningMode('game-find', topic.id);
-        else appStore.startLearningMode('game-complete', topic.id);
+        syncQaItemState(Math.min(Math.max(0, snap.cursor_index), Math.max(0, snap.items.length - 1)));
+        appStore.startLearningMode('qa', targetTid);
       } else {
-        appStore.startLearningMode('game-select', topic.id);
+        const resolvedGameType = (gameType ?? snap.game_type) as GameTemplateId | null;
+        if (resolvedGameType) {
+          activeGameId = resolvedGameType;
+          gameRoundIndex = Math.min(Math.max(0, snap.cursor_index), Math.max(0, snap.items.length - 1));
+          if (resolvedGameType === 'G-T01') appStore.startLearningMode('game-match', targetTid);
+          else if (resolvedGameType === 'G-T02') appStore.startLearningMode('game-order', targetTid);
+          else if (resolvedGameType === 'G-T03') appStore.startLearningMode('game-find', targetTid);
+          else appStore.startLearningMode('game-complete', targetTid);
+        } else {
+          appStore.startLearningMode('game-select', targetTid);
+        }
       }
     } catch (err) {
+      if (reqSeq !== practiceStartSeq) return;
+      if (err instanceof IpcCallError && err.raw.details?.blocked_session) {
+        appStore.activeSession = err.raw.details.blocked_session as SessionSnapshot;
+        learningPopup = 'POP-24';
+        toastStore.push({ title: 'Phiên ôn đang tạm khóa. Bạn có thể giữ phiên để học sau hoặc chủ động kết thúc phần đã làm.', variant: 'warning' });
+        return;
+      }
       if (err instanceof IpcCallError && (err.code === 'LEARNING_GATE_LOCKED' || err.code === 'GATE_LOCKED')) {
         learningPopup = 'POP-23';
       } else if (
@@ -354,18 +1086,52 @@
   }
 
   function handleMenuAction(action: string) {
-    if (action === 'nav.dashboard' || action === 'view.dashboard') appStore.setTab('dashboard');
-    else if (action === 'nav.library' || action === 'view.library') appStore.setTab('library');
-    else if (action === 'nav.learning' || action === 'view.learning') appStore.setTab('learning');
-    else if (action === 'nav.search' || action === 'edit.find') searchOpen = true;
-    else if (action === 'file.import') {
+    if (hasBlockingModalOpen()) return;
+    if (action === 'edit.find' && appStore.sourceViewerOpen) {
+      window.dispatchEvent(new CustomEvent('knowledge:source-find')); return;
+    }
+    if (action === 'nav.dashboard' || action === 'view.dashboard') requestTabSwitch('dashboard');
+    else if (action === 'nav.library' || action === 'view.library') requestTabSwitch('library');
+    else if (action === 'nav.learning' || action === 'view.learning') requestTabSwitch('learning');
+    else if (action === 'nav.search' || action === 'edit.find') {
+      if (importOpen) {
+        if (importSubmitting) return;
+        releaseAndClearStagedImports();
+        importDefaultTarget = 'auto';
+        importOpen = false;
+      }
+      topicPickerOpen = false;
+      searchOpen = true;
+    } else if (action === 'file.import') {
+      searchOpen = false;
+      topicPickerOpen = false;
+      libraryPopup = null;
+      learningPopup = null;
+      importDefaultTarget = 'auto';
+      releaseAndClearStagedImports();
       stagedImportFiles = isTauriRuntime() ? [] : undefined;
       importOpen = true;
     } else if (action === 'file.new_topic') {
-      appStore.setTab('library');
-      libraryPopup = 'POP-06';
+      searchOpen = false;
+      if (importOpen) {
+        if (importSubmitting) return;
+        releaseAndClearStagedImports();
+        importDefaultTarget = 'auto';
+        importOpen = false;
+      }
+      requestTabSwitch('library');
+      if (appStore.activeTab === 'library' && libraryPopup !== 'POP-20') {
+        guardEditorLeave(() => {
+          appStore.libraryEditorLessonId = null;
+          libraryPopup = 'POP-06';
+        });
+      }
     } else if (action === 'file.save') {
-      toastStore.push({ title: 'Đã lưu bản nháp hiện tại', variant: 'success' });
+      if (appStore.libraryEditorLessonId && lessonEditorRef) {
+        lessonEditorRef.saveCurrentDraft();
+      } else {
+        toastStore.push({ title: 'Đã lưu trạng thái hiện tại', variant: 'info' });
+      }
     } else if (action === 'file.export') {
       const targetIds = appStore.selectedTopic
         ? [appStore.selectedTopic.id]
@@ -389,49 +1155,144 @@
     }
   }
 
+  function hasVisibleChildModal(): boolean {
+    return [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].some(dialog =>
+      !dialog.classList.contains('k-dialog--inline') && dialog.getAttribute('aria-hidden') !== 'true' && dialog.getClientRects().length > 0);
+  }
+  function hasBlockingModalOpen() {
+    return Boolean(importOpen || topicPickerOpen || libraryPopup || learningPopup || activeImportPrompt || reprocessPassword || appStore.fallbackSettingsOpen || hasVisibleChildModal());
+  }
+  function closeSourceViewer() {
+    sourceAssistance = null;
+    appStore.sourceViewerOpen = false;
+  }
   function handleGlobalKeydown(e: KeyboardEvent) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.defaultPrevented) return;
+    if (appStore.sourceViewerOpen && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f' && !hasBlockingModalOpen()) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      window.dispatchEvent(new CustomEvent('knowledge:source-find')); return;
+    }
     if (e.key === 'Escape') {
+      const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
+      const topDialog = dialogs[dialogs.length - 1];
+      if (topDialog?.dataset.closeDisabled === 'true') { e.preventDefault(); e.stopImmediatePropagation(); return; }
+      if (topDialog && !libraryPopup && !learningPopup && !importOpen && !topicPickerOpen && !searchOpen) return;
+      if (libraryPopupSubmitting) return;
+      if (activeImportPrompt) return;
+      const ownedOverlay = searchOpen || importOpen || topicPickerOpen || libraryPopup || learningPopup || appStore.sourceViewerOpen || appStore.reviewPanelOpen || appStore.folderManagerOpen || appStore.fallbackSettingsOpen;
+      if (ownedOverlay) { e.preventDefault(); e.stopImmediatePropagation(); }
       if (searchOpen) { searchOpen = false; return; }
-      if (importOpen) { importOpen = false; return; }
+      if (importOpen) {
+        if (importSubmitting) return;
+        releaseAndClearStagedImports();
+        importDefaultTarget = 'auto';
+        importOpen = false;
+        return;
+      }
       if (topicPickerOpen) { topicPickerOpen = false; return; }
-      if (libraryPopup) { libraryPopup = null; return; }
-      if (learningPopup) { learningPopup = null; return; }
+      if (libraryPopup) {
+        if (libraryPopup === 'POP-20') {
+          pendingTabAfterEditorLeave = null;
+          pendingEditorLeaveAction = null;
+        }
+        libraryPopup = null;
+        clearLibraryPopupTargets();
+        return;
+      }
+      if (learningPopup) { learningPopup = null; pendingLockedChapter = null; return; }
+      if (appStore.sourceViewerOpen) { closeSourceViewer(); return; }
+      if (appStore.reviewPanelOpen) { appStore.reviewPanelOpen = false; return; }
+      if (appStore.folderManagerOpen) { appStore.folderManagerOpen = false; return; }
       if (appStore.fallbackSettingsOpen) { appStore.fallbackSettingsOpen = false; return; }
       if (appStore.learningFocusMode) { appStore.learningFocusMode = false; return; }
       return;
     }
 
-    if (e.metaKey || e.ctrlKey) {
-      const k = e.key.toLowerCase();
-      if (k === '1') { e.preventDefault(); appStore.setTab('dashboard'); }
-      else if (k === '2') { e.preventDefault(); appStore.setTab('library'); }
-      else if (k === '3') { e.preventDefault(); appStore.setTab('learning'); }
-      else if (k === 'k') { e.preventDefault(); searchOpen = !searchOpen; }
-      else if (k === 'o') {
+    const hasModalOpen = Boolean(
+      searchOpen ||
+        importOpen ||
+        topicPickerOpen ||
+        libraryPopup ||
+        learningPopup ||
+        activeImportPrompt ||
+        reprocessPassword || hasVisibleChildModal() ||
+        appStore.sourceViewerOpen ||
+        appStore.reviewPanelOpen ||
+        appStore.folderManagerOpen ||
+        appStore.fallbackSettingsOpen,
+    );
+    if (hasModalOpen) return;
+
+    const overrides = settingsStore.values['shortcuts.overrides'];
+    const typing = isTypingTarget(e.target);
+
+    if (!typing || e.metaKey || e.ctrlKey) {
+      if (matchesShortcut(e, 'nav.dashboard', overrides)) { e.preventDefault(); requestTabSwitch('dashboard'); return; }
+      if (matchesShortcut(e, 'nav.library', overrides)) { e.preventDefault(); requestTabSwitch('library'); return; }
+      if (matchesShortcut(e, 'nav.learning', overrides)) { e.preventDefault(); requestTabSwitch('learning'); return; }
+      if (matchesShortcut(e, 'nav.search', overrides)) { e.preventDefault(); searchOpen = !searchOpen; return; }
+      if (matchesShortcut(e, 'file.import', overrides)) {
         e.preventDefault();
+        importDefaultTarget = 'auto';
+        releaseAndClearStagedImports();
         stagedImportFiles = isTauriRuntime() ? [] : undefined;
         importOpen = true;
+        return;
       }
-      else if (k === 'n') { e.preventDefault(); appStore.setTab('library'); libraryPopup = 'POP-06'; }
-      else if (k === 'b') { e.preventDefault(); appStore.toggleSidebar(); }
-      else if (k === ',') { e.preventDefault(); void openSettings(); }
-      else if (k === '=' || k === '+') { e.preventDefault(); settingsStore.stepUiScale(1); }
-      else if (k === '-') { e.preventDefault(); settingsStore.stepUiScale(-1); }
-      else if (k === '0') { e.preventDefault(); settingsStore.update('appearance.ui_scale', 100); }
-      return;
+      if (matchesShortcut(e, 'file.new_topic', overrides)) {
+        e.preventDefault();
+        requestTabSwitch('library');
+        if (appStore.activeTab === 'library' && libraryPopup !== 'POP-20') {
+          guardEditorLeave(() => {
+            appStore.libraryEditorLessonId = null;
+            libraryPopup = 'POP-06';
+          });
+        }
+        return;
+      }
+      if (matchesShortcut(e, 'view.sidebar', overrides)) { e.preventDefault(); appStore.toggleSidebar(); return; }
     }
 
-    if (isTypingTarget(e.target)) return;
+    if (e.metaKey || e.ctrlKey) {
+      const k = e.key.toLowerCase();
+      if (!e.altKey && !e.shiftKey && k === ',') { e.preventDefault(); void openSettings(); return; }
+      if (!e.altKey && (k === '+' || (!e.shiftKey && k === '='))) { e.preventDefault(); settingsStore.stepUiScale(1); return; }
+      if (!e.altKey && !e.shiftKey && k === '-') { e.preventDefault(); settingsStore.stepUiScale(-1); return; }
+      if (!e.altKey && !e.shiftKey && k === '0') { e.preventDefault(); settingsStore.update('appearance.ui_scale', 100); return; }
+    }
+
+    if (typing && !(e.metaKey || e.ctrlKey)) return;
 
     if (appStore.inLearningSession) {
       if (appStore.learningMode === 'slide') {
-        if (e.key === 'ArrowRight' && slideIndex < activeSlides.length - 1) slideIndex += 1;
-        else if (e.key === 'ArrowLeft' && slideIndex > 0) slideIndex -= 1;
+        if (matchesShortcut(e, 'learn.slide_next', overrides) && slideIndex < activeSlides.length - 1) {
+          e.preventDefault();
+          slideSession?.captureVisibleSlide();
+          slideIndex += 1;
+        } else if (matchesShortcut(e, 'learn.slide_prev', overrides) && slideIndex > 0) {
+          e.preventDefault();
+          slideSession?.captureVisibleSlide();
+          slideIndex -= 1;
+        }
       } else if (appStore.learningMode === 'flashcard') {
-        if (e.key === ' ') {
+        if (matchesShortcut(e, 'learn.fc_flip', overrides)) {
           e.preventDefault();
           void handleFlipFlashcard();
+        } else if (fcFlipped) {
+          if (matchesShortcut(e, 'learn.fc_again', overrides)) { e.preventDefault(); void handleRateFlashcard('again'); }
+          else if (matchesShortcut(e, 'learn.fc_hard', overrides)) { e.preventDefault(); void handleRateFlashcard('hard'); }
+          else if (matchesShortcut(e, 'learn.fc_good', overrides)) { e.preventDefault(); void handleRateFlashcard('good'); }
+          else if (matchesShortcut(e, 'learn.fc_easy', overrides)) { e.preventDefault(); void handleRateFlashcard('easy'); }
+        }
+      } else if (appStore.learningMode === 'qa' && (qaPhase === 'before' || qaPhase === 'assisted') && !e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        const qaChoiceBound = overrides['learn.qa_choice'] ?? 'A–D';
+        if (qaChoiceBound === 'A–D') {
+          const idx = ['a', 'b', 'c', 'd'].indexOf(e.key.toLowerCase());
+          const q = activeQuestions[qaIndex % Math.max(1, activeQuestions.length)];
+          if (idx >= 0 && q?.templateId === 'Q-T01' && q.options?.[idx]) {
+            e.preventDefault();
+            qaSelectedOpt = q.options[idx].id;
+          }
         }
       }
     }
@@ -443,8 +1304,31 @@
     const updateSize = () => appStore.setViewport(window.innerWidth, window.innerHeight);
     updateSize();
     window.addEventListener('resize', updateSize);
-    window.addEventListener('keydown', handleGlobalKeydown);
+    window.addEventListener('keydown', handleGlobalKeydown, true);
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushForegroundSegment();
+        isWindowForeground = false;
+      } else {
+        isWindowForeground = document.hasFocus();
+        foregroundSegmentStart = Date.now();
+      }
+    };
+    const handleWindowBlur = () => {
+      flushForegroundSegment();
+      isWindowForeground = false;
+      dragDepth = 0;
+    };
+    const handleWindowFocus = () => {
+      isWindowForeground = document.visibilityState === 'visible';
+      foregroundSegmentStart = Date.now();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+
+    let disposed = false;
     let unlistenMenu: () => void = () => {};
     let unlistenSync: () => void = () => {};
     let unlistenEvents: () => void = () => {};
@@ -452,8 +1336,9 @@
 
     void (async () => {
       // Subscribe BEFORE snapshot (Spec H §5)
-      unlistenEvents = await subscribeDomainEvents({
+      const offEvents = await subscribeDomainEvents({
         onKnowledgeChanged: () => {
+          editorRefreshSeq += 1;
           void appStore.hydrateAll();
         },
         onSessionChanged: () => {
@@ -462,26 +1347,59 @@
         onSettingsChanged: () => {
           void settingsStore.hydrateFromBackend();
         },
-        onTaskUpdated: () => {
+        onTaskUpdated: (ev) => {
+          if (ev.payload?.kind === 'model_download') return;
           void tasksStore.hydrateFromBackend(true);
         },
-        onTaskFinished: () => {
+        onTaskFinished: (ev) => {
+          if (ev.payload?.kind === 'model_download') return;
           void tasksStore.hydrateFromBackend(false);
           void appStore.hydrateAll();
-          playSoundCue('task');
+          const st = typeof ev.payload?.state === 'string' ? ev.payload.state : undefined;
+          if (ev.payload?.ok !== false && st !== 'failed' && st !== 'cancelled') {
+            playSoundCue('task');
+          }
         },
         onGenerationReset: () => {
+          cancelReprocess(); pendingLockedChapter = null;
+          learningPopupOperation++; learningPopupBusy = false; pendingFinish = null; pendingReport = null;
+          resetForegroundSegment(0);
+          fcBusy = false; qaBusy = false; gameBusy = false;
+          libraryPopupEpoch++; libraryPopupSubmitting = false;
+          pendingGameScope = null;
+          practiceStartSeq += 1;
+          qaAssistedCache.clear();
+          libraryPopup = null;
+          clearLibraryPopupTargets();
+          learningPopup = null;
+          lastReportPayload = null;
+          pendingLessonDraft = null;
+          sourceAssistance = null;
+          searchOpen = false;
+          importDefaultTarget = 'auto';
+        importOpen = false;
+          dismissedImportPromptIds = {};
+          wrongPasswordJobId = null;
+          lessonEditorDirty = false;
+          pendingLessonDraft = null;
+          pendingTabAfterEditorLeave = null;
+          pendingEditorLeaveAction = null;
+          releaseAndClearStagedImports();
+          topicPickerOpen = false;
           appStore.resetAfterGenerationChange();
-          void settingsStore.hydrateFromBackend();
+          settingsStore.resetAfterGenerationChange();
         },
       });
+      if (disposed) {
+        offEvents();
+        return;
+      }
+      unlistenEvents = offEvents;
 
       if (isTauriRuntime()) {
-        await bootstrapApp();
-        await Promise.all([settingsStore.hydrateFromBackend(), appStore.hydrateAll()]);
         try {
           const { getCurrentWebview } = await import('@tauri-apps/api/webview');
-          unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
+          const offDrag = await getCurrentWebview().onDragDropEvent((event) => {
             if (event.payload.type === 'enter' || event.payload.type === 'over') {
               dragDepth = 1;
             } else if (event.payload.type === 'leave') {
@@ -494,21 +1412,50 @@
               }
             }
           });
+          if (disposed) {
+            offDrag();
+          } else {
+            unlistenDragDrop = offDrag;
+          }
         } catch {
           // webview drag-drop optional
+        }
+        if (disposed) return;
+        try {
+          await bootstrapApp();
+          if (disposed) return;
+          await Promise.all([settingsStore.hydrateFromBackend(), appStore.hydrateAll()]);
+        } catch (err) {
+          if (!disposed) {
+            appStore.hydrateError = err instanceof Error ? err.message : 'Không thể khởi tạo dữ liệu ứng dụng.';
+            notifyError(err, 'Không thể khởi tạo dữ liệu ứng dụng.');
+          }
+          return;
         }
       }
     })();
 
-    void listenNativeMenu(handleMenuAction).then((fn) => { unlistenMenu = fn; });
-    void listenSettingsSync((payload) => {
-      settingsStore.applyRemoteSnapshot(payload);
-    }).then((fn) => { unlistenSync = fn; });
+    void listenNativeMenu(handleMenuAction).then((fn) => {
+      if (disposed) fn();
+      else unlistenMenu = fn;
+    });
+    void listenSettingsSync((_payload, generation) => {
+      if (!isCurrentDatabaseGeneration(generation)) return;
+      void settingsStore.hydrateFromBackend();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenSync = fn;
+    });
 
     return () => {
+      disposed = true;
+      cancelReprocess();
       stopTheme();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('resize', updateSize);
-      window.removeEventListener('keydown', handleGlobalKeydown);
+      window.removeEventListener('keydown', handleGlobalKeydown, true);
       unlistenMenu();
       unlistenSync();
       unlistenEvents();
@@ -526,7 +1473,7 @@
     const kind: ImportDialogKind =
       waiting.status === 'waiting_duplicate'
         ? 'POP-03'
-        : wrongPasswordJobId === waiting.id
+        : waiting.errorCode === 'PDF_PASSWORD_INVALID' || wrongPasswordJobId === waiting.id
           ? 'POP-04-wrong'
           : 'POP-04';
     return { job: waiting, kind };
@@ -534,35 +1481,44 @@
 
   function mapTopicMenuAction(action: string, topic: TopicItem) {
     bulkTargetTopicIds = [];
+    popupTargetEntityId = null;
     popupTargetTopic = topic;
     if (action === 'edit') libraryPopup = 'POP-08';
     else if (action === 'move') libraryPopup = 'POP-09';
     else if (action === 'duplicate') libraryPopup = 'POP-10';
+    else if (action === 'reprocess') libraryPopup = 'POP-18';
     else if (action === 'delete') libraryPopup = 'POP-11';
     else if (action === 'export') void exportTopics([topic.id]);
   }
 
-  function mapTopicDetailPopup(popId: string) {
+  function mapTopicDetailPopup(popId: string, targetEntityId?: string | null) {
     bulkTargetTopicIds = [];
     popupTargetTopic = appStore.selectedTopic;
+    popupTargetEntityId = targetEntityId ?? null;
+    popupEditorProjection = null;
+    const practiceEditor = /^POP-1[456](?:$|-)/.test(popId);
+    if (isTauriRuntime() && practiceEditor && targetEntityId) {
+      if (!editorTopic || !activeEditorProjection?.entities.some((entity) => entity.id === targetEntityId)) {
+        toastStore.push({ title: 'Nội dung biên tập chưa sẵn sàng.', variant: 'warning' });
+        clearLibraryPopupTargets();
+        return;
+      }
+      popupTargetTopic = editorTopic;
+      popupEditorProjection = activeEditorProjection;
+    }
     if (popId === 'POP-21') {
       const t = appStore.selectedTopic;
-      const src = t?.sources[0];
-      if (isTauriRuntime() && src) {
-        void ipcCommands
-          .openSourceExternal(src.id)
-          .then(() => {
-            toastStore.push({ title: `Đã chuẩn bị bản gốc: ${src.filename}`, variant: 'success' });
-          })
-          .catch((err) => notifyError(err, 'Không thể xuất bản gốc.'));
+      if (t) {
+        void exportTopics([t.id]);
       } else {
-        toastStore.push({ title: 'Xuất bản gốc tài liệu (UI preview)', variant: 'info' });
+        toastStore.push({ title: 'Chưa chọn chủ đề để xuất.', variant: 'warning' });
       }
       return;
     }
     const allowed: LibraryPopupSpec[] = [
       'POP-06', 'POP-08', 'POP-09', 'POP-10', 'POP-11', 'POP-12', 'POP-13',
-      'POP-14', 'POP-15', 'POP-16', 'POP-17', 'POP-18', 'POP-19', 'POP-20',
+      'POP-14', 'POP-15', 'POP-16', 'POP-16-order', 'POP-16-find', 'POP-16-complete',
+      'POP-17', 'POP-18', 'POP-19', 'POP-20',
     ];
     if (allowed.includes(popId as LibraryPopupSpec)) {
       libraryPopup = popId as LibraryPopupSpec;
@@ -570,252 +1526,727 @@
   }
 
   function resolveEditorSlideEntity(topic: TopicItem | null) {
-    if (!topic) return { entityId: null as string | null, title: 'Nguyên tắc viết Prompt', markdown: '', chapterLabel: 'Chương 1' };
+    if (!topic) return { entityId: null as string | null, title: '', markdown: '', keywords: '', templateId: 'S-T03', chapterLabel: '' };
     for (const ch of topic.chapters) {
       for (const les of ch.lessons) {
         if (les.id === appStore.libraryEditorLessonId || les.slides.some((s) => s.id === appStore.libraryEditorLessonId)) {
           const sl = les.slides.find((s) => s.id === appStore.libraryEditorLessonId) ?? les.slides[0];
-          const bodyText =
-            sl && 'points' in sl && Array.isArray(sl.points)
-              ? sl.points.map((p: { heading?: string; body?: string }) => `- ${p.body || p.heading || ''}`).join('\n')
-              : sl && 'definition' in sl
-                ? String(sl.definition ?? '')
-                : `## ${les.title}`;
+          const bodyText = slideMarkdownOf(sl?.payload) || `## ${les.title}`;
           return {
-            entityId: sl?.id ?? les.id,
+            entityId: sl?.id ?? null,
             title: sl?.title ?? les.title,
             markdown: bodyText,
+            keywords: slideKeywordsOf(sl?.payload),
+            templateId: sl?.templateId ?? 'S-T03',
             chapterLabel: ch.title,
           };
         }
       }
     }
-    const firstCh = topic.chapters[0];
-    const firstLes = firstCh?.lessons[0];
-    const firstSl = firstLes?.slides[0];
-    return {
-      entityId: firstSl?.id ?? firstLes?.id ?? null,
-      title: firstSl?.title ?? firstLes?.title ?? 'Bài mới',
-      markdown: '## Nội dung bài học\n- Ý chính 1',
-      chapterLabel: firstCh?.title ?? 'Chương 1',
-    };
+    return { entityId: null as string | null, title: '', markdown: '', keywords: '', templateId: 'S-T03', chapterLabel: '' };
   }
+
+  function findSlideInTopic(topic: TopicItem | null, slideId: string | null) {
+    if (!topic || !slideId) return null;
+    for (const chapter of topic.chapters) {
+      for (const lesson of chapter.lessons) {
+        const slide = lesson.slides.find((item) => item.id === slideId);
+        if (slide) return { chapter, lesson, slide };
+      }
+    }
+    return null;
+  }
+
+  function draftPopupInitialValues(raw: Record<string, unknown>): Record<string, unknown> | null {
+    const templateId = String(raw.template_id ?? '');
+    if (templateId === 'F-T01') {
+      return { templateId, front: String(raw.question ?? ''), back: String(raw.answer ?? ''), explanation: String(raw.explanation ?? '') };
+    }
+    if (templateId === 'F-T02') {
+      return { templateId, front: String(raw.term ?? ''), back: String(raw.definition ?? ''), explanation: String(raw.distinction ?? '') };
+    }
+    if (templateId === 'F-T03') {
+      const clozeBlanks = readFlashcardClozeBlanks(raw.blanks);
+      return {
+        templateId,
+        front: String(raw.text ?? ''),
+        back: clozeBlanks.map(({ answer }) => answer).join(', '),
+        clozeBlanks,
+        explanation: String(raw.explanation ?? ''),
+      };
+    }
+    if (templateId === 'Q-T01') {
+      const options = Array.isArray(raw.options) ? (raw.options as Array<Record<string, unknown>>) : [];
+      return {
+        templateId,
+        question: String(raw.question ?? ''),
+        options: options.map((option) => String(option.text ?? '')),
+        optionIds: options.map((option) => String(option.id ?? '')),
+        correctIndex: options.findIndex((option) => option.id === raw.correct_id),
+        explanation: String(raw.explanation ?? ''),
+      };
+    }
+    if (templateId === 'Q-T02') {
+      return { templateId, question: String(raw.statement ?? ''), correctBoolean: Boolean(raw.correct), explanation: String(raw.explanation ?? '') };
+    }
+    if (templateId === 'Q-T03') {
+      return {
+        templateId,
+        question: String(raw.question ?? ''),
+        refAnswer: String(raw.reference_answer ?? ''),
+        explanation: String(raw.explanation ?? ''),
+      };
+    }
+    if (templateId === 'Q-T04') {
+      const blanks = Array.isArray(raw.blanks) ? (raw.blanks as Array<Record<string, unknown>>) : [];
+      const accepted = Array.isArray(blanks[0]?.accepted_answers) ? (blanks[0].accepted_answers as unknown[]) : [];
+      return {
+        templateId,
+        question: String(raw.text ?? ''),
+        clozeAnswer: String(accepted[0] ?? ''),
+        clozeAccepted: blanks.map((blank) => {
+          const values = Array.isArray(blank.accepted_answers) ? (blank.accepted_answers as unknown[]) : [];
+          return String(values[0] ?? '');
+        }),
+        explanation: String(raw.explanation ?? ''),
+      };
+    }
+    return null;
+  }
+
+  const popupInitialValues = $derived.by<Record<string, unknown> | null>(() => {
+    const topic = popupTargetTopic ?? appStore.selectedTopic;
+    const id = popupTargetEntityId;
+    if (!topic || !id || !libraryPopup) return null;
+    if (libraryPopup === 'POP-13') {
+      const found = findSlideInTopic(topic, id);
+      return found ? { templateId: found.slide.templateId } : null;
+    }
+    if (libraryPopup.startsWith('POP-14')) {
+      const card = topic.flashcards.find((item) => item.id === id);
+      if (!card) return null;
+      return {
+        entityId: id,
+        templateId: card.templateId,
+        front: card.term ?? card.clozeText ?? card.frontPrompt,
+        back: card.backAnswer,
+        clozeBlanks: card.clozeBlanks,
+        explanation: card.distinction ?? card.explanation ?? '',
+      };
+    }
+    if (libraryPopup.startsWith('POP-15')) {
+      const question = topic.questions.find((item) => item.id === id);
+      if (!question) return null;
+      return {
+        entityId: id,
+        templateId: question.templateId,
+        question: question.question,
+        explanation: question.explanation ?? '',
+        correctBoolean: question.correctBoolean ?? false,
+        refAnswer: question.referenceAnswer ?? '',
+        clozeAnswer: question.clozeBlanks?.[0]?.accepted?.[0] ?? '',
+        clozeAccepted: question.clozeBlanks?.map((blank) => blank.accepted[0] ?? '') ?? [],
+        options: question.options?.map((option) => option.text) ?? [],
+        optionIds: question.options?.map((option) => option.id) ?? [],
+        correctIndex: question.options?.findIndex((option) => option.id === question.correctOptionId) ?? -1,
+      };
+    }
+    if (libraryPopup.startsWith('POP-16')) {
+      const game = topic.games?.find((item) => item.entityId === id);
+      if (!game) return null;
+      return { entityId: id, templateId: game.templateId, gameInput: gameRawFromRound(game) };
+    }
+    return null;
+  });
+
+  async function startAddSlide(lessonId?: string) {
+    const topic = popupTargetTopic ?? appStore.selectedTopic;
+    let targetLessonId = lessonId ?? null;
+    if (!targetLessonId && topic) {
+      for (const chapter of topic.chapters) {
+        if (chapter.lessons[0]) {
+          targetLessonId = chapter.lessons[0].id;
+          break;
+        }
+      }
+    }
+    if (!topic || !targetLessonId) {
+      toastStore.push({ title: 'Chưa có bài học để thêm slide.', variant: 'warning' });
+      return;
+    }
+    if (!isTauriRuntime()) {
+      appStore.libraryEditorLessonId = targetLessonId;
+      toastStore.push({ title: 'Thêm Slide (UI preview)', variant: 'info' });
+      return;
+    }
+    try {
+      const created = await ipcCommands.createPracticeEntity(
+        topic.id,
+        targetLessonId,
+        'Slide mới',
+        buildSlidePayload('S-T03', 'Slide mới', ''),
+      );
+      await appStore.refreshTopicDetail(topic.id);
+      appStore.libraryEditorLessonId = created.id;
+    } catch (err) {
+      notifyError(err, 'Không thể tạo slide mới.');
+    }
+  }
+
+  function startEditSlide(slideId: string) {
+    if (!slideId) {
+      toastStore.push({ title: 'Chưa chọn slide để chỉnh sửa.', variant: 'warning' });
+      return;
+    }
+    appStore.libraryEditorLessonId = slideId;
+  }
+
+  $effect(() => {
+    const popup = libraryPopup;
+    const entityId = popupTargetEntityId;
+    const genSnap = appStore.generationSeq;
+    const seq = ++popupDraftSeq;
+    popupDraftValues = null;
+    if (!popup || !entityId || !isTauriRuntime()) return;
+    if (!popup.startsWith('POP-14') && !popup.startsWith('POP-15')) return;
+    let cancelled = false;
+    void ipcCommands
+      .loadContentDraft(entityId)
+      .then((payload) => {
+        if (!cancelled && seq === popupDraftSeq && appStore.generationSeq === genSnap && payload) {
+          popupDraftValues = {
+            ...draftPopupInitialValues(payload),
+            entityId,
+            draftKey: `${genSnap}:${entityId}:${seq}`,
+          };
+        }
+      })
+      .catch(() => {
+        if (!cancelled && seq === popupDraftSeq) popupDraftValues = null;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const resolvedSlideId = appStore.libraryEditorLessonId
+      ? resolveEditorSlideEntity(appStore.selectedTopic).entityId
+      : null;
+    const genSnap = appStore.generationSeq;
+    const seq = ++editorDraftSeq;
+    editorDraftPayload = null;
+    editorDraftKey = '';
+    if (!resolvedSlideId || !isTauriRuntime()) return;
+    let cancelled = false;
+    void ipcCommands
+      .loadContentDraft(resolvedSlideId)
+      .then((payload) => {
+        if (!cancelled && seq === editorDraftSeq && appStore.generationSeq === genSnap) {
+          editorDraftPayload = payload;
+          editorDraftKey = payload ? `${genSnap}:${resolvedSlideId}:${seq}` : '';
+        }
+      })
+      .catch(() => {
+        if (!cancelled && seq === editorDraftSeq) {
+          editorDraftPayload = null;
+          editorDraftKey = '';
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   async function handleLibraryPopupConfirm(payload?: Record<string, unknown>) {
     const spec = libraryPopup;
     const targetTopic = popupTargetTopic ?? appStore.selectedTopic;
     const targetIds = bulkTargetTopicIds.length > 0 ? [...bulkTargetTopicIds] : targetTopic ? [targetTopic.id] : [];
-    libraryPopup = null;
-    if (!spec) return;
+    if (!spec || libraryPopupSubmitting) return;
+
+    const epoch = libraryPopupEpoch;
+    const closePopup = () => {
+      if (epoch !== libraryPopupEpoch) return;
+      libraryPopup = null;
+      clearLibraryPopupTargets();
+    };
 
     if (!isTauriRuntime()) {
-      bulkTargetTopicIds = [];
+      closePopup();
       toastStore.push({ title: 'Đã lưu thay đổi (UI preview)', variant: 'success' });
       return;
     }
 
+    libraryPopupSubmitting = true;
     try {
       if (spec === 'POP-06-folder') {
         const name = String(payload?.name ?? '').trim();
-        if (!name) return;
+        if (!name) {
+          toastStore.push({ title: 'Vui lòng nhập tên thư mục.', variant: 'warning' });
+          return;
+        }
         await ipcCommands.createFolder(name);
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: `Đã tạo thư mục “${name}”`, variant: 'success' });
       } else if (spec === 'POP-06') {
         const title = String(payload?.name ?? '').trim();
         const description = String(payload?.description ?? '').trim();
         const folderId = payload?.folderId ? String(payload.folderId) : null;
-        if (!title) return;
+        if (!title) {
+          toastStore.push({ title: 'Vui lòng nhập tên chủ đề.', variant: 'warning' });
+          return;
+        }
         const created = await ipcCommands.createTopic(title, description, folderId);
+        closePopup();
         await appStore.hydrateAll();
         appStore.openTopicDetail(created.id);
         toastStore.push({ title: `Đã tạo chủ đề “${title}”`, variant: 'success' });
       } else if (spec === 'POP-08-folder' && popupTargetFolderId) {
         const name = String(payload?.name ?? '').trim();
-        if (!name) return;
+        if (!name) {
+          toastStore.push({ title: 'Vui lòng nhập tên thư mục.', variant: 'warning' });
+          return;
+        }
         await ipcCommands.renameFolder(popupTargetFolderId, name);
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: 'Đã đổi tên thư mục', variant: 'success' });
       } else if (spec === 'POP-08' && targetTopic) {
         const title = String(payload?.name ?? targetTopic.title).trim();
         const desc = String(payload?.description ?? targetTopic.description).trim();
+        if (!title) {
+          toastStore.push({ title: 'Tên chủ đề không được để trống.', variant: 'warning' });
+          return;
+        }
         await ipcCommands.updateTopicMetadata(targetTopic.id, title, desc);
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: 'Đã cập nhật thông tin chủ đề', variant: 'success' });
       } else if (spec === 'POP-09' && targetIds.length > 0) {
         const destFolderId = String(payload?.folderId ?? '');
-        if (!destFolderId) return;
+        if (!destFolderId) {
+          toastStore.push({ title: 'Vui lòng chọn thư mục đích.', variant: 'warning' });
+          return;
+        }
         await ipcCommands.moveTopics(targetIds, destFolderId);
-        bulkTargetTopicIds = [];
+        librarySelectionReset += 1;
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: `Đã di chuyển ${targetIds.length} chủ đề`, variant: 'success' });
       } else if (spec === 'POP-10' && targetTopic) {
         const newTitle = payload?.name ? String(payload.name).trim() : null;
         const folderId = payload?.folderId ? String(payload.folderId) : null;
+        if (!newTitle) {
+          toastStore.push({ title: 'Vui lòng nhập tên bản sao.', variant: 'warning' });
+          return;
+        }
         await ipcCommands.duplicateTopic(targetTopic.id, newTitle, folderId);
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: 'Đã nhân bản chủ đề', variant: 'success' });
       } else if (spec === 'POP-11-folder' && popupTargetFolderId) {
         await ipcCommands.deleteFolder(popupTargetFolderId);
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: 'Đã xóa thư mục', variant: 'info' });
       } else if (spec === 'POP-11' && targetIds.length > 0) {
         const impact = await ipcCommands.getDeleteTopicsImpact(targetIds);
         await ipcCommands.deleteTopics(targetIds, impact.token);
-        bulkTargetTopicIds = [];
+        closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: `Đã xóa ${targetIds.length} chủ đề`, variant: 'info' });
-      } else if (spec === 'POP-12' && targetTopic && targetTopic.sources[0]) {
-        await ipcCommands.detachSource(targetTopic.id, targetTopic.sources[0].id);
+      } else if (spec === 'POP-12' && targetTopic) {
+        const sourceId = String(payload?.sourceId ?? popupTargetEntityId ?? targetTopic.sources[0]?.id ?? '');
+        if (!sourceId) {
+          toastStore.push({ title: 'Không tìm thấy tài liệu nguồn cần gỡ.', variant: 'warning' });
+          return;
+        }
+        await ipcCommands.detachSource(targetTopic.id, sourceId);
+        closePopup();
         await appStore.refreshTopicDetail(targetTopic.id);
         toastStore.push({ title: 'Đã gỡ liên kết nguồn', variant: 'info' });
       } else if (spec === 'POP-13' && targetTopic) {
         const tplId = String(payload?.templateId ?? 'S-T03');
-        const firstSlide = targetTopic.chapters[0]?.lessons[0]?.slides[0];
-        if (firstSlide) {
-          await ipcCommands.publishContentRevision(firstSlide.id, firstSlide.title, {
-            template_id: tplId,
-            title: firstSlide.title,
-            points: [{ id: 'p1', heading: firstSlide.title, body: firstSlide.title }],
-          });
-          await appStore.refreshTopicDetail(targetTopic.id);
-          toastStore.push({ title: `Đã đổi template sang ${tplId}`, variant: 'success' });
+        const found = findSlideInTopic(targetTopic, popupTargetEntityId);
+        const ed = found
+          ? { entityId: found.slide.id, title: found.slide.title, markdown: slideMarkdownOf(found.slide.payload), keywords: slideKeywordsOf(found.slide.payload), templateId: found.slide.templateId }
+          : resolveEditorSlideEntity(targetTopic);
+        if (!ed.entityId) {
+          toastStore.push({ title: 'Chưa chọn slide để đổi template.', variant: 'warning' });
+          return;
         }
+        await ipcCommands.publishContentRevision(
+          ed.entityId,
+          ed.title,
+          buildSlidePayload(tplId, ed.title, ed.markdown, ed.keywords),
+        );
+        closePopup();
+        await appStore.refreshTopicDetail(targetTopic.id);
+        toastStore.push({ title: `Đã đổi template sang ${tplId}`, variant: 'success' });
       } else if (spec.startsWith('POP-14') && targetTopic) {
         const tplId = String(payload?.templateId ?? 'F-T01');
-        const front = String(payload?.front ?? 'Câu hỏi mới').trim();
-        const back = String(payload?.back ?? 'Đáp án').trim();
-        const entityPayload =
-          tplId === 'F-T02'
-            ? { template_id: 'F-T02', term: front, definition: back }
-            : tplId === 'F-T03'
-              ? { template_id: 'F-T03', text: `${front} {{blank:b1}}`, blanks: [{ id: 'b1', answer: back }] }
-              : { template_id: 'F-T01', question: front, answer: back };
-        await ipcCommands.createPracticeEntity(targetTopic.id, targetTopic.chapters[0]?.lessons[0]?.id ?? null, front, entityPayload);
+        const front = String(payload?.front ?? '').trim();
+        const back = String(payload?.back ?? '').trim();
+        const explanation = String(payload?.explanation ?? '').trim() || undefined;
+        if (!front || (tplId !== 'F-T03' && !back)) {
+          toastStore.push({ title: 'Cần nhập đầy đủ mặt trước và mặt sau cho Flashcard.', variant: 'warning' });
+          return;
+        }
+        const entityPayload = buildFlashcardPayload(tplId, {
+          front, back, clozeBlanks: readFlashcardClozeBlanks(payload?.clozeBlanks),
+          explanation, draft: Boolean(payload?.draft),
+        });
+        const existing = popupTargetEntityId
+          ? targetTopic.flashcards.find((card) => card.id === popupTargetEntityId)
+          : undefined;
+        if (payload?.draft) {
+          if (!existing) {
+            toastStore.push({ title: 'Chưa thể lưu nháp cho Flashcard mới.', variant: 'warning' });
+            return;
+          }
+          await ipcCommands.saveContentDraft(existing.id, entityPayload);
+          closePopup();
+          toastStore.push({ title: 'Đã lưu bản nháp Flashcard', variant: 'success' });
+          return;
+        }
+        if (existing) {
+          await ipcCommands.publishContentRevision(existing.id, front || existing.frontPrompt, entityPayload);
+          toastStore.push({ title: 'Đã cập nhật Flashcard', variant: 'success' });
+        } else {
+          await ipcCommands.createPracticeEntity(targetTopic.id, targetTopic.chapters[0]?.lessons[0]?.id ?? null, front, entityPayload);
+          toastStore.push({ title: 'Đã lưu Flashcard mới', variant: 'success' });
+        }
+        closePopup();
+        editorRefreshSeq += 1;
         await appStore.refreshTopicDetail(targetTopic.id);
-        toastStore.push({ title: 'Đã lưu Flashcard mới', variant: 'success' });
       } else if (spec.startsWith('POP-15') && targetTopic) {
-        const qText = String(payload?.question ?? 'Câu hỏi mới').trim();
-        const explain = String(payload?.explanation ?? 'Giải thích kiến thức.').trim();
+        const qText = String(payload?.question ?? '').trim();
+        if (!qText) {
+          toastStore.push({ title: 'Cần nhập nội dung câu hỏi.', variant: 'warning' });
+          return;
+        }
         const tplId = String(payload?.templateId ?? 'Q-T01');
-        const entityPayload =
-          tplId === 'Q-T02'
-            ? { template_id: 'Q-T02', statement: qText, correct: Boolean(payload?.correctBoolean), explanation: explain }
-            : tplId === 'Q-T03'
-              ? { template_id: 'Q-T03', question: qText, reference_answer: String(payload?.refAnswer ?? explain), criteria: ['Đúng ý chính'] }
-              : tplId === 'Q-T04'
-                ? { template_id: 'Q-T04', text: qText.includes('{{blank') ? qText : `${qText} {{blank:b1}}`, blanks: [{ id: 'b1', accepted_answers: [String(payload?.clozeAnswer ?? 'Prompt')] }], normalization: 'vn_folded', explanation: explain }
-                : { template_id: 'Q-T01', question: qText, options: [{ id: 'a', letter: 'A', text: 'Phương án A' }, { id: 'b', letter: 'B', text: 'Phương án B' }], correct_id: 'a', explanation: explain };
-        await ipcCommands.createPracticeEntity(targetTopic.id, targetTopic.chapters[0]?.lessons[0]?.id ?? null, qText, entityPayload);
+        const existing = popupTargetEntityId
+          ? targetTopic.questions.find((question) => question.id === popupTargetEntityId)
+          : undefined;
+        const originalEntity = popupEditorProjection?.entities.find((entity) => entity.id === popupTargetEntityId);
+        const rawExistingBlanks = Array.isArray(originalEntity?.payload?.blanks)
+          ? (originalEntity.payload.blanks as Array<{ id: string; accepted_answers?: string[] }>)
+          : existing?.clozeBlanks;
+        const entityPayload = buildQaPayload(tplId, {
+          question: qText,
+          explanation: String(payload?.explanation ?? '').trim(),
+          correctBoolean: Boolean(payload?.correctBoolean),
+          refAnswer: String(payload?.refAnswer ?? ''),
+          clozeAnswer: String(payload?.clozeAnswer ?? ''),
+          clozeAnswers: Array.isArray(payload?.clozeAccepted) ? payload.clozeAccepted.map((item) => String(item)) : undefined,
+          existingBlanks: rawExistingBlanks,
+          options: Array.isArray(payload?.options) ? payload.options.map((item) => String(item)) : undefined,
+          correctIndex: typeof payload?.correctIndex === 'number' ? payload.correctIndex : null,
+          optionIds: Array.isArray(payload?.optionIds) ? payload.optionIds.map((id) => typeof id === 'string' && id ? id : null) : undefined,
+          draft: Boolean(payload?.draft),
+        });
+        if (payload?.draft) {
+          if (!existing) {
+            toastStore.push({ title: 'Chưa thể lưu nháp cho câu hỏi mới.', variant: 'warning' });
+            return;
+          }
+          await ipcCommands.saveContentDraft(existing.id, entityPayload);
+          closePopup();
+          toastStore.push({ title: 'Đã lưu bản nháp câu hỏi Q&A', variant: 'success' });
+          return;
+        }
+        if (existing) {
+          await ipcCommands.publishContentRevision(existing.id, qText || existing.question, entityPayload);
+          toastStore.push({ title: 'Đã cập nhật câu hỏi Q&A', variant: 'success' });
+        } else {
+          await ipcCommands.createPracticeEntity(targetTopic.id, targetTopic.chapters[0]?.lessons[0]?.id ?? null, qText, entityPayload);
+          toastStore.push({ title: 'Đã lưu câu hỏi Q&A mới', variant: 'success' });
+        }
+        closePopup();
+        editorRefreshSeq += 1;
         await appStore.refreshTopicDetail(targetTopic.id);
-        toastStore.push({ title: 'Đã lưu câu hỏi Q&A mới', variant: 'success' });
+      } else if (spec.startsWith('POP-16') && targetTopic) {
+        const tplId = String(payload?.templateId ?? 'G-T01');
+        const raw = String(payload?.raw ?? '');
+        const existing = popupTargetEntityId
+          ? targetTopic.games?.find((game) => game.entityId === popupTargetEntityId)
+          : undefined;
+        const unchanged = existing && existing.templateId === tplId && gameRawFromRound(existing) === raw;
+        if (!unchanged) {
+          let validationError: string | null = null;
+          if (tplId === 'G-T04') {
+            if (!parseGameCompletionInput(raw)) validationError = GAME_COMPLETION_INPUT_ERROR;
+          } else {
+            const validLines = raw
+              .split('\n')
+              .map((line) => line.split('|').map((part) => part.trim()).filter(Boolean))
+              .filter((parts) => parts.length >= 2);
+            if (validLines.length < 2) validationError = 'Cần tối thiểu 2 dòng phân tách bằng dấu “|”.';
+          }
+          if (validationError) {
+            toastStore.push({ title: validationError, variant: 'warning' });
+            return;
+          }
+        }
+        const original = popupEditorProjection?.entities.find((entity) => entity.id === popupTargetEntityId);
+        if (unchanged && !original) {
+          toastStore.push({ title: 'Không tìm thấy dữ liệu Mini Game gốc.', variant: 'warning' });
+          return;
+        }
+        const entityPayload = unchanged && original ? original.payload : buildGamePayload(tplId, raw);
+        if (existing) {
+          await ipcCommands.publishContentRevision(existing.entityId ?? '', original?.title ?? existing.roundLabel, entityPayload);
+          toastStore.push({ title: 'Đã cập nhật dữ liệu Mini Game', variant: 'success' });
+        } else {
+          await ipcCommands.createPracticeEntity(
+            targetTopic.id,
+            targetTopic.chapters[0]?.lessons[0]?.id ?? null,
+            `Mini Game ${tplId}`,
+            entityPayload,
+          );
+          toastStore.push({ title: 'Đã tạo dữ liệu Mini Game', variant: 'success' });
+        }
+        closePopup();
+        editorRefreshSeq += 1;
+        await appStore.refreshTopicDetail(targetTopic.id);
+      } else if (spec === 'POP-17') {
+        const sourceId = String(payload?.sourceId ?? '');
+        const source = targetTopic?.sources.find((item) => item.id === sourceId);
+        if (!source) {
+          toastStore.push({ title: 'Không tìm thấy tài liệu nguồn.', variant: 'warning' });
+          return;
+        }
+        const parsedPage = Number.parseInt(String(payload?.sourceLocation ?? '1'), 10);
+        const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+        closePopup();
+        appStore.openSourceDocument(source.id, source.filename, page);
       } else if (spec === 'POP-18' && targetTopic) {
-        const proposals = await ipcCommands.reprocessDocument(targetTopic.id, targetTopic.sources[0]?.id ?? null);
+        const sourceId = String(payload?.sourceId ?? popupTargetEntityId ?? targetTopic.sources[0]?.id ?? '') || null;
+        const wantSlides = payload?.reprocSlides !== false;
+        const wantPractice = payload?.reprocPractice !== false;
+        const proposals = await reprocessWithPassword(targetTopic.id, sourceId, targetTopic.sources.find(source => source.id === sourceId)?.filename ?? 'PDF');
+        if (proposals === null) return;
+        let keptCount = proposals.length;
+        if ((!wantSlides || !wantPractice) && proposals.length > 0) {
+          await appStore.refreshTopicDetail(targetTopic.id);
+          const refreshed = appStore.topics.find((t) => t.id === targetTopic.id);
+          if (refreshed) {
+            const slideEntityIds = new Set<string>();
+            for (const ch of refreshed.chapters) {
+              slideEntityIds.add(ch.id);
+              for (const l of ch.lessons) {
+                slideEntityIds.add(l.id);
+                for (const s of l.slides) slideEntityIds.add(s.id);
+              }
+            }
+            const practiceEntityIds = new Set<string>([
+              ...refreshed.flashcards.map((f) => f.id),
+              ...refreshed.questions.map((q) => q.id),
+              ...(refreshed.games ?? []).map((g) => g.entityId ?? '').filter(Boolean),
+            ]);
+            const proposalSet = new Set(proposals);
+            for (const issue of refreshed.issues) {
+              if (!proposalSet.has(issue.id)) continue;
+              const targetId = issue.targetEntityId ?? '';
+              const isSlide = slideEntityIds.has(targetId);
+              const isPractice = practiceEntityIds.has(targetId);
+              const outOfScope = (!wantSlides && isSlide) || (!wantPractice && isPractice);
+              if (outOfScope) {
+                try {
+                  await ipcCommands.resolveReviewIssue(issue.id, 'dismiss');
+                  keptCount = Math.max(0, keptCount - 1);
+                } catch {
+                  // non-fatal
+                }
+              }
+            }
+          }
+        }
+        closePopup();
         await appStore.refreshTopicDetail(targetTopic.id);
         toastStore.push({
-          title: `Đã tạo ${proposals.length} đề xuất cập nhật (xem trong Rà soát)`,
+          title: `Đã tạo ${keptCount} đề xuất cập nhật (xem trong Rà soát)`,
           variant: 'success',
         });
-      } else if (spec === 'POP-19' && targetTopic && pendingLessonDraft) {
-        const ed = resolveEditorSlideEntity(targetTopic);
-        if (ed.entityId) {
-          const bullets = pendingLessonDraft.markdown
-            .split('\n')
-            .map((l) => l.trim().replace(/^[-*•]\s+/, ''))
-            .filter((l) => l.length > 0 && !l.startsWith('#'));
-          await ipcCommands.publishContentRevision(ed.entityId, pendingLessonDraft.title, {
-            template_id: 'S-T03',
-            title: pendingLessonDraft.title,
-            points: (bullets.length > 0 ? bullets : [pendingLessonDraft.title]).map((b, i) => ({
-              id: `p-${i + 1}`,
-              heading: `Ý ${i + 1}`,
-              body: b,
-            })),
-          });
+      } else if (spec === 'POP-19') {
+        if (payload?.review) {
           pendingLessonDraft = null;
-          appStore.libraryEditorLessonId = null;
-          await appStore.refreshTopicDetail(targetTopic.id);
-          toastStore.push({ title: 'Đã áp dụng nội dung bài học mới', variant: 'success' });
+          closePopup();
+          toastStore.push({
+            title: 'Xem lại nội dung trước khi áp dụng',
+            description: 'Nội dung mới chỉ được lưu khi bạn chọn “Lưu áp dụng”.',
+            variant: 'info',
+          });
+          return;
         }
-      } else if (spec === 'POP-20') {
-        if (payload?.saveDraft && pendingLessonDraft && targetTopic) {
-          const ed = resolveEditorSlideEntity(targetTopic);
-          if (ed.entityId) {
-            await ipcCommands.saveContentDraft(ed.entityId, {
-              title: pendingLessonDraft.title,
-              markdown: pendingLessonDraft.markdown,
-              keywords: pendingLessonDraft.keywords,
-            });
-          }
-          toastStore.push({ title: 'Đã lưu bản nháp bài học', variant: 'success' });
+        if (!targetTopic || !pendingLessonDraft) {
+          toastStore.push({ title: 'Không có nội dung để áp dụng.', variant: 'warning' });
+          return;
         }
+        const ed = resolveEditorSlideEntity(targetTopic);
+        if (!ed.entityId) {
+          toastStore.push({ title: 'Chưa chọn slide để áp dụng nội dung.', variant: 'warning' });
+          return;
+        }
+        await ipcCommands.publishContentRevision(
+          ed.entityId,
+          pendingLessonDraft.title,
+          buildSlidePayload(ed.templateId, pendingLessonDraft.title, pendingLessonDraft.markdown, pendingLessonDraft.keywords),
+        );
+        closePopup();
         pendingLessonDraft = null;
+        lessonEditorDirty = false;
         appStore.libraryEditorLessonId = null;
+        await appStore.refreshTopicDetail(targetTopic.id);
+        toastStore.push({ title: 'Đã áp dụng nội dung bài học mới', variant: 'success' });
+      } else if (spec === 'POP-20') {
+        if (payload?.saveDraft) {
+          if (pendingLessonDraft && targetTopic) {
+            const ed = resolveEditorSlideEntity(targetTopic);
+            if (!ed.entityId) {
+              toastStore.push({ title: 'Chưa chọn slide để lưu nháp.', variant: 'warning' });
+              return;
+            }
+            await ipcCommands.saveContentDraft(
+              ed.entityId,
+              buildSlidePayload(ed.templateId, pendingLessonDraft.title, pendingLessonDraft.markdown, pendingLessonDraft.keywords),
+            );
+            toastStore.push({ title: 'Đã lưu bản nháp bài học', variant: 'success' });
+          } else if (lessonEditorRef) {
+            const savedOk = await lessonEditorRef.saveCurrentDraft();
+            if (!savedOk) return;
+          }
+        }
+        const nextTab = pendingTabAfterEditorLeave;
+        const nextAction = pendingEditorLeaveAction;
+        pendingTabAfterEditorLeave = null;
+        pendingEditorLeaveAction = null;
+        closePopup();
+        pendingLessonDraft = null;
+        lessonEditorDirty = false;
+        appStore.libraryEditorLessonId = null;
+        if (nextTab) {
+          appStore.setTab(nextTab);
+        } else if (nextAction) {
+          nextAction();
+        }
       } else {
+        closePopup();
         toastStore.push({ title: 'Đã lưu thay đổi', variant: 'success' });
       }
     } catch (err) {
-      notifyError(err, 'Không thể thực hiện thao tác.');
+      if (epoch === libraryPopupEpoch) notifyError(err, 'Không thể thực hiện thao tác.');
+    } finally {
+      if (epoch === libraryPopupEpoch) libraryPopupSubmitting = false;
     }
   }
 
   async function handleFlipFlashcard() {
-    fcFlipped = !fcFlipped;
-    playSoundCue('flip');
-    if (isTauriRuntime() && appStore.activeSession && fcFlipped) {
+    if (fcWaitingOnly || fcBusy) return;
+    const willFlipToBack = !fcFlipped;
+    if (isTauriRuntime() && appStore.activeSession && willFlipToBack) {
+      const sessionId = appStore.activeSession.id;
+      const leaseId = appStore.activeSession.lease_id ?? null;
+      const sessionVersion = appStore.activeSession.session_version;
+      const durationBeforeReveal = appStore.activeSession.active_duration_ms;
       const item = appStore.activeSession.items[fcIndex];
-      if (item) {
-        try {
-          appStore.activeSession = await ipcCommands.revealFlashcard(appStore.activeSession.id, item.id);
-        } catch {
-          // non-fatal
-        }
+      if (!item) return;
+      fcBusy = true;
+      try {
+        const revealed = await ipcCommands.revealFlashcard(sessionId, item.id, leaseId, sessionVersion);
+        if (appStore.activeSession?.id !== sessionId) return;
+        // Retire raw idle already processed by Reveal, including the portion excluded by its cap.
+        if (revealed.active_duration_ms > durationBeforeReveal) resetForegroundSegment(revealed.active_duration_ms);
+        appStore.activeSession = revealed;
+        fcFlipped = true;
+        playSoundCue('flip');
+      } catch (err) {
+        notifyError(err, 'Không thể lật thẻ.');
+      } finally {
+        fcBusy = false;
       }
+      return;
     }
+    fcFlipped = willFlipToBack;
+    playSoundCue('flip');
   }
 
   async function handleRateFlashcard(rating: 'again' | 'hard' | 'good' | 'easy') {
+    if (fcBusy) return;
     const ratingNum: 1 | 2 | 3 | 4 =
       rating === 'again' ? 1 : rating === 'hard' ? 2 : rating === 'good' ? 3 : 4;
-    playSoundCue(rating === 'again' ? 'wrong' : 'correct');
     if (isTauriRuntime() && appStore.activeSession) {
+      const sessionId = appStore.activeSession.id;
+      const leaseId = appStore.activeSession.lease_id ?? null;
+      const sessionVersion = appStore.activeSession.session_version;
       const item = appStore.activeSession.items[fcIndex];
-      if (item) {
-        try {
-          const next = await ipcCommands.gradeFlashcard(appStore.activeSession.id, item.id, ratingNum);
-          appStore.activeSession = next;
-          fcFlipped = false;
-          if (next.status === 'completed') {
-            playSoundCue('complete');
-            resultVariant = 'flash';
-            appStore.startLearningMode('result-session');
+      if (!item) return;
+      fcBusy = true;
+      try {
+        const next = await ipcCommands.gradeFlashcard(sessionId, item.id, ratingNum, leaseId, sessionVersion);
+        if (appStore.activeSession?.id !== sessionId) return;
+        resetForegroundSegment(next.active_duration_ms);
+        appStore.activeSession = next;
+        playSoundCue(rating === 'again' ? 'wrong' : 'correct');
+        fcFlipped = false;
+        if (isSessionTerminal(next.status)) {
+          playSoundCue('complete');
+          openSessionResult('flash');
+          return;
+        }
+        fcIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, next.items.length - 1));
+      } catch (err) {
+        if (err instanceof IpcCallError && (err.code === 'QUOTE_EXPIRED' || err.code === 'QUOTE_STALE_REVISION')) {
+          try {
+            const refreshed = await ipcCommands.revealFlashcard(sessionId, item.id, leaseId, sessionVersion);
+            if (appStore.activeSession?.id !== sessionId) return;
+            appStore.activeSession = refreshed;
+            fcFlipped = true;
+            toastStore.push({ title: 'Khoảng ôn đã thay đổi, đã cập nhật lại lịch ôn.', variant: 'info' });
+            return;
+          } catch (refreshErr) {
+            notifyError(refreshErr, 'Không thể cập nhật lại lịch ôn.');
             return;
           }
-          fcIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, activeFlashcards.length - 1));
-          return;
-        } catch (err) {
-          notifyError(err, 'Không thể chấm thẻ.');
         }
+        notifyError(err, 'Không thể chấm thẻ.');
+      } finally {
+        fcBusy = false;
       }
+      return;
     }
+    playSoundCue(rating === 'again' ? 'wrong' : 'correct');
     fcFlipped = false;
     fcIndex = (fcIndex + 1) % Math.max(1, activeFlashcards.length);
   }
 
-  async function handleUndoFlashcard() {
+  async function handleUndoFlashcard(): Promise<boolean> {
+    if (fcBusy) return false;
     if (isTauriRuntime() && appStore.activeSession) {
+      const sessionId = appStore.activeSession.id;
+      const leaseId = appStore.activeSession.lease_id ?? null;
+      const sessionVersion = appStore.activeSession.session_version;
+      fcBusy = true;
       try {
-        const prev = await ipcCommands.undoFlashcardGrade(appStore.activeSession.id);
+        const prev = await ipcCommands.undoFlashcardGrade(sessionId, leaseId, sessionVersion);
+        if (appStore.activeSession?.id !== sessionId) return false;
+        resetForegroundSegment(prev.active_duration_ms);
         appStore.activeSession = prev;
-        fcFlipped = false;
-        fcIndex = Math.max(0, prev.cursor_index);
-        return;
+        fcIndex = Math.min(Math.max(0, prev.cursor_index), Math.max(0, prev.items.length - 1));
+        fcFlipped = prev.items[fcIndex]?.phase === 'back';
+        return true;
       } catch (err) {
         notifyError(err, 'Không thể hoàn tác.');
+        return false;
+      } finally {
+        fcBusy = false;
       }
     }
     fcFlipped = false;
     fcIndex = Math.max(0, fcIndex - 1);
+    return true;
   }
 
   function getActiveGameRound(id: GameTemplateId) {
@@ -828,7 +2259,7 @@
   function startGame(id: GameTemplateId) {
     activeGameId = id;
     if (isTauriRuntime()) {
-      void startRealPracticeSession('game', id);
+      void startRealPracticeSession('game', id, { scopeKind: pendingGameScope ?? 'chapter' });
       return;
     }
     if (id === 'G-T01') appStore.startLearningMode('game-match');
@@ -841,6 +2272,9 @@
     const chNum = activeChapter?.order ?? 1;
     const lesNum = activeLesson?.order ?? 1;
     const m = appStore.learningMode;
+    if (appStore.activeSession?.scope_kind === 'global' && (m === 'flashcard' || m === 'result-session')) {
+      return 'Ôn tập hằng ngày / Flashcard';
+    }
     if (m === 'slide') return `Chương ${chNum} / Bài ${lesNum}`;
     if (m === 'summary') return `Chương ${chNum} / Tổng kết`;
     if (m === 'post-chapter') return `Chương ${chNum} / Ôn luyện`;
@@ -856,7 +2290,7 @@
     if (m === 'flashcard') return 'flashcard';
     if (m === 'qa') return 'qa';
     if (m.startsWith('game')) return 'game';
-    return activeLesson?.id ?? 'les-3';
+    return activeLesson?.id ?? 'none';
   });
 
   const practiceUnlocked = $derived(
@@ -869,55 +2303,114 @@
   class="app-root"
   role="application"
   ondragenter={(e) => {
+    if (isTauriRuntime()) return;
+    if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
     e.preventDefault();
     dragDepth += 1;
   }}
   ondragover={(e) => {
+    if (isTauriRuntime()) return;
+    if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return;
     e.preventDefault();
   }}
   ondragleave={() => {
+    if (isTauriRuntime()) return;
     dragDepth = Math.max(0, dragDepth - 1);
   }}
+  ondragend={() => {
+    dragDepth = 0;
+  }}
   ondrop={(e) => {
+    if (isTauriRuntime()) return;
     e.preventDefault();
     dragDepth = 0;
-    if (!isTauriRuntime()) importOpen = true;
+    if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) importOpen = true;
   }}
 >
   {#if appStore.inLearningSession && appStore.learningMode !== 'total-review' && activeTopic}
+    {@const sessionProgressPercent = (() => {
+      if (isTauriRuntime() && appStore.activeSession && ['flashcard', 'qa', 'game-match', 'game-order', 'game-find', 'game-complete'].includes(appStore.learningMode)) {
+        const total = Math.max(1, appStore.activeSession.items.length);
+        const done = appStore.activeSession.items.filter((i) => !['front', 'ready', 'self_compare'].includes(i.phase)).length;
+        return Math.round((done / total) * 100);
+      }
+      if (appStore.learningMode === 'slide' && activeSlides.length > 0) {
+        return Math.round(((slideIndex + 1) / activeSlides.length) * 100);
+      }
+      if (activeTopic.validLessons > 0) {
+        return Math.round((activeTopic.completedLessons / activeTopic.validLessons) * 100);
+      }
+      return 0;
+    })()}
     <SessionShell
+      canManagePractice={Boolean((!isTauriRuntime() || appStore.activeSession) && ['flashcard', 'qa', 'game-match', 'game-order', 'game-find', 'game-complete'].includes(appStore.learningMode))}
+      bind:stage={learningStage}
       topic={activeTopic}
       breadcrumb={sessionBreadcrumb}
       activeItemKey={sessionActiveKey}
+      activeChapterIndex={appStore.learningChapterIndex}
+      progressPercent={sessionProgressPercent}
       focusMode={appStore.learningFocusMode}
       outlineOpen={appStore.learningOutlineOpen}
       compact={appStore.layout.isCompact}
-      {practiceUnlocked}
-      allLessonsDone={Boolean(activeChapter?.lessons.every((l) => l.completed)) || appStore.learningMode !== 'slide'}
-      summaryDone={Boolean(activeChapter?.summaryCompleted) || practiceUnlocked}
-      onBack={() => appStore.exitLearningSession()}
+      practiceUnlocked={isTauriRuntime() ? undefined : practiceUnlocked}
+      allLessonsDone={isTauriRuntime()
+        ? undefined
+        : Boolean(activeChapter?.lessons.every((l) => l.completed)) || appStore.learningMode !== 'slide'}
+      summaryDone={isTauriRuntime()
+        ? undefined
+        : Boolean(activeChapter?.summaryCompleted) || practiceUnlocked}
+      onBack={() => void pauseActiveSessionAndExit()}
       onToggleFocus={() => { appStore.learningFocusMode = !appStore.learningFocusMode; }}
       onToggleOutline={() => { appStore.learningOutlineOpen = !appStore.learningOutlineOpen; }}
-      onSelectLesson={(lessonId) => {
-        if (activeChapter) {
+      onSelectLesson={(lessonId, chapterId) => {
+        practiceStartSeq += 1;
+        void leaveActivePracticeSession(false);
+        const chIdx = activeTopic.chapters.findIndex((c) => c.id === chapterId);
+        if (chIdx >= 0) {
+          appStore.learningChapterIndex = chIdx;
+          const lIdx = activeTopic.chapters[chIdx].lessons.findIndex((l) => l.id === lessonId);
+          if (lIdx >= 0) appStore.learningLessonIndex = lIdx;
+        } else if (activeChapter) {
           const idx = activeChapter.lessons.findIndex((l) => l.id === lessonId);
           if (idx >= 0) appStore.learningLessonIndex = idx;
         }
         slideIndex = 0;
         appStore.startLearningMode('slide');
       }}
-      onSelectSummary={() => appStore.startLearningMode('summary')}
-      onSelectPractice={(kind) => {
-        if (!practiceUnlocked) {
+      onSelectSummary={(chapterId) => {
+        practiceStartSeq += 1;
+        void leaveActivePracticeSession(false);
+        const chIdx = activeTopic.chapters.findIndex((c) => c.id === chapterId);
+        if (chIdx >= 0) appStore.learningChapterIndex = chIdx;
+        appStore.startLearningMode('summary');
+      }}
+      onSelectPractice={(kind, chapterId) => {
+        const chIdx = activeTopic.chapters.findIndex((c) => c.id === chapterId);
+        const targetCh = chIdx >= 0 ? activeTopic.chapters[chIdx] : activeChapter;
+        const targetUnlocked = Boolean(targetCh?.practiceUnlocked) || (!isTauriRuntime() && practiceUnlocked);
+        if (!targetUnlocked) {
+          pendingLockedChapter = targetCh?.id ?? null;
           learningPopup = 'POP-23';
           return;
         }
-        void startRealPracticeSession(kind);
+        if (chIdx >= 0) appStore.learningChapterIndex = chIdx;
+        const leavePromise = leaveActivePracticeSession(false);
+        const expectedSeq = practiceStartSeq;
+        void leavePromise.then(() => {
+          if (expectedSeq !== practiceStartSeq) return;
+          void startRealPracticeSession(kind);
+        });
       }}
       onMenuAction={(id) => {
         if (id === 'source') {
-          const src = activeTopic.sources[0];
-          appStore.openSourceDocument(src?.id ?? null, src?.filename ?? 'Prompt.pdf', 1);
+          if (appStore.learningMode === 'flashcard') openPracticeSource('flashcard');
+          else if (appStore.learningMode === 'qa') openPracticeSource('qa');
+          else if (appStore.learningMode.startsWith('game-')) openPracticeSource('game');
+          else {
+            const src = activeTopic.sources[0];
+            appStore.openSourceDocument(src?.id ?? null, src?.filename ?? '', 1);
+          }
         }
         else if (id === 'options') learningPopup = 'POP-28';
         else if (id === 'report') learningPopup = 'POP-26';
@@ -927,34 +2420,63 @@
     >
       {#if appStore.learningMode === 'slide' || appStore.learningMode === 'summary'}
         <SlideSessionView
+          bind:this={slideSession}
           mode={appStore.learningMode === 'summary' ? 'summary' : 'slide'}
+          lessonKey={`${appStore.generationSeq}:${activeLesson?.id ?? ''}`}
+          stage={learningStage}
           slides={activeSlides}
           summarySlide={activeChapter?.summarySlide}
           currentIndex={slideIndex}
-          navOpen={slideNavOpen}
+          navOpen={appStore.slideNavOpen}
           compact={appStore.layout.isCompact}
-          onIndexChange={(i) => { slideIndex = i; }}
-          onToggleNav={(v) => { slideNavOpen = v; }}
-          onComplete={async () => {
-            if (appStore.learningMode === 'slide') {
-              if (isTauriRuntime() && activeLesson && activeTopic) {
+          onIndexChange={(i) => {
+            slideIndex = i;
+            if (appStore.learningMode === 'summary') {
+              appStore.startLearningMode('slide');
+            }
+          }}
+          onToggleNav={(v) => { appStore.slideNavOpen = v; }}
+          onComplete={async (seenSlides) => {
+            const modeSnap = appStore.learningMode;
+            const lessonSnap = activeLesson;
+            const topicSnap = activeTopic;
+            const chapterSnap = activeChapter;
+            const chIdxSnap = appStore.learningChapterIndex;
+            const lesIdxSnap = appStore.learningLessonIndex;
+            if (modeSnap === 'slide') {
+              if (isTauriRuntime() && lessonSnap && topicSnap) {
                 try {
                   await ipcCommands.completeLesson(
-                    activeLesson.id,
-                    activeSlides.map((s) => s.id),
+                    lessonSnap.id,
+                    lessonSnap.revisionId ?? '',
+                    seenSlides.map((slide) => ({ slideId: slide.id, revisionId: slide.revisionId ?? '' })),
                   );
-                  await appStore.refreshTopicDetail(activeTopic.id);
+                  await appStore.refreshTopicDetail(topicSnap.id);
                 } catch (err) {
+                  if (err instanceof IpcCallError &&
+                      (err.code === 'REVISION_CONFLICT' || err.code === 'SLIDES_NOT_ALL_SEEN')) {
+                    await appStore.refreshTopicDetail(topicSnap.id);
+                    await tick();
+                    if (activeLesson?.id === lessonSnap.id && appStore.learningMode === 'slide') {
+                      slideSession?.goToFirstUnread();
+                    }
+                  }
                   notifyError(err, 'Không thể lưu tiến độ bài học.');
+                  return;
                 }
               }
+              if (!appStore.inLearningSession || appStore.learningTopicId !== topicSnap?.id ||
+                  activeLesson?.id !== lessonSnap?.id || appStore.learningMode !== modeSnap) return;
               playSoundCue('complete');
-              if (isTauriRuntime() && activeChapter) {
+              if (isTauriRuntime() && chapterSnap) {
                 const updatedCh =
-                  appStore.learningTopic?.chapters[appStore.learningChapterIndex] ?? activeChapter;
-                const nextIdx = updatedCh.lessons.findIndex(
-                  (l, i) => i > appStore.learningLessonIndex && !l.completed,
+                  appStore.learningTopic?.chapters[chIdxSnap] ?? chapterSnap;
+                let nextIdx = updatedCh.lessons.findIndex(
+                  (l, i) => i > lesIdxSnap && !l.completed,
                 );
+                if (nextIdx < 0) {
+                  nextIdx = updatedCh.lessons.findIndex((l) => !l.completed);
+                }
                 if (nextIdx >= 0) {
                   appStore.learningLessonIndex = nextIdx;
                   slideIndex = 0;
@@ -963,26 +2485,36 @@
               }
               appStore.startLearningMode('summary');
             } else {
-              if (isTauriRuntime() && activeChapter && activeTopic) {
+              if (isTauriRuntime() && chapterSnap && topicSnap) {
                 try {
-                  await ipcCommands.completeChapterSummary(activeChapter.id);
-                  await appStore.refreshTopicDetail(activeTopic.id);
+                  await ipcCommands.completeChapterSummary(chapterSnap.id);
+                  await Promise.all([appStore.refreshTopicDetail(topicSnap.id), appStore.hydrateAll()]);
                 } catch (err) {
                   notifyError(err, 'Không thể hoàn thành tổng kết chương.');
+                  return;
                 }
               }
+              if (!appStore.inLearningSession || appStore.learningTopicId !== topicSnap?.id) return;
               playSoundCue('complete');
               appStore.startLearningMode('post-chapter');
             }
           }}
           onOpenSource={() => {
             const src = activeTopic.sources[0];
-            appStore.openSourceDocument(src?.id ?? null, src?.filename ?? 'Prompt.pdf', 1);
+            appStore.openSourceDocument(src?.id ?? null, src?.filename ?? '', 1);
           }}
         />
       {:else if appStore.learningMode === 'post-chapter'}
+        {@const chGames = (activeTopic.games ?? []).filter((g) => !activeChapter || !g.chapterId || g.chapterId === activeChapter.id)}
+        {@const chGameTypes = new Set(chGames.map((g) => g.templateId)).size}
+        {@const chapterReview = activeChapter && appStore.dashboardSnapshot?.chapter_flashcard_review?.[activeChapter.id]}
         <PostChapterReviewView
-          onStartFlashcard={() => void startRealPracticeSession('flashcard')}
+          chapterOrder={activeChapter?.order ?? appStore.learningChapterIndex + 1}
+          flashcardCount={isTauriRuntime() ? (chapterReview?.eligible_count ?? 0) : (activeChapter?.flashcardCount ?? activeTopic.flashcards.length)}
+          flashcardAction={isTauriRuntime() ? (chapterReview?.action ?? 'unavailable') : undefined}
+          qaCount={activeChapter?.qaCount ?? activeTopic.questions.length}
+          gameTypeCount={(activeChapter?.gameCount ?? chGames.length) > 0 ? Math.max(1, chGameTypes) : 0}
+          onStartFlashcard={() => void startRealPracticeSession('flashcard', undefined, { scopeKind: 'chapter', submode: 'chapter_auto' })}
           onStartQa={() => void startRealPracticeSession('qa')}
           onStartGame={() => void startRealPracticeSession('game')}
           onReplayContent={() => {
@@ -990,7 +2522,16 @@
             appStore.startLearningMode('slide');
           }}
           onViewResults={() => appStore.startLearningMode('result-progress')}
-          onNextChapter={() => appStore.exitLearningSession()}
+          onNextChapter={() => {
+            if (appStore.learningChapterIndex + 1 < activeTopic.chapters.length) {
+              appStore.learningChapterIndex += 1;
+              appStore.learningLessonIndex = 0;
+              slideIndex = 0;
+              appStore.startLearningMode('slide');
+            } else {
+              appStore.startLearningMode('total-review');
+            }
+          }}
         />
       {:else if appStore.learningMode === 'flashcard'}
         {@const fcItems = appStore.activeSession?.items ?? []}
@@ -999,71 +2540,85 @@
         {@const fcSkipped = fcItems.filter((i) => i.phase === 'skipped').length}
         <FlashcardSessionView
           cards={activeFlashcards}
-          chapterLabel={activeChapter?.title ?? 'Chương 1'}
+          chapterLabel={appStore.activeSession?.scope_kind === 'global' ? 'Ôn tập hằng ngày' : (activeChapter?.title ?? 'Chương 1')}
           currentIndex={fcIndex}
           totalCount={isTauriRuntime() ? Math.max(1, appStore.activeSession?.planned_count ?? activeFlashcards.length) : 24}
           flipped={fcFlipped}
+          busy={fcBusy}
+          canUndo={isTauriRuntime() ? Boolean(appStore.activeSession?.result_summary?.can_undo_last) : fcIndex > 0}
           compact={appStore.layout.isCompact}
+          showIntervals={settingsStore.values['advanced.show_fsrs_intervals']}
           progressOpen={appStore.fcProgressOpen}
           isRealSession={isTauriRuntime()}
           reviewedCount={isTauriRuntime() ? fcReviewed : 8}
           againCount={isTauriRuntime() ? fcAgain : 2}
           skippedCount={isTauriRuntime() ? fcSkipped : 1}
+          waitingOnly={fcWaitingOnly}
+          waitingUntilLabel={fcWaitingUntilLabel}
           onFlip={() => void handleFlipFlashcard()}
           onRate={(r) => void handleRateFlashcard(r)}
           onUndo={() => void handleUndoFlashcard()}
           onSkip={async () => {
-            fcFlipped = false;
+            if (fcBusy) return;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
               const item = appStore.activeSession.items[fcIndex];
               if (item) {
+                fcBusy = true;
                 try {
-                  const next = await ipcCommands.skipSessionItem(appStore.activeSession.id, item.id);
+                  const next = await ipcCommands.skipSessionItem(
+                    sessionId,
+                    item.id,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
+                  );
+                  if (appStore.activeSession?.id !== sessionId) return;
+                  fcFlipped = false;
+                  resetForegroundSegment(next.active_duration_ms);
                   appStore.activeSession = next;
-                  if (next.status === 'finished' || next.status === 'completed') {
-                    resultVariant = 'flash';
-                    appStore.startLearningMode('result-session');
+                  if (isSessionTerminal(next.status)) {
+                    openSessionResult('flash');
                     return;
                   }
-                  fcIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, activeFlashcards.length - 1));
+                  fcIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, next.items.length - 1));
                   return;
                 } catch (err) {
                   notifyError(err, 'Không thể bỏ qua thẻ.');
+                  return;
+                } finally {
+                  fcBusy = false;
                 }
               }
             }
+            fcFlipped = false;
             fcIndex = (fcIndex + 1) % Math.max(1, activeFlashcards.length);
           }}
-          onOpenSource={async () => {
-            if (isTauriRuntime() && appStore.activeSession && !fcFlipped) {
-              const item = appStore.activeSession.items[fcIndex];
-              if (item) {
-                try {
-                  await ipcCommands.markItemAssisted(appStore.activeSession.id, item.id);
-                } catch {
-                  // non-fatal
-                }
-              }
-            }
-            const src = activeTopic.sources[0];
-            appStore.openSourceDocument(src?.id ?? null, src?.filename ?? 'Prompt.pdf', 1);
-          }}
+          onOpenSource={() => openPracticeSource('flashcard')}
           onPause={() => { learningPopup = 'POP-24'; }}
           onFinish={async () => {
+            if (fcBusy) return;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
+              fcBusy = true;
               try {
-                appStore.activeSession = await ipcCommands.finishOrPauseSession(
-                  appStore.activeSession.id,
+                const ended = await ipcCommands.finishOrPauseSession(
+                  sessionId,
                   true,
-                  Math.max(1000, Date.now() - sessionStartedAt),
+                  consumeForegroundSegmentMs(),
+                  appStore.activeSession.lease_id ?? null,
+                  appStore.activeSession.session_version,
                 );
-              } catch {
-                // non-fatal
+                if (appStore.activeSession?.id !== sessionId) return;
+                appStore.activeSession = ended;
+              } catch (err) {
+                notifyError(err, 'Không thể kết thúc phiên ôn tập.');
+                return;
+              } finally {
+                fcBusy = false;
               }
             }
             playSoundCue('complete');
-            resultVariant = 'flash';
-            appStore.startLearningMode('result-session');
+            openSessionResult('flash');
           }}
           onToggleProgress={(v) => { appStore.fcProgressOpen = v; }}
         />
@@ -1076,20 +2631,23 @@
           phase={qaPhase}
           compact={appStore.layout.isCompact}
           navOpen={appStore.qaNavOpen}
+          busy={qaBusy}
           navStatuses={qaNavStatuses}
           selectedOptionId={qaSelectedOpt}
           selectedBoolean={qaBoolean}
           freeText={qaFreeText}
-          clozeAnswer={qaClozeAnswer}
+          clozeAnswers={qaClozeAnswers}
           selfRating={qaSelfRating}
           onSelectOption={(id) => { qaSelectedOpt = id; }}
           onSelectBoolean={(val) => { qaBoolean = val; }}
           onFreeTextChange={(val) => { qaFreeText = val; }}
-          onClozeChange={(val) => { qaClozeAnswer = val; }}
+          onClozeChange={(blankId, val) => { qaClozeAnswers = { ...qaClozeAnswers, [blankId]: val }; }}
           onCheck={async () => {
+            if (qaBusy) return;
             const q = activeQuestions[qaIndex % Math.max(1, activeQuestions.length)];
             if (!q) return;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
               const item = appStore.activeSession.items[qaIndex];
               if (item) {
                 let answerPayload: Record<string, unknown> = {};
@@ -1097,20 +2655,57 @@
                 else if (q.templateId === 'Q-T02') answerPayload = { value: qaBoolean };
                 else if (q.templateId === 'Q-T03') answerPayload = { text: qaFreeText };
                 else {
-                  const bid = q.clozeBlanks?.[0]?.id ?? 'b1';
-                  answerPayload = { blanks: { [bid]: qaClozeAnswer } };
+                  const blanks: Record<string, string> = {};
+                  for (const blank of q.clozeBlanks ?? []) {
+                    blanks[blank.id] = (qaClozeAnswers[blank.id] ?? '').trim();
+                  }
+                  answerPayload = { blanks };
                 }
+                qaBusy = true;
                 try {
                   const snap = await ipcCommands.submitQaAnswer(
-                    appStore.activeSession.id,
+                    sessionId,
                     item.id,
                     answerPayload,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
                   );
+                  if (appStore.activeSession?.id !== sessionId || appStore.activeSession?.items[qaIndex]?.id !== item.id) return;
+                  resetForegroundSegment(snap.active_duration_ms);
                   appStore.activeSession = snap;
                   const updated = snap.items.find((x) => x.id === item.id);
                   if (updated?.phase === 'self_compare' || q.templateId === 'Q-T03') {
                     qaPhase = 'self-compare';
                     playSoundCue('flip');
+                  } else if (updated?.latest_outcome === 'assisted') {
+                    const pub = (updated.public_payload ?? {}) as Record<string, unknown>;
+                    const pubBlanks = Array.isArray(pub.blanks)
+                      ? (pub.blanks as Array<Record<string, unknown>>)
+                      : [];
+                    const assistedOk =
+                      q.templateId === 'Q-T01'
+                        ? qaSelectedOpt === String(pub.correct_id ?? q.correctOptionId ?? '')
+                        : q.templateId === 'Q-T02'
+                          ? qaBoolean === (typeof pub.correct === 'boolean' ? pub.correct : q.correctBoolean)
+                          : pubBlanks.length > 0 &&
+                            pubBlanks.every((blank) => {
+                              const bid = String(blank.id ?? '');
+                              const accepted = Array.isArray(blank.accepted_answers)
+                                ? (blank.accepted_answers as unknown[]).map((acc) =>
+                                    String(acc).trim().replace(/\s+/g, ' ').toLowerCase(),
+                                  )
+                                : [];
+                              const sub = (qaClozeAnswers[bid] ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+                              return Boolean(sub) && accepted.includes(sub);
+                            });
+                    qaPhase = assistedOk ? 'after-correct' : 'after-wrong';
+                    qaAssistedCache.set(`${sessionId}:${item.id}`, {
+                      phase: qaPhase,
+                      selectedOpt: qaSelectedOpt,
+                      boolVal: qaBoolean,
+                      cloze: { ...qaClozeAnswers },
+                    });
+                    playSoundCue(assistedOk ? 'correct' : 'wrong');
                   } else {
                     const ok = updated?.latest_outcome === 'correct';
                     qaPhase = ok ? 'after-correct' : 'after-wrong';
@@ -1120,6 +2715,8 @@
                 } catch (err) {
                   notifyError(err, 'Không thể kiểm tra câu trả lời.');
                   return;
+                } finally {
+                  qaBusy = false;
                 }
               }
             }
@@ -1133,104 +2730,134 @@
             }
           }}
           onSelfRate={async (level) => {
+            if (qaBusy) return;
+            qaBusy = true;
+            const generation = appStore.generationSeq;
+            const ratingSession = appStore.activeSession?.id;
+            try {
+            const prevRating = qaSelfRating;
             qaSelfRating = level;
             if (isTauriRuntime() && appStore.activeSession) {
               const item = appStore.activeSession.items[qaIndex];
               if (item) {
                 const backendLevel =
                   level === 'correct' ? 'self_correct' : level === 'partial' ? 'self_partial' : 'self_wrong';
+                const sessionId = appStore.activeSession.id;
                 try {
-                  appStore.activeSession = await ipcCommands.submitSelfAssessment(
-                    appStore.activeSession.id,
+                  const snap = await ipcCommands.submitSelfAssessment(
+                    sessionId,
                     item.id,
                     backendLevel,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
                   );
+                  if (appStore.activeSession?.id !== sessionId || appStore.activeSession?.items[qaIndex]?.id !== item.id) return;
+                  appStore.activeSession = snap;
+                  resetForegroundSegment();
                 } catch (err) {
+                  if (appStore.generationSeq !== generation || appStore.activeSession?.id !== ratingSession) return;
+                  qaSelfRating = prevRating;
                   notifyError(err, 'Không thể lưu tự đánh giá.');
                 }
               }
             }
+            } finally { qaBusy = false; }
           }}
           onPrev={() => {
-            qaIndex = Math.max(0, qaIndex - 1);
-            qaPhase = 'before';
+            if (qaBusy) return;
+            syncQaItemState(Math.max(0, qaIndex - 1));
           }}
           onSkip={async () => {
+            if (qaBusy) return;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
               const item = appStore.activeSession.items[qaIndex];
               if (item) {
+                qaBusy = true;
                 try {
-                  const next = await ipcCommands.skipSessionItem(appStore.activeSession.id, item.id);
+                  const next = await ipcCommands.skipSessionItem(
+                    sessionId,
+                    item.id,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
+                  );
+                  if (appStore.activeSession?.id !== sessionId) return;
+                  resetForegroundSegment(next.active_duration_ms);
                   appStore.activeSession = next;
-                  if (next.status === 'finished' || next.status === 'completed') {
-                    resultVariant = 'qa';
-                    appStore.startLearningMode('result-session');
+                  if (isSessionTerminal(next.status)) {
+                    openSessionResult('qa');
                     return;
                   }
-                } catch {
-                  // non-fatal
+                  syncQaItemState(Math.min(Math.max(0, next.cursor_index), Math.max(0, next.items.length - 1)));
+                  return;
+                } catch (err) {
+                  notifyError(err, 'Không thể bỏ qua câu hỏi.');
+                  return;
+                } finally {
+                  qaBusy = false;
                 }
               }
             }
-            qaIndex = (qaIndex + 1) % Math.max(1, activeQuestions.length);
-            qaPhase = 'before';
-            qaSelectedOpt = null;
-            qaBoolean = null;
-            qaFreeText = '';
-            qaClozeAnswer = '';
-            qaSelfRating = null;
+            syncQaItemState((qaIndex + 1) % Math.max(1, activeQuestions.length));
           }}
           onNext={async () => {
-            if (qaIndex >= activeQuestions.length - 1) {
-              if (isTauriRuntime() && appStore.activeSession) {
-                try {
-                  appStore.activeSession = await ipcCommands.finishOrPauseSession(
-                    appStore.activeSession.id,
-                    true,
-                    Math.max(1000, Date.now() - sessionStartedAt),
-                  );
-                } catch {
-                  // non-fatal
-                }
+            if (isTauriRuntime() && appStore.activeSession) {
+              const items = appStore.activeSession.items;
+              const isUnresolved = (p: string) => p === 'front' || p === 'ready' || p === 'self_compare';
+              const nextAfter = items.findIndex((it, i) => i > qaIndex && isUnresolved(it.phase));
+              const nextAny = nextAfter >= 0 ? nextAfter : items.findIndex((it) => isUnresolved(it.phase));
+              if (nextAny >= 0 && nextAny !== qaIndex) {
+                syncQaItemState(nextAny);
+                return;
               }
+              if (nextAny === qaIndex && items[qaIndex]?.phase === 'self_compare') {
+                toastStore.push({ title: 'Hãy chọn mức tự đánh giá trước khi tiếp tục.', variant: 'warning' });
+                return;
+              }
+              if (qaIndex < items.length - 1 && nextAny < 0 && !isSessionTerminal(appStore.activeSession.status)) {
+                syncQaItemState(qaIndex + 1);
+                return;
+              }
+              if (nextAny < 0 || isSessionTerminal(appStore.activeSession.status)) {
+                if (qaBusy) return;
+                const sessionId = appStore.activeSession.id;
+                qaBusy = true;
+                try {
+                  const ended = await ipcCommands.finishOrPauseSession(
+                    sessionId,
+                    true,
+                    consumeForegroundSegmentMs(),
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
+                  );
+                  if (appStore.activeSession?.id !== sessionId) return;
+                  appStore.activeSession = ended;
+                } catch (err) {
+                  notifyError(err, 'Không thể kết thúc phiên kiểm tra.');
+                  return;
+                } finally {
+                  qaBusy = false;
+                }
+                playSoundCue('complete');
+                openSessionResult('qa');
+                return;
+              }
+              return;
+            }
+            if (qaIndex >= activeQuestions.length - 1) {
               playSoundCue('complete');
-              resultVariant = 'qa';
-              appStore.startLearningMode('result-session');
+              openSessionResult('qa');
             } else {
-              qaIndex += 1;
-              qaPhase = 'before';
-              qaSelectedOpt = null;
-              qaBoolean = null;
-              qaFreeText = '';
-              qaClozeAnswer = '';
-              qaSelfRating = null;
+              syncQaItemState(qaIndex + 1);
             }
           }}
           onJumpTo={(idx) => {
-            qaIndex = idx % Math.max(1, activeQuestions.length);
-            qaPhase = 'before';
-            qaSelectedOpt = null;
-            qaBoolean = null;
-            qaFreeText = '';
-            qaClozeAnswer = '';
-            qaSelfRating = null;
+            if (qaBusy) return;
+            syncQaItemState(idx % Math.max(1, activeQuestions.length));
           }}
           onToggleNav={(v) => { appStore.qaNavOpen = v; }}
-          onOpenSource={async () => {
-            if (isTauriRuntime() && appStore.activeSession && qaPhase === 'before') {
-              const item = appStore.activeSession.items[qaIndex];
-              if (item) {
-                try {
-                  await ipcCommands.markItemAssisted(appStore.activeSession.id, item.id);
-                } catch {
-                  // non-fatal
-                }
-              }
-            }
-            const src = activeTopic.sources[0];
-            appStore.openSourceDocument(src?.id ?? null, src?.filename ?? 'Prompt.pdf', 1);
-          }}
-          onBackToRoadmap={() => appStore.exitLearningSession()}
+          onOpenSource={() => openPracticeSource('qa')}
+          onBackToRoadmap={() => void pauseActiveSessionAndExit()}
         />
       {:else if appStore.learningMode === 'game-select'}
         <GameSessionView
@@ -1239,44 +2866,77 @@
           chapterLabel={activeChapter?.title ?? 'Chương 1'}
           compact={appStore.layout.isCompact}
           gameCounts={isTauriRuntime()
-            ? {
-                'G-T01': (activeTopic.games ?? []).filter((g) => g.templateId === 'G-T01').length,
-                'G-T02': (activeTopic.games ?? []).filter((g) => g.templateId === 'G-T02').length,
-                'G-T03': (activeTopic.games ?? []).filter((g) => g.templateId === 'G-T03').length,
-                'G-T04': (activeTopic.games ?? []).filter((g) => g.templateId === 'G-T04').length,
-              }
+            ? (() => {
+                const chapterGames = (activeTopic.games ?? []).filter(
+                  (g) => pendingGameScope === 'topic' || !activeChapter || !g.chapterId || g.chapterId === activeChapter.id,
+                );
+                return {
+                  'G-T01': chapterGames.filter((g) => g.templateId === 'G-T01').length,
+                  'G-T02': chapterGames.filter((g) => g.templateId === 'G-T02').length,
+                  'G-T03': chapterGames.filter((g) => g.templateId === 'G-T03').length,
+                  'G-T04': chapterGames.filter((g) => g.templateId === 'G-T04').length,
+                };
+              })()
             : undefined}
           onSelectGame={startGame}
         />
       {:else if appStore.learningMode.startsWith('game-')}
         <GameSessionView
           view="play"
+          visualMode={appStore.activeSession?.items[gameRoundIndex]?.phase === 'resolved' ? 'after' : 'before'}
           chapterLabel={activeChapter?.title ?? 'Chương 1'}
-          roundData={activeGameRound}
+          roundData={activeGameRound ?? undefined}
+          roundKey={isTauriRuntime()
+            ? (appStore.activeSession?.items[gameRoundIndex]?.id ?? `${activeGameId}-${gameRoundIndex}`)
+            : `${activeGameId}-${gameRoundIndex}`}
           compact={appStore.layout.isCompact}
           roundIndex={gameRoundIndex}
           totalRounds={isTauriRuntime() ? Math.max(1, appStore.activeSession?.items.length ?? 1) : 1}
           onSubmitAction={async (action) => {
+            if (gameBusy) return null;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
               const item = appStore.activeSession.items[gameRoundIndex];
               if (item) {
+                gameBusy = true;
                 try {
-                  const snap = await ipcCommands.submitGameAction(appStore.activeSession.id, item.id, action);
+                  const snap = await ipcCommands.submitGameAction(
+                    sessionId,
+                    item.id,
+                    action,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
+                  );
+                  if (appStore.activeSession?.id !== sessionId) return null;
+                  resetForegroundSegment(snap.active_duration_ms);
                   appStore.activeSession = snap;
                   const updated = snap.items.find((x) => x.id === item.id);
-                  playSoundCue(updated?.latest_outcome === 'correct' ? 'correct' : 'wrong');
+                  const resolved = updated?.phase === 'resolved';
+                  const pairCorrect = typeof updated?.public_payload.last_correct === 'boolean' ? updated.public_payload.last_correct : resolved;
+                  playSoundCue(pairCorrect ? 'correct' : 'wrong');
+                  return pairCorrect;
                 } catch (err) {
                   notifyError(err, 'Không thể lưu kết quả vòng chơi.');
+                  return null;
+                } finally {
+                  gameBusy = false;
                 }
               }
             }
+            return undefined;
           }}
           onAssist={async () => {
             if (isTauriRuntime() && appStore.activeSession) {
               const item = appStore.activeSession.items[gameRoundIndex];
               if (item) {
                 try {
-                  await ipcCommands.markItemAssisted(appStore.activeSession.id, item.id);
+                  const marked = await ipcCommands.markItemAssisted(
+                    appStore.activeSession.id,
+                    item.id,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
+                  );
+                  if (marked) item.assisted = true;
                 } catch {
                   // non-fatal
                 }
@@ -1284,83 +2944,142 @@
             }
           }}
           onSkip={async () => {
+            if (gameBusy) return;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
               const item = appStore.activeSession.items[gameRoundIndex];
               if (item) {
+                gameBusy = true;
                 try {
-                  appStore.activeSession = await ipcCommands.skipSessionItem(appStore.activeSession.id, item.id);
-                } catch {
-                  // non-fatal
+                  const next = await ipcCommands.skipSessionItem(
+                    sessionId,
+                    item.id,
+                    appStore.activeSession.lease_id ?? null,
+                    appStore.activeSession.session_version,
+                  );
+                  if (appStore.activeSession?.id !== sessionId) return;
+                  resetForegroundSegment(next.active_duration_ms);
+                  appStore.activeSession = next;
+                  if (isSessionTerminal(next.status)) {
+                    playSoundCue('complete');
+                    openSessionResult('game');
+                    return;
+                  }
+                  gameRoundIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, next.items.length - 1));
+                  return;
+                } catch (err) {
+                  notifyError(err, 'Không thể bỏ qua vòng chơi.');
+                  return;
+                } finally {
+                  gameBusy = false;
                 }
               }
-              if (gameRoundIndex + 1 < appStore.activeSession.items.length) {
-                gameRoundIndex += 1;
-                return;
-              }
+              const nextAfter = appStore.activeSession.items.findIndex((item,index) => index > gameRoundIndex && ['ready','front','feedback'].includes(item.phase));
+              const nextRound = nextAfter >= 0 ? nextAfter : appStore.activeSession.items.findIndex(item => ['ready','front','feedback'].includes(item.phase));
+              if (nextRound >= 0) { gameRoundIndex = nextRound; return; }
             }
             playSoundCue('complete');
-            resultVariant = 'game';
-            appStore.startLearningMode('result-session');
+            openSessionResult('game');
           }}
           onPause={() => { learningPopup = 'POP-24'; }}
           onFinish={async () => {
+            if (gameBusy) return;
             if (isTauriRuntime() && appStore.activeSession) {
+              const sessionId = appStore.activeSession.id;
+              gameBusy = true;
               try {
-                appStore.activeSession = await ipcCommands.finishOrPauseSession(
-                  appStore.activeSession.id,
+                const snap = await ipcCommands.finishOrPauseSession(
+                  sessionId,
                   true,
-                  Math.max(1000, Date.now() - sessionStartedAt),
+                  consumeForegroundSegmentMs(),
+                  appStore.activeSession.lease_id ?? null,
+                  appStore.activeSession.session_version,
                 );
-              } catch {
-                // non-fatal
+                if (appStore.activeSession?.id !== sessionId) return;
+                appStore.activeSession = snap;
+              } catch (err) {
+                notifyError(err, 'Không thể kết thúc phiên trò chơi.');
+                return;
+              } finally {
+                gameBusy = false;
               }
             }
             playSoundCue('complete');
-            resultVariant = 'game';
-            appStore.startLearningMode('result-session');
+            openSessionResult('game');
           }}
           onNextRound={async () => {
+            if (gameBusy) return;
             playSoundCue('game');
             if (isTauriRuntime() && appStore.activeSession) {
-              if (gameRoundIndex + 1 < appStore.activeSession.items.length) {
-                gameRoundIndex += 1;
+              if (isSessionTerminal(appStore.activeSession.status)) {
+                playSoundCue('complete');
+                openSessionResult('game');
                 return;
               }
+              const nextAfter = appStore.activeSession.items.findIndex((item,index) => index > gameRoundIndex && ['ready','front','feedback'].includes(item.phase));
+              const nextRound = nextAfter >= 0 ? nextAfter : appStore.activeSession.items.findIndex(item => ['ready','front','feedback'].includes(item.phase));
+              if (nextRound >= 0) { gameRoundIndex = nextRound; return; }
+              const sessionId = appStore.activeSession.id;
+              gameBusy = true;
               try {
-                appStore.activeSession = await ipcCommands.finishOrPauseSession(
-                  appStore.activeSession.id,
+                const snap = await ipcCommands.finishOrPauseSession(
+                  sessionId,
                   true,
-                  Math.max(1000, Date.now() - sessionStartedAt),
+                  consumeForegroundSegmentMs(),
+                  appStore.activeSession.lease_id ?? null,
+                  appStore.activeSession.session_version,
                 );
-              } catch {
-                // non-fatal
+                if (appStore.activeSession?.id !== sessionId) return;
+                appStore.activeSession = snap;
+              } catch (err) {
+                notifyError(err, 'Không thể kết thúc phiên trò chơi.');
+                return;
+              } finally {
+                gameBusy = false;
               }
             }
-            resultVariant = 'game';
-            appStore.startLearningMode('result-session');
+            openSessionResult('game');
           }}
         />
       {:else if appStore.learningMode === 'result-session'}
         <ResultAndTotalViews
           view="result-session"
           variant={resultVariant}
+          isPartial={resultIsPartial}
           topic={activeTopic}
           chapterIndex={appStore.learningChapterIndex}
           sessionSummary={realSessionSummary}
           detailOpen={appStore.resultDetailOpen}
           onPrimaryAction={() => {
-            if (resultVariant === 'flash') void startRealPracticeSession('flashcard');
-            else if (resultVariant === 'game') void startRealPracticeSession('game', activeGameId);
-            else void startRealPracticeSession('qa');
+            const prevScope = appStore.activeSession?.scope_kind;
+            const prevSubmode = appStore.activeSession?.submode;
+            if (resultVariant === 'flash') {
+              void startRealPracticeSession('flashcard', undefined, {
+                scopeKind: prevScope,
+                submode: prevSubmode,
+              });
+            } else if (resultVariant === 'game') {
+              void startRealPracticeSession('game', activeGameId, { scopeKind: prevScope });
+            } else {
+              const qaRetry = (realSessionSummary?.wrong ?? 0) > 0 ? 'retry' : prevScope;
+              void startRealPracticeSession('qa', undefined, { scopeKind: qaRetry });
+            }
           }}
           onSecondaryAction={() => {
-            if (resultVariant === 'game') appStore.startLearningMode('game-select');
-            else appStore.startLearningMode('post-chapter');
+            if (resultIsPartial || appStore.activeSession?.scope_kind === 'global') {
+              appStore.exitLearningSession();
+            } else if (resultVariant === 'game') {
+              appStore.startLearningMode('game-select');
+            } else {
+              appStore.startLearningMode('post-chapter');
+            }
           }}
-          onUndoLastCard={() => {
-            void handleUndoFlashcard();
-            fcFlipped = true;
-            appStore.startLearningMode('flashcard');
+          onUndoLastCard={async () => {
+            const ok = await handleUndoFlashcard();
+            if (ok) {
+              fcFlipped = true;
+              appStore.startLearningMode('flashcard');
+            }
           }}
           onToggleDetail={(v) => { appStore.resultDetailOpen = v; }}
           onBackToLearning={() => appStore.exitLearningSession()}
@@ -1368,10 +3087,27 @@
       {:else if appStore.learningMode === 'result-progress'}
         <ResultAndTotalViews
           view="result-progress"
+          variant="slide"
           topic={activeTopic}
           chapterIndex={appStore.learningChapterIndex}
           detailOpen={appStore.resultDetailOpen}
+          onPrimaryAction={() => {
+            appStore.resultDetailOpen = false;
+            if (activeTopic.questions.length > 0) void startRealPracticeSession('qa');
+            else if (activeTopic.flashcards.length > 0) void startRealPracticeSession('flashcard');
+            else appStore.startLearningMode('slide');
+          }}
           onSecondaryAction={() => appStore.startLearningMode('slide')}
+          onNextChapter={() => {
+            if (appStore.learningChapterIndex + 1 < activeTopic.chapters.length) {
+              appStore.learningChapterIndex += 1;
+              appStore.learningLessonIndex = 0;
+              slideIndex = 0;
+              appStore.startLearningMode('slide');
+            } else {
+              appStore.startLearningMode('total-review');
+            }
+          }}
           onToggleDetail={(v) => { appStore.resultDetailOpen = v; }}
           onBackToLearning={() => appStore.exitLearningSession()}
           onStartPractice={(kind) => void startRealPracticeSession(kind)}
@@ -1384,7 +3120,7 @@
       {headerTitle}
       layout={appStore.layout}
       overlaySidebarOpen={appStore.overlaySidebarOpen}
-      onSelectTab={(tab) => appStore.setTab(tab)}
+      onSelectTab={(tab) => requestTabSwitch(tab)}
       onToggleSidebar={() => appStore.toggleSidebar()}
       onCloseOverlaySidebar={() => { appStore.overlaySidebarOpen = false; }}
       onOpenSearch={() => { searchOpen = true; }}
@@ -1395,11 +3131,12 @@
           variant="primary"
           size="sm"
           onclick={() => {
+            importDefaultTarget = 'auto';
             stagedImportFiles = isTauriRuntime() ? [] : undefined;
             importOpen = true;
           }}
         >
-          Nhập tài liệu
+          {getMessages(settingsStore.values['appearance.locale']).common.importDocs.replace(/^\+\s*/, '')}
         </Button>
       {/snippet}
 
@@ -1408,75 +3145,262 @@
           topics={appStore.topics}
           layout={appStore.layout}
           snapshot={appStore.dashboardSnapshot}
+          variant={appStore.hydrateError && appStore.topics.length === 0 ? 'error' : isTauriRuntime() && !appStore.hydrated ? 'loading' : 'default'}
           dueCount={isTauriRuntime() ? (appStore.dashboardSnapshot?.due_count ?? 0) : 24}
-          dueTopicCount={isTauriRuntime() ? appStore.topics.length : 3}
+          dueTopicCount={isTauriRuntime() ? (appStore.dashboardSnapshot?.due_topic_count ?? 0) : 3}
+          onRetry={() => void retryBootstrap()}
           onImport={() => {
+            importDefaultTarget = 'auto';
             stagedImportFiles = isTauriRuntime() ? [] : undefined;
             importOpen = true;
           }}
-          onContinueStudy={(topicId) => {
+          onContinueStudy={(topicId, kind) => {
+            if (kind === 'OpenLibrary') {
+              appStore.setTab('library');
+              return;
+            }
+            if (kind === 'PickTopic') {
+              topicPickerFromDashboard = true;
+              topicPickerOpen = true;
+              return;
+            }
+            if (kind === 'ImportFirst') {
+              importDefaultTarget = 'auto';
+              stagedImportFiles = isTauriRuntime() ? [] : undefined;
+              importOpen = true;
+              return;
+            }
             const target = appStore.topics.find((t) => t.id === topicId);
+            const resume = appStore.dashboardSnapshot?.resume;
+
+            if (kind === 'TotalReview') {
+              if (target) appStore.learningTopicId = target.id;
+              appStore.startLearningMode('total-review', target?.id);
+              return;
+            }
+
+            if (kind === 'FinishSummary') {
+              if (!target) return;
+              appStore.learningTopicId = target.id;
+              const chIdx = Math.max(
+                0,
+                target.chapters.findIndex((c) => !c.summaryCompleted),
+              );
+              const chapter = target.chapters[chIdx] ?? target.chapters[target.chapters.length - 1];
+              if (!chapter) return;
+              appStore.learningChapterIndex = chIdx;
+              appStore.learningLessonIndex = Math.max(0, chapter.lessons.length - 1);
+              appStore.startLearningMode('summary', target.id);
+              return;
+            }
+
+            if (kind === 'StartPractice') {
+              if (resume?.action === 'resume_session' && resume.session_id) {
+                if (target) appStore.learningTopicId = target.id;
+                const mode = resume.mode ?? 'flashcard';
+                if (mode === 'qa') {
+                  void startRealPracticeSession('qa', undefined, {
+                    scopeKind: 'topic',
+                    submode: 'practice',
+                    resumeSessionId: resume.session_id,
+                  });
+                } else if (mode === 'game') {
+                  void startRealPracticeSession('game', undefined, {
+                    scopeKind: 'topic',
+                    submode: 'practice',
+                    resumeSessionId: resume.session_id,
+                  });
+                } else {
+                  void startRealPracticeSession('flashcard', undefined, {
+                    scopeKind: 'topic',
+                    submode: 'scheduled',
+                    resumeSessionId: resume.session_id,
+                  });
+                }
+                return;
+              }
+              if (target) {
+                appStore.learningTopicId = target.id;
+                const mode = resume?.mode;
+                if (mode === 'qa') {
+                  void startRealPracticeSession('qa', undefined, { scopeKind: 'topic' });
+                } else if (mode === 'game') {
+                  appStore.startLearningMode('game-select', target.id);
+                } else {
+                  void startRealPracticeSession('flashcard', undefined, { scopeKind: 'topic', submode: 'scheduled' });
+                }
+                return;
+              }
+            }
+
             startSmartContinue(target);
           }}
-          onStartReview={() => void startRealPracticeSession('flashcard', undefined, { scopeKind: 'topic', submode: 'due' })}
+          onStartReview={(actionId) => {
+            const daily = appStore.dashboardSnapshot?.daily_review;
+            const action = daily?.action;
+            const submode =
+              action === 'start_new' || action === 'resume_new'
+                ? 'new'
+                : action === 'start_extra' || action === 'resume_extra'
+                  ? 'extra'
+                  : 'due';
+            if (actionId === 'DSH-08') {
+              void startRealPracticeSession('flashcard', undefined, {
+                scopeKind: 'global',
+                submode: 'new',
+                resumeSessionId: action === 'resume_new' ? (daily?.session_id ?? null) : null,
+              });
+              return;
+            }
+            if (actionId === 'DSH-05' && daily?.session_id) {
+              void startRealPracticeSession('flashcard', undefined, {
+                scopeKind: 'global',
+                submode,
+                resumeSessionId: daily.session_id,
+              });
+              return;
+            }
+            void startRealPracticeSession('flashcard', undefined, {
+              scopeKind: 'global',
+              submode,
+              resumeSessionId: daily?.session_id ?? null,
+            });
+          }}
           onOpenTopic={(topicId) => appStore.openTopicDetail(topicId)}
           onViewLibrary={() => appStore.setTab('library')}
         />
       {:else if appStore.activeTab === 'library'}
-        {#if appStore.libraryEditorLessonId}
+        {#if appStore.hydrateError && appStore.topics.length === 0}
+          <StateView
+            variant="error"
+            description={appStore.hydrateError}
+            onPrimary={() => void retryBootstrap()}
+          />
+        {:else if appStore.libraryEditorLessonId}
           {@const edTarget = resolveEditorSlideEntity(appStore.selectedTopic)}
           <LessonEditorPage
+            bind:this={lessonEditorRef}
+            entityId={edTarget.entityId}
+            templateId={edTarget.templateId as SlideTemplateId}
             layout={appStore.layout}
             chapterLabel={edTarget.chapterLabel}
-            initialTitle={edTarget.title}
-            initialMarkdown={edTarget.markdown}
+            initialTitle={String(editorDraftPayload?.title ?? edTarget.title)}
+            initialMarkdown={editorDraftSlide ? slideMarkdownOf(editorDraftSlide) : edTarget.markdown}
+            publishedMarkdown={edTarget.markdown}
+            publishedTitle={edTarget.title}
+            initialKeywords={editorDraftPayload ? slideKeywordsOf(editorDraftPayload) : edTarget.keywords}
+            draftKey={editorDraftKey}
             sourceVersionId={appStore.selectedTopic?.sources[0]?.id ?? null}
-            sourceFilename={appStore.selectedTopic?.sources[0]?.filename ?? 'Prompt.pdf'}
-            onBack={(dirty) => {
+            sourceFilename={appStore.selectedTopic?.sources[0]?.filename ?? ''}
+            onDirtyChange={(dirty) => { lessonEditorDirty = dirty; }}
+            onBack={(dirty, draft) => {
               if (dirty && isTauriRuntime()) {
+                popupTargetTopic = appStore.selectedTopic;
+                pendingLessonDraft = draft ?? null;
                 libraryPopup = 'POP-20';
               } else {
+                lessonEditorDirty = false;
+                pendingLessonDraft = null;
                 appStore.libraryEditorLessonId = null;
               }
             }}
             onSaveDraft={async (draft) => {
-              if (isTauriRuntime() && edTarget.entityId) {
+              if (isTauriRuntime()) {
+                if (!edTarget.entityId) {
+                  toastStore.push({ title: 'Bài học chưa có Slide để lưu nháp.', variant: 'warning' });
+                  return false;
+                }
                 try {
-                  await ipcCommands.saveContentDraft(edTarget.entityId, {
-                    title: draft.title,
-                    markdown: draft.markdown,
-                    keywords: draft.keywords,
-                  });
+                  const payload = buildSlidePayload(edTarget.templateId, draft.title, draft.markdown, draft.keywords);
+                  await ipcCommands.saveContentDraft(edTarget.entityId, payload);
+                  editorDraftPayload = payload;
                 } catch (err) {
                   notifyError(err, 'Không thể lưu bản nháp.');
-                  return;
+                  return false;
                 }
               }
               toastStore.push({ title: 'Đã lưu bản nháp bài học', variant: 'success' });
+              return true;
             }}
             onApply={(draft) => {
+              popupTargetTopic = appStore.selectedTopic;
               pendingLessonDraft = draft;
               libraryPopup = 'POP-19';
             }}
-            onOpenSourceRef={() => { libraryPopup = 'POP-17'; }}
-            onCompareVersion={() => { appStore.reviewPanelOpen = true; }}
+            onOpenSourceRef={() => {
+              popupTargetTopic = appStore.selectedTopic;
+              libraryPopup = 'POP-17';
+            }}
+            onOpenExternal={async () => {
+              const srcId = appStore.selectedTopic?.sources[0]?.id;
+              if (isTauriRuntime() && srcId) {
+                try {
+                  await ipcCommands.openSourceExternal(srcId);
+                } catch (err) {
+                  notifyError(err, 'Không thể mở tài liệu ngoài ứng dụng.');
+                }
+              } else {
+                toastStore.push({ title: 'Mở tài liệu gốc ngoài ứng dụng (UI preview)', variant: 'info' });
+              }
+            }}
+            onCompareVersion={() => {
+              const hasIssues = Boolean(
+                appStore.selectedTopic?.issues.some((i) => i.targetEntityId === edTarget.entityId),
+              );
+              if (hasIssues) {
+                appStore.reviewPanelOpen = true;
+                return true;
+              }
+              return false;
+            }}
           />
         {:else if appStore.selectedTopic}
           <TopicDetailPage
-            topic={appStore.selectedTopic}
+            topic={editorTopic ?? appStore.selectedTopic}
             activeSubTab={appStore.librarySubTab}
             advancedMode={appStore.libraryAdvancedMode}
             onBack={() => appStore.backToLibraryList()}
             onSelectSubTab={(tab) => { appStore.librarySubTab = tab; }}
             onToggleAdvanced={() => { appStore.libraryAdvancedMode = !appStore.libraryAdvancedMode; }}
-            onStartStudy={() => startSmartContinue(appStore.selectedTopic)}
+            onStartStudy={(lessonId) => {
+              const target = appStore.selectedTopic;
+              if (lessonId && target) {
+                const chIdx = target.chapters.findIndex((c) => c.lessons.some((l) => l.id === lessonId));
+                if (chIdx >= 0) {
+                  const lesIdx = target.chapters[chIdx].lessons.findIndex((l) => l.id === lessonId);
+                  appStore.learningTopicId = target.id;
+                  appStore.learningChapterIndex = chIdx;
+                  appStore.learningLessonIndex = Math.max(0, lesIdx);
+                  slideIndex = 0;
+                  appStore.startLearningMode('slide', target.id);
+                  return;
+                }
+              }
+              startSmartContinue(target);
+            }}
+            onStartPractice={(kind, gameType) => {
+              const target = appStore.selectedTopic;
+              if (!target) return;
+              if (kind === 'slide') {
+                startSmartContinue(target);
+                return;
+              }
+              appStore.learningTopicId = target.id;
+              appStore.learningChapterIndex = 0;
+              appStore.learningLessonIndex = 0;
+              void startRealPracticeSession(kind, gameType, {
+                scopeKind: 'topic',
+                submode: kind === 'flashcard' ? 'due' : 'practice',
+              });
+            }}
             onAddDocument={() => {
+              importDefaultTarget = appStore.selectedTopic ? `existing:${appStore.selectedTopic.id}` : 'auto';
               stagedImportFiles = isTauriRuntime() ? [] : undefined;
               importOpen = true;
             }}
             onOpenSourceViewer={(srcId) => {
               const src = appStore.selectedTopic?.sources.find((s) => s.id === srcId) ?? appStore.selectedTopic?.sources[0];
-              appStore.openSourceDocument(src?.id ?? null, src?.filename ?? 'Prompt.pdf', 1);
+              appStore.openSourceDocument(src?.id ?? null, src?.filename ?? '', 1);
             }}
             onOpenExternalSource={async (srcId) => {
               if (isTauriRuntime()) {
@@ -1489,17 +3413,64 @@
                 toastStore.push({ title: 'Mở tài liệu gốc ngoài ứng dụng (UI preview)', variant: 'info' });
               }
             }}
+            onExportOriginalSource={async (srcId) => {
+              const src = appStore.selectedTopic?.sources.find((s) => s.id === srcId) ?? appStore.selectedTopic?.sources[0];
+              if (!src) return;
+              if (!isTauriRuntime()) {
+                toastStore.push({ title: `Đã xuất bản gốc ${src.filename} (UI preview)`, variant: 'info' });
+                return;
+              }
+              const dest = await openNativeSavePicker(src.filename, 'Xuất bản gốc tài liệu');
+              if (!dest) return;
+              try {
+                await ipcCommands.exportSourceOriginal(src.id, dest);
+                toastStore.push({ title: `Đã xuất bản gốc “${src.filename}”`, variant: 'success' });
+              } catch (err) {
+                notifyError(err, 'Không thể xuất bản gốc tài liệu.');
+              }
+            }}
             onOpenReviewPanel={() => { appStore.reviewPanelOpen = true; }}
             onOpenLessonEditor={(lessonId) => { appStore.libraryEditorLessonId = lessonId; }}
             onOpenPopup={mapTopicDetailPopup}
+            onAddSlide={(lessonId) => void startAddSlide(lessonId)}
+            onEditSlide={startEditSlide}
           />
         {:else}
           <LibraryListPage
+            selectionReset={librarySelectionReset}
             topics={appStore.topics}
             folders={appStore.folders}
             layout={appStore.layout}
             onOpenTopic={(id) => appStore.openTopicDetail(id)}
-            onQuickAction={(topic) => startSmartContinue(topic)}
+            onQuickAction={(topic) => {
+              if (topic.readiness === 'processing') {
+                if (isTauriRuntime()) {
+                  void tasksStore.hydrateFromBackend(true).then(() => {
+                    if (tasksStore.jobs.length > 0) tasksStore.openPanel();
+                    else appStore.openTopicDetail(topic.id);
+                  });
+                } else {
+                  if (tasksStore.jobs.length === 0) {
+                    tasksStore.setJobs([{
+                      id: `task-${topic.id}`,
+                      filename: topic.sources[0]?.filename ?? topic.title,
+                      stageLabel: 'Đang tách cấu trúc chương/bài',
+                      status: 'running',
+                      progressPercent: 45,
+                      topicId: topic.id,
+                    }]);
+                  }
+                  tasksStore.openPanel();
+                }
+              } else if (topic.readiness === 'no_lessons') {
+                appStore.openTopicDetail(topic.id);
+              } else if (topic.readiness === 'needs_review') {
+                appStore.openTopicDetail(topic.id);
+                appStore.reviewPanelOpen = true;
+              } else {
+                startSmartContinue(topic);
+              }
+            }}
             onOpenCreateTopic={() => {
               bulkTargetTopicIds = [];
               libraryPopup = 'POP-06';
@@ -1527,18 +3498,20 @@
         {#if appStore.learningMode === 'total-review' && activeTopic}
           <ResultAndTotalViews
             view="total-review"
+            onBackToLearning={() => appStore.exitLearningSession()}
             topic={activeTopic}
             onStartPractice={(kind) => void startRealPracticeSession(kind)}
           />
         {:else if activeTopic}
           <LearningHomePage
             topic={activeTopic}
+            activeChapterIndex={appStore.learningChapterIndex}
             compact={appStore.layout.isCompact}
             dueCount={isTauriRuntime() ? (appStore.dashboardSnapshot?.due_count ?? activeTopic.flashcards.length) : 24}
-            dueTopicCount={isTauriRuntime() ? appStore.topics.length : 3}
+            dueTopicCount={isTauriRuntime() ? (appStore.dashboardSnapshot?.due_topic_count ?? 0) : 3}
             onChangeTopic={() => { topicPickerOpen = true; }}
             onContinueLearning={() => startSmartContinue()}
-            onStartDueReview={() => void startRealPracticeSession('flashcard', undefined, { scopeKind: 'topic', submode: 'due' })}
+            onStartDueReview={() => void startRealPracticeSession('flashcard', undefined, { scopeKind: 'global', submode: 'due' })}
             onOpenChapter={(chId) => {
               const idx = activeTopic.chapters.findIndex((c) => c.id === chId);
               if (idx >= 0) appStore.learningChapterIndex = idx;
@@ -1554,6 +3527,7 @@
             topics={[]}
             layout={appStore.layout}
             onImport={() => {
+              importDefaultTarget = 'auto';
               stagedImportFiles = isTauriRuntime() ? [] : undefined;
               importOpen = true;
             }}
@@ -1573,6 +3547,7 @@
         sourceVersionId={appStore.activeSourceVersionId}
         filename={appStore.activeSourceFilename}
         page={appStore.activeSourcePage}
+        onContentShown={(id) => void markDisplayedSourceAssistance(id)}
         onOpenExternal={async () => {
           if (isTauriRuntime() && appStore.activeSourceVersionId) {
             try {
@@ -1585,56 +3560,122 @@
           }
         }}
         onOpenLibrary={() => {
-          appStore.sourceViewerOpen = false;
-          appStore.setTab('library');
+          sourceAssistance = null;
+          closeSourceViewer();
+          requestTabSwitch('library');
         }}
-        onClose={() => { appStore.sourceViewerOpen = false; }}
+        onClose={() => { sourceAssistance = null; closeSourceViewer(); }}
       />
     </div>
   {/if}
 
   {#if appStore.reviewPanelOpen && appStore.selectedTopic}
-    <ReviewIssuesPanel
-      issues={appStore.selectedTopic.issues}
-      onOpenEditor={(issue) => {
-        appStore.reviewPanelOpen = false;
-        appStore.libraryEditorLessonId =
-          issue?.targetEntityId || appStore.selectedTopic?.chapters[0]?.lessons[0]?.id || 'les-3';
-      }}
-      onApplySelected={async (selectedIds) => {
-        appStore.reviewPanelOpen = false;
-        if (isTauriRuntime() && appStore.selectedTopic) {
-          try {
-            for (const id of selectedIds) {
-              await ipcCommands.resolveReviewIssue(id, 'apply');
+    <div
+      class="overlay-backdrop"
+      role="presentation"
+      onclick={() => { appStore.reviewPanelOpen = false; }}
+    >
+      <div
+        class="overlay-drawer overlay-drawer--panel"
+        role="presentation"
+        onclick={(e) => e.stopPropagation()}
+      >
+        <ReviewIssuesPanel
+          issues={appStore.selectedTopic.issues}
+          onOpenEditor={async (issue) => {
+            appStore.reviewPanelOpen = false;
+            const entityId = issue?.targetEntityId ?? null;
+            if (issue?.kind === 'source') {
+              const src =
+                appStore.selectedTopic?.sources.find((s) => s.id === entityId) ??
+                appStore.selectedTopic?.sources[0];
+              appStore.openSourceDocument(src?.id ?? entityId ?? null, src?.filename ?? issue.title, 1);
+            } else if (issue?.kind === 'flashcard' || issue?.kind === 'qa' || issue?.kind === 'game') {
+              const targetPop = issue.kind === 'flashcard' ? 'POP-14' : issue.kind === 'qa' ? 'POP-15' : 'POP-16';
+              const topicId = appStore.selectedTopic?.id;
+              if (isTauriRuntime() && topicId) {
+                appStore.libraryAdvancedMode = true;
+                if (!activeEditorProjection || (entityId && !activeEditorProjection.entities.some((e) => e.id === entityId))) {
+                  try {
+                    const gen = appStore.generationSeq;
+                    const proj = await ipcCommands.getTopicDetail(topicId, { forEditor: true });
+                    if (appStore.selectedTopicId !== topicId || appStore.generationSeq !== gen) return;
+                    editorSnapshot = { generation: gen, projection: proj };
+                  } catch (err) {
+                    notifyError(err, 'Không thể tải nội dung biên tập.');
+                    return;
+                  }
+                }
+              }
+              popupTargetTopic = appStore.selectedTopic;
+              mapTopicDetailPopup(targetPop, entityId);
+            } else {
+              appStore.libraryEditorLessonId =
+                entityId || appStore.selectedTopic?.chapters[0]?.lessons[0]?.id || '';
             }
-            await appStore.refreshTopicDetail(appStore.selectedTopic.id);
-            toastStore.push({ title: `Đã áp dụng ${selectedIds.length} đề xuất`, variant: 'success' });
-          } catch (err) {
-            notifyError(err, 'Không thể áp dụng đề xuất.');
-          }
-        } else {
-          toastStore.push({ title: 'Đã áp dụng đề xuất đã chọn (UI preview)', variant: 'success' });
-        }
-      }}
-      onClose={() => { appStore.reviewPanelOpen = false; }}
-    />
+          }}
+          onApplySelected={async (selectedIds) => {
+            const topicId = appStore.selectedTopic?.id;
+            appStore.reviewPanelOpen = false;
+            if (isTauriRuntime() && topicId) {
+              let applied = 0;
+              const failures: string[] = [];
+              for (const id of selectedIds) {
+                try {
+                  await ipcCommands.resolveReviewIssue(id, 'apply');
+                  applied += 1;
+                } catch (err) {
+                  const code = err instanceof IpcCallError ? err.code : '';
+                  const message = err instanceof Error ? err.message : String(err);
+                  failures.push(code ? `${code}: ${message}` : message);
+                }
+              }
+              await appStore.refreshTopicDetail(topicId);
+              if (failures.length === 0) {
+                toastStore.push({ title: `Đã áp dụng ${applied} đề xuất`, variant: 'success' });
+              } else {
+                toastStore.push({
+                  title: `Đã áp dụng ${applied}/${selectedIds.length} đề xuất`,
+                  description: failures[0],
+                  variant: 'warning',
+                });
+              }
+            } else {
+              toastStore.push({ title: 'Đã áp dụng đề xuất đã chọn (UI preview)', variant: 'success' });
+            }
+          }}
+          onClose={() => { appStore.reviewPanelOpen = false; }}
+        />
+      </div>
+    </div>
   {/if}
 
   {#if appStore.folderManagerOpen}
-    <FolderManagerPanel
-      folders={appStore.folders}
-      onAddFolder={() => { libraryPopup = 'POP-06-folder'; }}
-      onRenameFolder={(folder) => {
-        popupTargetFolderId = folder.id;
-        libraryPopup = 'POP-08-folder';
-      }}
-      onDeleteFolder={(folder) => {
-        popupTargetFolderId = folder.id;
-        libraryPopup = 'POP-11-folder';
-      }}
-      onClose={() => { appStore.folderManagerOpen = false; }}
-    />
+    <div
+      class="overlay-backdrop"
+      role="presentation"
+      onclick={() => { appStore.folderManagerOpen = false; }}
+    >
+      <div
+        class="overlay-drawer overlay-drawer--panel"
+        role="presentation"
+        onclick={(e) => e.stopPropagation()}
+      >
+        <FolderManagerPanel
+          folders={appStore.folders}
+          onAddFolder={() => { libraryPopup = 'POP-06-folder'; }}
+          onRenameFolder={(folder) => {
+            popupTargetFolderId = folder.id;
+            libraryPopup = 'POP-08-folder';
+          }}
+          onDeleteFolder={(folder) => {
+            popupTargetFolderId = folder.id;
+            libraryPopup = 'POP-11-folder';
+          }}
+          onClose={() => { appStore.folderManagerOpen = false; }}
+        />
+      </div>
+    </div>
   {/if}
 
   {#if searchOpen}
@@ -1642,7 +3683,25 @@
       topics={appStore.topics}
       onSelect={(row) => {
         searchOpen = false;
-        appStore.openTopicDetail(row.topicId);
+        guardEditorLeave(() => {
+          if (appStore.inLearningSession) void leaveActivePracticeSession(true);
+          appStore.openTopicDetail(row.topicId);
+          if (row.kind === 'source') {
+            appStore.librarySubTab = 'content';
+            const topic = appStore.topics.find((t) => t.id === row.topicId);
+            const src = topic?.sources.find((s) => s.id === row.entityId) ?? topic?.sources[0];
+            if (src || row.entityId) {
+              appStore.openSourceDocument(src?.id ?? row.entityId ?? null, src?.filename ?? row.title, 1);
+            }
+          } else if (row.kind === 'lesson') {
+            appStore.librarySubTab = 'content';
+          } else if (row.kind === 'practice') {
+            const sub = row.subtitle ?? '';
+            if (sub.includes('G-T')) appStore.librarySubTab = 'games';
+            else if (sub.includes('Q-T')) appStore.librarySubTab = 'qa';
+            else appStore.librarySubTab = 'flashcards';
+          }
+        });
       }}
       onClose={() => { searchOpen = false; }}
     />
@@ -1650,18 +3709,33 @@
 
   {#if importOpen}
     <SmartImportModal
+      onBusyChange={(busy) => { importSubmitting = busy; }}
       folders={appStore.folders}
       topics={appStore.topics}
+      defaultTarget={importDefaultTarget}
       initialFiles={stagedImportFiles}
       onAddFiles={() => void pickAndStageImportPaths()}
+      onRemoveFile={(fileId) => {
+        stagedImportFiles = (stagedImportFiles ?? []).filter((f) => f.id !== fileId);
+        if (isTauriRuntime()) {
+          void ipcCommands.releaseImportHandles([fileId]).catch(() => {});
+        }
+      }}
       onOpenAiSettings={() => {
+        if (importSubmitting) return;
+        const toRelease = (stagedImportFiles ?? []).map((f) => f.id);
+        stagedImportFiles = undefined;
+        importDefaultTarget = 'auto';
         importOpen = false;
+        if (isTauriRuntime() && toRelease.length > 0) {
+          void ipcCommands.releaseImportHandles(toRelease).catch(() => {});
+        }
         void openSettings('ai');
       }}
       onSubmit={async (files, target, folderId) => {
-        importOpen = false;
         if (isTauriRuntime()) {
           const validIds = files.filter((f) => !f.error).map((f) => f.id);
+          const errorIds = files.filter((f) => Boolean(f.error)).map((f) => f.id);
           if (validIds.length === 0) return;
           const targetMode: 'separate' | 'existing' | 'group' = target.startsWith('existing:')
             ? 'existing'
@@ -1670,21 +3744,39 @@
               : 'separate';
           const targetTopicId = target.startsWith('existing:') ? target.slice('existing:'.length) : null;
           try {
-            await ipcCommands.startImport({
+            const res = await ipcCommands.startImport({
               handle_ids: validIds,
               target_mode: targetMode,
               target_folder_id: folderId,
               target_topic_id: targetTopicId,
               group_title: targetMode === 'group' ? 'Chủ đề gộp mới' : null,
             });
+            importDefaultTarget = 'auto';
+            importOpen = false;
             stagedImportFiles = [];
+            const allHandles = [...validIds, ...errorIds];
+            if (allHandles.length > 0) {
+              void ipcCommands.releaseImportHandles(allHandles).catch(() => {});
+            }
             await tasksStore.hydrateFromBackend(true);
-            toastStore.push({ title: `Đang nhập ${validIds.length} tài liệu…`, variant: 'info' });
+            if (res.job_ids.length > 0) {
+              toastStore.push({ title: `Đang nhập ${res.job_ids.length} tài liệu…`, variant: 'info' });
+            }
+            if (res.rejected_rows.length > 0) {
+              const firstRej = res.rejected_rows[0];
+              toastStore.push({
+                title: `${res.rejected_rows.length} tệp bị từ chối khi nhập`,
+                description: firstRej ? `${firstRej[0]}: ${firstRej[1]}` : undefined,
+                variant: 'warning',
+              });
+            }
           } catch (err) {
             notifyError(err, 'Không thể bắt đầu nhập tài liệu.');
           }
           return;
         }
+        importDefaultTarget = 'auto';
+        importOpen = false;
         tasksStore.setJobs(
           files.map((f, idx) => ({
             id: `job-${Date.now()}-${idx}`,
@@ -1696,21 +3788,45 @@
         );
         toastStore.push({ title: `Đã đưa ${files.length} tài liệu vào hàng đợi (UI preview)`, variant: 'info' });
       }}
-      onClose={() => { importOpen = false; }}
+      onClose={() => {
+        if (importSubmitting) return;
+        releaseAndClearStagedImports();
+        importDefaultTarget = 'auto';
+        importOpen = false;
+      }}
     />
   {/if}
 
   <DropOverlay
     visible={draggingOver}
     contentInset={!appStore.layout.isCompact && !appStore.inLearningSession}
+    sidebarCollapsed={appStore.layout.sidebarMode === 'collapsed'}
   />
 
   <TopicPickerPanel
     open={topicPickerOpen}
     topics={appStore.topics}
     selectedTopicId={appStore.learningTopicId}
-    onSelect={(id) => { appStore.learningTopicId = id; }}
-    onClose={() => { topicPickerOpen = false; }}
+    onSelect={(id) => {
+      const fromDashboard = topicPickerFromDashboard;
+      topicPickerFromDashboard = false;
+      appStore.learningTopicId = id;
+      appStore.learningChapterIndex = 0;
+      appStore.learningLessonIndex = 0;
+      slideIndex = 0;
+      if (fromDashboard || appStore.activeTab === 'dashboard') {
+        const picked = appStore.topics.find((t) => t.id === id);
+        if (picked && picked.validLessons > 0) {
+          startSmartContinue(picked);
+        } else {
+          appStore.setTab('learning');
+        }
+      }
+    }}
+    onClose={() => {
+      topicPickerOpen = false;
+      topicPickerFromDashboard = false;
+    }}
   />
 
   {#if libraryPopup}
@@ -1719,10 +3835,16 @@
       folders={appStore.folders}
       targetTopic={popupTargetTopic ?? appStore.selectedTopic}
       targetFolder={appStore.folders.find((f) => f.id === popupTargetFolderId) ?? null}
+      targetSourceId={popupTargetEntityId}
       bulkCount={bulkTargetTopicIds.length}
+      submitting={libraryPopupSubmitting}
+      initialValues={popupDraftValues ?? popupInitialValues}
       onClose={() => {
+        if (libraryPopupSubmitting) return;
         libraryPopup = null;
-        bulkTargetTopicIds = [];
+        pendingTabAfterEditorLeave = null;
+        pendingEditorLeaveAction = null;
+        clearLibraryPopupTargets();
       }}
       onConfirm={(payload) => void handleLibraryPopupConfirm(payload)}
     />
@@ -1731,6 +3853,7 @@
   {#if activeImportPrompt}
     <ImportDialogs
       kind={activeImportPrompt.kind}
+      jobId={activeImportPrompt.job.id}
       filename={activeImportPrompt.job.filename}
       existingTopicTitle={activeImportPrompt.job.detailLabel ?? 'Chủ đề đã tồn tại'}
       onClose={() => {
@@ -1740,10 +3863,11 @@
         };
       }}
       onAction={async (action, payload) => {
-        const job = activeImportPrompt.job;
-        if (!isTauriRuntime()) return;
+        const prompt = activeImportPrompt;
+        if (!prompt || !isTauriRuntime()) return;
+        const { job, kind } = prompt;
         try {
-          if (activeImportPrompt.kind === 'POP-03') {
+          if (kind === 'POP-03') {
             if (action === 'cancel_remaining') {
               tasksStore.cancelRemaining();
               return;
@@ -1756,7 +3880,7 @@
             }
           } else {
             if (action === 'skip') {
-              await ipcCommands.cancelJob(job.id);
+              await ipcCommands.submitPdfPassword(job.id, null, true);
               wrongPasswordJobId = null;
             } else if (action === 'unlock') {
               const pwd = String(payload?.password ?? '');
@@ -1771,7 +3895,9 @@
           }
           await Promise.all([tasksStore.hydrateFromBackend(false), appStore.hydrateAll()]);
         } catch (err) {
-          wrongPasswordJobId = job.id;
+          if (kind !== 'POP-03' && action === 'unlock') {
+            wrongPasswordJobId = job.id;
+          }
           notifyError(err, 'Không thể xử lý hộp thoại nhập tài liệu.');
         }
       }}
@@ -1780,87 +3906,168 @@
 
   <LearningPopups
     spec={learningPopup}
-    chapterLabel={activeChapter?.title ?? 'Chương 1'}
-    lessonChecklist={activeChapter
+    busy={learningPopupBusy}
+    pendingAction={pendingFinish?.action ?? (pendingReport ? 'retry-report' : null)}
+    reportLocked={Boolean(pendingReport)}
+    chapterLabel={popupChapter?.title ?? 'Chương 1'}
+    topicTitle={activeTopic?.title ?? 'AI & Prompt'}
+    lessonChecklist={popupChapter
       ? [
-          ...activeChapter.lessons.map((l) => ({ title: l.title, done: l.completed })),
-          { title: 'Tổng kết chương', done: activeChapter.summaryCompleted },
+          ...popupChapter.lessons.map((l) => ({ title: l.title, done: l.completed })),
+          { title: 'Tổng kết chương', done: popupChapter.summaryCompleted },
         ]
       : undefined}
     processedCount={appStore.activeSession
       ? appStore.activeSession.items.filter((i) => i.phase !== 'front' && i.phase !== 'ready').length
-      : 6}
-    totalCount={appStore.activeSession?.items.length ?? 10}
+      : 0}
+    totalCount={appStore.activeSession?.items.length ?? 0}
     contextLabel={`${activeChapter?.title ?? 'Chương 1'} · ${appStore.learningMode.toUpperCase()}`}
+    sessionMode={appStore.learningMode === 'flashcard' ? 'flashcard' : appStore.learningMode.startsWith('game-') ? 'game' : 'qa'}
     onReport={(payload) => {
       lastReportPayload = payload;
     }}
     onStartOptions={(opts) => {
-      const sub = opts.scope === 'wrong' ? 'wrong_only' : 'practice';
-      const sc = opts.scope === 'learned' ? 'topic' : 'chapter';
-      void startRealPracticeSession(appStore.learningMode === 'flashcard' ? 'flashcard' : 'qa', undefined, {
+      const sc = opts.scope === 'learned' ? 'topic' : opts.scope === 'wrong' ? 'retry' : 'chapter';
+      const maxCount = opts.count === '5' ? 5 : opts.count === '20' ? 20 : 10;
+      const mode =
+        appStore.learningMode === 'flashcard'
+          ? 'flashcard'
+          : appStore.learningMode.startsWith('game-')
+            ? 'game'
+            : 'qa';
+      const templateFilter =
+        mode === 'qa'
+          ? opts.type === 'mcq'
+            ? 'Q-T01'
+            : opts.type === 'tf'
+              ? 'Q-T02'
+              : opts.type === 'cloze'
+                ? 'Q-T04'
+                : undefined
+          : mode === 'game'
+            ? activeGameId
+            : undefined;
+      void startRealPracticeSession(mode, templateFilter, {
         scopeKind: sc,
-        submode: sub,
+        submode: mode === 'flashcard' ? 'scheduled' : 'practice',
+        maxCount,
+        forceNew: true,
       });
     }}
-    onClose={() => { learningPopup = null; }}
+    onClose={() => { if (learningPopupBusy || pendingFinish || pendingReport) return; learningPopup = null; pendingLockedChapter = null; }}
     onConfirm={async (action) => {
+      if (learningPopupBusy) return;
       const current = learningPopup;
-      learningPopup = null;
-      if (current === 'POP-26' && isTauriRuntime() && activeTopic) {
-        const activeIdx =
-          appStore.learningMode === 'qa'
-            ? qaIndex
-            : appStore.learningMode.startsWith('game-')
-              ? gameRoundIndex
-              : fcIndex;
-        const activeSessItem = appStore.activeSession?.items[activeIdx];
-        const entityId = activeSessItem?.entity_id ?? activeLesson?.id ?? activeTopic.id;
-        const rp = lastReportPayload;
-        lastReportPayload = null;
-        try {
-          await ipcCommands.reportContentIssue({
-            entityId,
-            reasonCode: rp?.reason || 'user_reported',
-            note: rp?.note || 'Người dùng báo lỗi nội dung trong phiên học.',
-            sessionId: appStore.activeSession?.id ?? null,
-            itemId: activeSessItem?.id ?? null,
-            skipCurrent: rp?.skipCurrent ?? (action === 'skip-and-report'),
+      if (isTauriRuntime() && (current === 'POP-24' || action === 'roadmap')) { await confirmSessionExit(action ?? 'save-resume'); return; }
+      if (current === 'POP-26' && pendingReport) { await sendPendingReport(); return; }
+      // Capture pre-modal study segment BEFORE unblocking the overlay timer (H-09)
+      const pendingSegmentMs =
+        action === 'finish-now' || action === 'save-resume' || action === 'roadmap'
+          ? consumeForegroundSegmentMs()
+          : 0;
+      if (current !== 'POP-26') learningPopup = null;
+      if (current === 'POP-25' && action === 'restart') {
+        const prevScope = appStore.activeSession?.scope_kind;
+        const prevSubmode = appStore.activeSession?.submode;
+        if (appStore.learningMode === 'flashcard') {
+          void startRealPracticeSession('flashcard', undefined, {
+            scopeKind: prevScope,
+            submode: prevSubmode,
+            forceNew: true,
           });
-          toastStore.push({ title: 'Đã ghi nhận báo lỗi vào mục Rà soát', variant: 'info' });
-        } catch (err) {
-          notifyError(err, 'Không thể gửi báo lỗi nội dung.');
+        } else if (appStore.learningMode === 'qa') {
+          void startRealPracticeSession('qa', undefined, {
+            scopeKind: prevScope,
+            forceNew: true,
+          });
+        } else if (appStore.learningMode.startsWith('game-')) {
+          void startRealPracticeSession('game', activeGameId, {
+            scopeKind: prevScope,
+            forceNew: true,
+          });
+        } else {
+          slideIndex = 0;
+          appStore.startLearningMode('slide');
         }
         return;
       }
+      if (current === 'POP-26' && isTauriRuntime() && activeTopic) {
+        const mode=appStore.learningMode;
+        const practice=mode === 'flashcard' || mode === 'qa' || mode.startsWith('game-');
+        if ((mode==='flashcard'&&fcBusy)||(mode==='qa'&&qaBusy)||(mode.startsWith('game-')&&gameBusy)) return;
+        const session=practice ? appStore.activeSession : null;
+        const index=mode==='qa'?qaIndex:mode.startsWith('game-')?gameRoundIndex:fcIndex;
+        const item=session?.items[index];
+        const entityId=item?.entity_id ?? (mode==='slide'?activeSlides[slideIndex]?.id:mode==='summary'?activeChapter?.summaryEntityId:undefined);
+        const generation=getDatabaseGenerationId();
+        if (!entityId || !generation || (practice && (!session || !item || !session.lease_id || item.phase==='invalidated' || item.public_payload?.unavailable_reason))) {
+          toastStore.push({title:'Chưa tải được nội dung cần báo lỗi. Vui lòng mở lại nội dung.',variant:'warning'});return;
+        }
+        const rp=lastReportPayload;
+        lastReportPayload=null;
+        const base=foregroundDurationBaseMs;
+        const segment=session ? consumeForegroundSegmentMs() : 0;
+        pendingReport={requestId:generateRequestId(),generation,sessionId:session?.id ?? null,practiceSeq:practiceStartSeq,mode,
+          segmentMs:segment,durationBaseMs:base,needsRefresh:false,sourceRevisionId:item?.revision_id ?? null,sourcePhase:item?.phase ?? null,refreshRequestId:null,
+          args:{entityId,reasonCode:rp?.reason || 'user_reported',note:rp?.note || 'Người dùng báo lỗi nội dung trong phiên học.',
+            sessionId:session?.id ?? null,itemId:item?.id ?? null,skipCurrent:rp?.skipCurrent ?? (action==='skip-and-report'),
+            ...(session ? {timeContext:{activeSegmentMs:segment,durationBaseMs:base,leaseId:session.lease_id!,expectedSessionVersion:session.session_version}} : {})},
+          resume:session ? {scopeKind:session.scope_kind,topicId:session.topic_id,chapterId:session.chapter_id,mode:session.mode,
+            submode:session.submode,gameType:session.game_type,resumeSessionId:session.id} : null};
+        await sendPendingReport();return;
+      }
       if (action === 'finish-now') {
+        if (!appStore.activeSession && isTauriRuntime()) return;
+        const curMode = appStore.activeSession?.mode ?? appStore.learningMode;
         if (isTauriRuntime() && appStore.activeSession) {
+          const sessionId = appStore.activeSession.id;
           try {
-            await ipcCommands.finishOrPauseSession(
-              appStore.activeSession.id,
+            const snap = await ipcCommands.finishOrPauseSession(
+              sessionId,
               true,
-              Math.max(1000, Date.now() - sessionStartedAt),
+              pendingSegmentMs,
+              appStore.activeSession.lease_id ?? null,
+              appStore.activeSession.session_version,
             );
-          } catch {
-            // non-fatal
+            if (appStore.activeSession?.id !== sessionId) return;
+            appStore.activeSession = snap;
+          } catch (err) {
+            notifyError(err, 'Không thể kết thúc phiên học.');
+            return;
           }
         }
-        resultVariant = 'partial';
-        appStore.startLearningMode('result-session');
+        openSessionResult(
+          curMode === 'flashcard'
+            ? 'flash'
+            : curMode === 'game' || String(curMode).startsWith('game-')
+              ? 'game'
+              : 'qa',
+          true,
+        );
       } else if (action === 'save-resume' || action === 'roadmap') {
         if (isTauriRuntime() && appStore.activeSession) {
+          const sessionId = appStore.activeSession.id;
           try {
-            await ipcCommands.finishOrPauseSession(
-              appStore.activeSession.id,
+            const snap = await ipcCommands.finishOrPauseSession(
+              sessionId,
               false,
-              Math.max(1000, Date.now() - sessionStartedAt),
+              pendingSegmentMs,
+              appStore.activeSession.lease_id ?? null,
+              appStore.activeSession.session_version,
             );
+            if (appStore.activeSession?.id !== sessionId) return;
+            appStore.activeSession = snap;
           } catch {
             // non-fatal
           }
         }
         appStore.exitLearningSession();
       } else if (action === 'continue') {
+        const target = pendingLockedChapter; pendingLockedChapter = null;
+        const pause = leaveActivePracticeSession(false); const seq = practiceStartSeq;
+        await pause; if (seq !== practiceStartSeq) return;
+        const index = activeTopic?.chapters.findIndex(ch => ch.id === target) ?? -1;
+        if (index >= 0) { appStore.learningChapterIndex = index; appStore.learningLessonIndex = 0; slideIndex = 0; }
         appStore.startLearningMode('slide');
       }
     }}
@@ -1868,7 +4075,7 @@
 
   {#if appStore.fallbackSettingsOpen && !isTauriRuntime()}
     <ModalDialog
-      title="Cài đặt"
+      title={getMessages(settingsStore.values['appearance.locale']).settings.title}
       width={860}
       onClose={() => { appStore.fallbackSettingsOpen = false; }}
     >
@@ -1882,10 +4089,44 @@
     onToggleExpand={() => tasksStore.toggleExpanded()}
     onCancelJob={(id) => tasksStore.cancelJob(id)}
     onCancelRemaining={() => tasksStore.cancelRemaining()}
-    onOpenTopic={(topicId) => appStore.openTopicDetail(topicId)}
-    onOpenDetails={() => {
+    onResolveWaiting={(id) => {
+      const next = { ...dismissedImportPromptIds };
+      delete next[id];
+      dismissedImportPromptIds = next;
+    }}
+    onDismissCompleted={() => tasksStore.dismissCompleted()}
+    onRetryJob={(job) => tasksStore.retryJob(job.id, job.jobVersion)}
+    onOpenTopic={(topicId) => {
+      guardEditorLeave(() => {
+        if (appStore.inLearningSession) void leaveActivePracticeSession(true);
+        appStore.openTopicDetail(topicId);
+      });
+    }}
+    onOpenDetails={(job) => {
+      if (job.status === 'waiting_duplicate' || job.status === 'waiting_password') {
+        const next = { ...dismissedImportPromptIds };
+        delete next[job.id];
+        dismissedImportPromptIds = next;
+        return;
+      }
+      if (job.topicId) {
+        const tid = job.topicId;
+        const st = job.status;
+        guardEditorLeave(() => {
+          if (appStore.inLearningSession) void leaveActivePracticeSession(true);
+          appStore.openTopicDetail(tid);
+          if (st === 'partial' || st === 'error') {
+            appStore.reviewPanelOpen = true;
+          }
+        });
+        return;
+      }
       if (isTauriRuntime()) void tasksStore.hydrateFromBackend(true);
-      else toastStore.push({ title: 'Xem chi tiết tác vụ nhập (UI preview)', variant: 'info' });
+      toastStore.push({
+        title: job.filename,
+        description: job.detailLabel || job.stageLabel,
+        variant: job.status === 'error' ? 'error' : 'info',
+      });
     }}
   />
 
@@ -1900,6 +4141,13 @@
     overflow: hidden;
   }
 
+  .overlay-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.22);
+    z-index: 59;
+  }
+
   .overlay-drawer {
     position: fixed;
     top: 0;
@@ -1911,4 +4159,24 @@
     border-left: 1px solid var(--border);
     box-shadow: var(--shadow-popover);
   }
+
+  .overlay-drawer--panel {
+    width: auto;
+    max-width: 92vw;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    display: flex;
+  }
+
+  .overlay-drawer--panel > :global(.k-panel) {
+    height: 100%;
+    border-radius: 0;
+  }
 </style>
+
+{#if reprocessPassword}
+  <ImportDialogs kind={reprocessPassword.wrong ? 'POP-04-wrong' : 'POP-04'} filename={reprocessPassword.filename}
+    onAction={(action, payload) => { reprocessPassword?.answer(action === 'unlock' ? String(payload?.password ?? '') : null); }}
+    onClose={() => reprocessPassword?.answer(null)} />
+{/if}

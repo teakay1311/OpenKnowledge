@@ -8,11 +8,80 @@ pub const VALID_READING_SCALES: &[i64] = &[100, 110, 120, 130, 140, 150, 160, 17
 pub const VALID_BACKUP_RETENTIONS: &[i64] = &[3, 5, 10];
 pub const MIN_AUTO_BACKUP_GUARD_SECS: i64 = 12 * 3600;
 
+/// Canonicalize a shortcut string (normalize whitespace, case, and macOS modifier order `⌃ ⌥ ⇧ ⌘`)
+/// so reserved/conflict comparisons cannot be bypassed by modifier reordering or spacing.
+pub fn canonicalize_shortcut(keys: &str) -> String {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut cmd = false;
+    let mut rest: Vec<String> = Vec::new();
+    for raw in keys.split_whitespace() {
+        match raw.to_ascii_lowercase().as_str() {
+            "⌃" | "ctrl" | "control" => ctrl = true,
+            "⌥" | "alt" => alt = true,
+            "⇧" | "shift" => shift = true,
+            "⌘" | "cmd" | "meta" => cmd = true,
+            "-" | "−" => rest.push("−".into()),
+            _ => {
+                let tok = raw;
+                if tok.chars().count() == 1 {
+                    rest.push(tok.to_uppercase());
+                } else if tok.eq_ignore_ascii_case("tab") {
+                    rest.push("Tab".into());
+                } else if tok.eq_ignore_ascii_case("space") {
+                    rest.push("Space".into());
+                } else if tok.eq_ignore_ascii_case("esc") || tok.eq_ignore_ascii_case("escape") {
+                    rest.push("Esc".into());
+                } else {
+                    rest.push(tok.to_string());
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    if ctrl { out.push("⌃".into()); }
+    if alt { out.push("⌥".into()); }
+    if shift { out.push("⇧".into()); }
+    if cmd { out.push("⌘".into()); }
+    out.extend(rest);
+    out.join(" ")
+}
+
+const DEFAULT_SHORTCUTS: &[(&str, &str, bool)] = &[
+    ("nav.dashboard", "⌘ 1", true),
+    ("nav.library", "⌘ 2", true),
+    ("nav.learning", "⌘ 3", true),
+    ("nav.search", "⌘ K", true),
+    ("nav.settings", "⌘ ,", false),
+    ("file.import", "⌘ O", true),
+    ("file.new_topic", "⌘ N", true),
+    ("edit.find", "⌘ F", false),
+    ("file.save", "⌘ S", false),
+    ("edit.undo", "⌘ Z", false),
+    ("learn.slide_prev", "←", true),
+    ("learn.slide_next", "→", true),
+    ("learn.fc_flip", "Space", true),
+    ("learn.fc_again", "1", true),
+    ("learn.fc_hard", "2", true),
+    ("learn.fc_good", "3", true),
+    ("learn.fc_easy", "4", true),
+    ("learn.qa_choice", "A–D", false),
+    ("view.sidebar", "⌘ B", true),
+    ("view.zoom_in", "⌘ +", false),
+    ("view.zoom_out", "⌘ −", false),
+    ("view.zoom_reset", "⌘ 0", false),
+    ("view.fullscreen", "⌃ ⌘ F", false),
+    ("sys.esc", "Esc", false),
+    ("sys.close", "⌘ W", false),
+    ("sys.quit", "⌘ Q", false),
+];
+
 /// macOS / text / accessibility system shortcuts that CANNOT be overridden (Spec A §3, F §6).
 pub fn reserved_system_shortcuts() -> HashSet<&'static str> {
     HashSet::from([
-        "⌘ Q", "⌘ W", "⌘ H", "⌘ M", "⌘ C", "⌘ V", "⌘ X", "⌘ A", "⌘ Z", "⌘ ⇧ Z", "⌘ ,",
-        "⌘ Tab", "⌘ Space",
+        "⌘ Q", "⌘ W", "⌘ H", "⌘ M", "⌘ C", "⌘ V", "⌘ X", "⌘ A", "⌘ Z", "⇧ ⌘ Z", "⌘ ,",
+        "⌘ F", "⌘ S", "⌘ +", "⌘ =", "⌘ −", "⌘ 0", "⌃ ⌘ F", "Esc", "Tab", "⌘ Tab", "⌘ Space",
     ])
 }
 
@@ -43,7 +112,12 @@ pub fn validate_setting_entry(key: &str, value: &Value) -> Result<(), DomainErro
                 return Err(DomainError::invalid_input(key, "expected HH:MM"));
             };
             let parts: Vec<&str> = s.split(':').collect();
-            if parts.len() == 2 {
+            if parts.len() == 2
+                && parts[0].len() == 2
+                && parts[1].len() == 2
+                && parts[0].bytes().all(|b| b.is_ascii_digit())
+                && parts[1].bytes().all(|b| b.is_ascii_digit())
+            {
                 if let (Ok(h), Ok(m)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
                     if h < 24 && m < 60 {
                         return Ok(());
@@ -82,7 +156,19 @@ pub fn validate_setting_entry(key: &str, value: &Value) -> Result<(), DomainErro
             _ => Err(DomainError::invalid_input(key, "folder must be string or null")),
         },
         "shortcuts.overrides" => match value {
-            Value::Object(_) => Ok(()),
+            Value::Object(map) => {
+                let mut parsed: HashMap<String, String> = HashMap::new();
+                for (action_id, v) in map {
+                    let Some(binding) = v.as_str() else {
+                        return Err(DomainError::invalid_input(key, "shortcut override value must be string"));
+                    };
+                    parsed.insert(action_id.clone(), binding.trim().to_string());
+                }
+                for (action_id, binding) in &parsed {
+                    validate_shortcut_binding(action_id, binding, &parsed)?;
+                }
+                Ok(())
+            }
             _ => Err(DomainError::invalid_input(key, "shortcuts.overrides must be object")),
         },
         "audio.enabled"
@@ -117,11 +203,19 @@ pub fn validate_shortcut_binding(
     keys: &str,
     existing_bindings: &HashMap<String, String>,
 ) -> Result<(), DomainError> {
-    let trimmed = keys.trim();
-    if trimmed.is_empty() {
-        return Err(DomainError::invalid_input("keys", "shortcut cannot be empty"));
+    if DEFAULT_SHORTCUTS.iter().any(|(id, _, editable)| *id == action_id && !editable) {
+        return Err(DomainError::new(
+            "SHORTCUT_RESERVED",
+            "system or non-editable shortcut cannot be reassigned",
+            false,
+        ));
     }
-    if reserved_system_shortcuts().contains(trimmed) {
+    let canonical = canonicalize_shortcut(keys);
+    let main_keys:Vec<_> = canonical.split_whitespace().filter(|key|!matches!(*key,"⌃"|"⌥"|"⇧"|"⌘")).collect();
+    if main_keys.len() != 1 || (main_keys[0].contains('+') && main_keys[0] != "+") {
+        return Err(DomainError::invalid_input("keys","shortcut requires one main key separated by spaces"));
+    }
+    if reserved_system_shortcuts().contains(canonical.as_str()) {
         return Err(DomainError::new(
             "SHORTCUT_RESERVED",
             "system shortcut cannot be reassigned",
@@ -129,7 +223,19 @@ pub fn validate_shortcut_binding(
         ));
     }
     for (other_id, other_keys) in existing_bindings {
-        if other_id != action_id && other_keys == trimmed {
+        if other_id != action_id && canonicalize_shortcut(other_keys) == canonical {
+            return Err(DomainError::new(
+                "SHORTCUT_CONFLICT",
+                format!("shortcut already assigned to {other_id}"),
+                false,
+            ));
+        }
+    }
+    for (other_id, default_keys, _) in DEFAULT_SHORTCUTS {
+        if *other_id != action_id
+            && !existing_bindings.contains_key(*other_id)
+            && canonicalize_shortcut(default_keys) == canonical
+        {
             return Err(DomainError::new(
                 "SHORTCUT_CONFLICT",
                 format!("shortcut already assigned to {other_id}"),
@@ -204,11 +310,13 @@ pub fn local_day_utc_bounds(now_utc_ms: i64) -> (i64, i64, String) {
     let start_ms = Local
         .from_local_datetime(&start_naive)
         .earliest()
+        .or_else(|| Local.from_local_datetime(&(start_naive + Duration::hours(1))).earliest())
         .map(|dt| dt.with_timezone(&Utc).timestamp_millis())
         .unwrap_or(now_utc_ms);
     let end_ms = Local
         .from_local_datetime(&end_naive)
         .earliest()
+        .or_else(|| Local.from_local_datetime(&(end_naive + Duration::hours(1))).earliest())
         .map(|dt| dt.with_timezone(&Utc).timestamp_millis())
         .unwrap_or(start_ms + 86_400_000);
     let day_label = format!("{:04}-{:02}-{:02}", today.year(), today.month(), today.day());

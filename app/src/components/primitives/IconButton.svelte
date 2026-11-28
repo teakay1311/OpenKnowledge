@@ -8,6 +8,8 @@
     size?: 16 | 18 | 20;
     disabled?: boolean;
     active?: boolean;
+    ariaHaspopup?: 'menu' | 'listbox' | 'dialog' | boolean;
+    ariaExpanded?: boolean;
     actionId?: string;
     entityId?: string;
     class?: string;
@@ -21,6 +23,8 @@
     size = 18,
     disabled = false,
     active = false,
+    ariaHaspopup,
+    ariaExpanded,
     actionId,
     entityId,
     class: className = '',
@@ -33,6 +37,8 @@
   class="k-icon-btn {active ? 'k-icon-btn--active' : ''} {className}"
   aria-label={ariaLabel}
   aria-pressed={active || undefined}
+  aria-haspopup={ariaHaspopup}
+  aria-expanded={ariaExpanded}
   title={title ?? ariaLabel}
   {disabled}
   data-action-id={actionId}

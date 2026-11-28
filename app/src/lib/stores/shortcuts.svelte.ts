@@ -32,7 +32,7 @@ export const SHORTCUT_CATALOG: readonly ShortcutEntry[] = [
   { id: 'learn.fc_hard', group: 'Học tập', label: 'Đánh giá Khó', defaultKeys: '2', editable: true, context: 'learning' },
   { id: 'learn.fc_good', group: 'Học tập', label: 'Đánh giá Tốt', defaultKeys: '3', editable: true, context: 'learning' },
   { id: 'learn.fc_easy', group: 'Học tập', label: 'Đánh giá Dễ', defaultKeys: '4', editable: true, context: 'learning' },
-  { id: 'learn.qa_choice', group: 'Học tập', label: 'Chọn đáp án Q&A (A–D)', defaultKeys: 'A–D', editable: true, context: 'learning' },
+  { id: 'learn.qa_choice', group: 'Học tập', label: 'Chọn đáp án Q&A (A–D)', defaultKeys: 'A–D', editable: false, context: 'learning' },
 
   // Hiển thị
   { id: 'view.sidebar', group: 'Hiển thị', label: 'Ẩn/hiện thanh bên hoặc mục lục', defaultKeys: '⌘ B', editable: true, context: 'global' },
@@ -47,6 +47,39 @@ export const SHORTCUT_CATALOG: readonly ShortcutEntry[] = [
   { id: 'sys.quit', group: 'Hệ thống', label: 'Thoát ứng dụng', defaultKeys: '⌘ Q', editable: false, context: 'system' },
 ];
 
+export const SHORTCUT_LABELS_EN: Record<string, string> = {
+  'nav.dashboard': 'Dashboard',
+  'nav.library': 'Library',
+  'nav.learning': 'Learning',
+  'nav.search': 'Global search',
+  'nav.settings': 'Settings',
+  'file.import': 'Import documents',
+  'file.new_topic': 'Create new topic',
+  'edit.find': 'Find in page / source',
+  'file.save': 'Save draft',
+  'edit.undo': 'Undo',
+  'learn.slide_prev': 'Previous slide',
+  'learn.slide_next': 'Next slide',
+  'learn.fc_flip': 'Flip flashcard',
+  'learn.fc_again': 'Rate Again',
+  'learn.fc_hard': 'Rate Hard',
+  'learn.fc_good': 'Rate Good',
+  'learn.fc_easy': 'Rate Easy',
+  'learn.qa_choice': 'Select Q&A option (A–D)',
+  'view.sidebar': 'Toggle sidebar or outline',
+  'view.zoom_in': 'Zoom in',
+  'view.zoom_out': 'Zoom out',
+  'view.zoom_reset': 'Reset zoom to 100%',
+  'view.fullscreen': 'Full screen',
+  'sys.esc': 'Close dialog / exit focus mode',
+  'sys.close': 'Close window',
+  'sys.quit': 'Quit application',
+};
+
+export function getShortcutLabel(entry: ShortcutEntry, locale?: string): string {
+  return locale === 'en' ? (SHORTCUT_LABELS_EN[entry.id] ?? entry.label) : entry.label;
+}
+
 export const RESERVED_SHORTCUTS = new Set([
   '⌘ ,',
   '⌘ C',
@@ -54,13 +87,17 @@ export const RESERVED_SHORTCUTS = new Set([
   '⌘ V',
   '⌘ A',
   '⌘ Z',
+  '⇧ ⌘ Z',
   '⌘ F',
   '⌘ S',
   '⌘ W',
   '⌘ Q',
   '⌘ M',
   '⌘ H',
+  '⌘ Tab',
+  '⌘ Space',
   '⌘ +',
+  '⌘ =',
   '⌘ −',
   '⌘ 0',
   '⌃ ⌘ F',
@@ -85,6 +122,7 @@ export function formatCapturedShortcut(e: KeyboardEvent): string | null {
 
   let key = e.key;
   if (key === ' ') key = 'Space';
+  else if (key === '-') key = '−';
   else if (key === 'ArrowLeft') key = '←';
   else if (key === 'ArrowRight') key = '→';
   else if (key === 'ArrowUp') key = '↑';
@@ -94,4 +132,23 @@ export function formatCapturedShortcut(e: KeyboardEvent): string | null {
 
   parts.push(key);
   return parts.join(' ');
+}
+
+export function matchesShortcut(
+  e: KeyboardEvent,
+  id: string,
+  overrides: Record<string, string>,
+): boolean {
+  const entry = SHORTCUT_CATALOG.find((s) => s.id === id);
+  if (!entry) return false;
+  const bound = overrides[id] ?? entry.defaultKeys;
+  const captured = formatCapturedShortcut(e);
+  if (!captured) return false;
+  if (captured === bound) return true;
+  // Also allow Ctrl+<key> as cross-platform alias for ⌘ <key> in Chrome/tests
+  if (e.ctrlKey && !e.metaKey && bound.startsWith('⌘ ')) {
+    const asCmd = captured.replace(/^⌃ /, '⌘ ');
+    if (asCmd === bound) return true;
+  }
+  return false;
 }

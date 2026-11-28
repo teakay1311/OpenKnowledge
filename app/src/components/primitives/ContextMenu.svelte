@@ -22,7 +22,25 @@
 
   let { items, width = 240, popId = 'POP-07', onClose }: Props = $props();
   let menuEl: HTMLDivElement | undefined = $state();
+  let itemEls: Array<HTMLButtonElement | undefined> = [];
   let focusedIndex = $state(0);
+  let flipUp = $state(false);
+
+  function focusItem(idx: number) {
+    focusedIndex = idx;
+    itemEls[idx]?.focus();
+  }
+
+  function moveFocus(step: 1 | -1) {
+    if (items.length === 0) return;
+    for (let tried = 0; tried < items.length; tried++) {
+      const next = (focusedIndex + step * (tried + 1) + items.length * 2) % items.length;
+      if (!items[next]?.disabled) {
+        focusItem(next);
+        return;
+      }
+    }
+  }
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -31,12 +49,17 @@
       onClose();
       return;
     }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      moveFocus(e.shiftKey ? -1 : 1);
+      return;
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      focusedIndex = (focusedIndex + 1) % items.length;
+      moveFocus(1);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      focusedIndex = (focusedIndex - 1 + items.length) % items.length;
+      moveFocus(-1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const target = items[focusedIndex];
@@ -48,14 +71,45 @@
   }
 
   onMount(() => {
+    const previousFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const firstEnabled = items.findIndex((it) => !it.disabled);
+    if (firstEnabled >= 0) focusedIndex = firstEnabled;
+    if (menuEl) {
+      const rect = menuEl.getBoundingClientRect();
+      if (rect.bottom > window.innerHeight - 8) {
+        flipUp = true;
+      }
+    }
     const handleOutside = (e: MouseEvent) => {
-      if (menuEl && !menuEl.contains(e.target as Node)) {
+      const target = e.target;
+      if (target instanceof Element && target.closest('[aria-haspopup="menu"]')) {
+        return;
+      }
+      if (menuEl && !menuEl.contains(target as Node)) {
         onClose();
       }
     };
-    window.addEventListener('mousedown', handleOutside);
-    menuEl?.focus();
-    return () => window.removeEventListener('mousedown', handleOutside);
+    const raf = requestAnimationFrame(() => {
+      window.addEventListener('click', handleOutside);
+    });
+    if (firstEnabled >= 0 && itemEls[firstEnabled]) {
+      itemEls[firstEnabled]?.focus();
+    } else {
+      menuEl?.focus();
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('click', handleOutside);
+      const active = document.activeElement;
+      if (
+        previousFocused &&
+        document.contains(previousFocused) &&
+        (!active || active === document.body || menuEl?.contains(active))
+      ) {
+        previousFocused.focus();
+      }
+    };
   });
 </script>
 
@@ -65,7 +119,7 @@
   role="menu"
   tabindex="-1"
   data-pop-id={popId}
-  style="width: {width}px"
+  style="width: {width}px;{flipUp ? ' transform: translateY(calc(-100% - 40px));' : ''}"
   onkeydown={handleKeydown}
 >
   {#each items as item, idx (item.id)}
@@ -73,6 +127,7 @@
       <div class="k-menu__sep" role="separator"></div>
     {/if}
     <button
+      bind:this={itemEls[idx]}
       type="button"
       role="menuitem"
       class="k-menu__item"
@@ -81,6 +136,9 @@
       disabled={item.disabled}
       title={item.disabledReason}
       data-action-id={item.actionId}
+      onfocus={() => {
+        if (!item.disabled) focusedIndex = idx;
+      }}
       onclick={() => {
         if (item.disabled) return;
         item.onSelect();

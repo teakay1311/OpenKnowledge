@@ -8,8 +8,10 @@ use crate::domain::validator::{
 };
 use crate::infra::db::WriteContext;
 use crate::infra::extractors::json_pkg::{
-    KnowledgePackageV1, PackageNode, PackageSourceMeta, PackageTopic, KNOWLEDGE_PACKAGE_SCHEMA_VERSION,
+    KnowledgePackageV1, PackageNode, PackageSourceMeta, PackageSourceRef, PackageTopic,
+    KNOWLEDGE_PACKAGE_SCHEMA_VERSION,
 };
+use crate::infra::extractors::docx;
 use crate::infra::extractors::pdf_vision::render_pdf_page_png;
 use base64::Engine;
 use chrono::Utc;
@@ -18,11 +20,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const IMPACT_TOKEN_TTL_MS: i64 = 5 * 60 * 1000; // 5 minutes (Spec I §5)
+
+// Keep issue-driven suspension consistent across publish and issue resolution.
+fn has_open_blocking_issues(
+    conn: &Connection,
+    entity_id: &str,
+    excluding_issue_id: Option<&str>,
+) -> Result<bool, DomainError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM review_issues WHERE target_entity_id=?1 AND state='open'
+         AND reason_code IN ('incorrect','bad-answer','knowledge_wrong','answer_wrong')
+         AND (?2 IS NULL OR id!=?2))",
+        params![entity_id, excluding_issue_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))
+}
 
 #[derive(Debug, Clone)]
 struct IssuedImpactToken {
@@ -72,6 +91,8 @@ pub struct EntityNodeProjection {
     pub title: String,
     pub payload: Value,
     pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice_eligible: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,13 +167,18 @@ impl LibraryService {
 
     pub fn issue_impact_token(&self, generation_id: &str, action: &str, scope_payload: &Value) -> String {
         let token = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp_millis();
         let entry = IssuedImpactToken {
             generation_id: generation_id.to_string(),
             action: action.to_string(),
             scope_hash: canonical_json_sha256(scope_payload),
-            expires_at_ms: Utc::now().timestamp_millis() + IMPACT_TOKEN_TTL_MS,
+            expires_at_ms: now + IMPACT_TOKEN_TTL_MS,
         };
-        self.tokens.lock().unwrap().insert(token.clone(), entry);
+        if let Ok(mut map) = self.tokens.lock() {
+            // Prune expired tokens so map stays bounded (H-22)
+            map.retain(|_, rec| rec.expires_at_ms >= now);
+            map.insert(token.clone(), entry);
+        }
         token
     }
 
@@ -163,7 +189,10 @@ impl LibraryService {
         action: &str,
         scope_payload: &Value,
     ) -> Result<(), DomainError> {
-        let mut map = self.tokens.lock().unwrap();
+        let mut map = self
+            .tokens
+            .lock()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "impact token lock poisoned", true))?;
         let Some(rec) = map.get(token) else {
             return Err(DomainError::new("STALE_IMPACT", "confirmation token missing or expired", true));
         };
@@ -217,7 +246,7 @@ impl LibraryService {
     ) -> Result<(FolderProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.len() > 100 {
+        if trimmed.is_empty() || trimmed.chars().count() > 100 {
             return Err(DomainError::new("INVALID_NAME", "Tên thư mục không hợp lệ.", false).with_field("name"));
         }
         let norm = normalize_entity_name(trimmed);
@@ -267,13 +296,14 @@ impl LibraryService {
         generation: Option<&str>,
         folder_id: &str,
         new_name: &str,
+        expected_metadata_rev: Option<i64>,
     ) -> Result<(FolderProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         if folder_id == SYSTEM_UNCLASSIFIED_FOLDER_ID {
             return Err(DomainError::new("INVALID_INPUT", "Không thể đổi tên thư mục hệ thống.", false));
         }
         let trimmed = new_name.trim();
-        if trimmed.is_empty() || trimmed.len() > 100 {
+        if trimmed.is_empty() || trimmed.chars().count() > 100 {
             return Err(DomainError::new("INVALID_NAME", "Tên thư mục không hợp lệ.", false).with_field("name"));
         }
         let norm = normalize_entity_name(trimmed);
@@ -281,8 +311,27 @@ impl LibraryService {
             request_id,
             generation,
             "rename_folder",
-            &json!({ "folder_id": folder_id, "name": trimmed }),
+            &json!({ "folder_id": folder_id, "name": trimmed, "expected_metadata_rev": expected_metadata_rev }),
             |ctx| {
+                let current_rev: i64 = ctx
+                    .tx
+                    .query_row(
+                        "SELECT metadata_rev FROM folders WHERE id = ?1 AND is_system = 0 AND deleted_at IS NULL",
+                        [folder_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                    .ok_or_else(|| DomainError::not_found("FOLDER_NOT_FOUND", "Không tìm thấy thư mục."))?;
+                if let Some(expected) = expected_metadata_rev {
+                    if current_rev != expected {
+                        return Err(DomainError::new(
+                            "REVISION_CONFLICT",
+                            "Thư mục đã được cập nhật ở nơi khác. Hãy tải lại trước khi sửa.",
+                            false,
+                        ));
+                    }
+                }
                 let dup: Option<String> = ctx
                     .tx
                     .query_row(
@@ -367,6 +416,18 @@ impl LibraryService {
                             params![SYSTEM_UNCLASSIFIED_FOLDER_ID, &safe_title, normalize_entity_name(&safe_title), now, &tid],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    if safe_title != title {
+                        let desc: String = ctx
+                            .tx
+                            .query_row("SELECT description FROM topics WHERE id = ?1", [&tid], |r| r.get(0))
+                            .unwrap_or_default();
+                        let _ = ctx.tx.execute("DELETE FROM search_fts WHERE entity_id = ?1 AND group_kind = 'topic'", [&tid]);
+                        let _ = ctx.tx.execute(
+                            "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                             VALUES (?1, ?1, 'topic', ?2, ?3, ?4, ?5)",
+                            params![&tid, &safe_title, normalize_search_key(&safe_title), &desc, normalize_search_key(&desc)],
+                        );
+                    }
                     moved.push(tid);
                 }
                 let deleted = ctx
@@ -395,7 +456,7 @@ impl LibraryService {
         let (_, topics) = self.boot.db.with_read(generation, |conn, _| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT t.id
+                    "SELECT t.id, t.title, t.description
                      FROM topics t
                      LEFT JOIN topic_access ta ON ta.topic_id = t.id
                      WHERE t.deleted_at IS NULL
@@ -403,22 +464,25 @@ impl LibraryService {
                      ORDER BY COALESCE(ta.last_access_at, t.updated_at) DESC, t.id ASC",
                 )
                 .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-            let ids: Vec<String> = stmt
-                .query_map([folder_id], |r| r.get(0))
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                 .filter_map(Result::ok)
                 .collect();
             let q_norm = query.map(normalize_search_key).unwrap_or_default();
             let mut out = Vec::new();
-            for tid in ids {
-                let proj = load_topic_projection(conn, &tid)?;
+            let mut gate_cache = crate::app_services::learning_service::GateEvalCache::default();
+            for (tid, title, description) in rows {
                 if !q_norm.is_empty()
-                    && !normalize_search_key(&proj.title).contains(&q_norm)
-                    && !normalize_search_key(&proj.description).contains(&q_norm)
+                    && !normalize_search_key(&title).contains(&q_norm)
+                    && !normalize_search_key(&description).contains(&q_norm)
                 {
                     continue;
                 }
-                out.push(proj);
+                let mut topic = load_topic_projection(conn, &tid)?;
+                crate::app_services::learning_service::prime_topic_gate_cache(conn,&topic,&mut gate_cache)?;
+                redact_locked_topic_practice_cached(conn, &mut topic, &mut gate_cache)?;
+                out.push(topic);
             }
             Ok(out)
         })?;
@@ -430,10 +494,22 @@ impl LibraryService {
         generation: Option<&str>,
         topic_id: &str,
     ) -> Result<TopicProjection, DomainError> {
-        let (_, proj) = self
-            .boot
-            .db
-            .with_read(generation, |conn, _| load_topic_projection(conn, topic_id))?;
+        self.get_topic_detail_with_mode(generation, topic_id, false)
+    }
+
+    pub fn get_topic_detail_with_mode(
+        &self,
+        generation: Option<&str>,
+        topic_id: &str,
+        for_editor: bool,
+    ) -> Result<TopicProjection, DomainError> {
+        let (_, proj) = self.boot.db.with_read(generation, |conn, _| {
+            let mut proj = load_topic_projection(conn, topic_id)?;
+            let mut gate_cache = crate::app_services::learning_service::GateEvalCache::default();
+            crate::app_services::learning_service::prime_topic_gate_cache(conn,&proj,&mut gate_cache)?;
+            project_topic_practice_cached(conn, &mut proj, &mut gate_cache, !for_editor)?;
+            Ok(proj)
+        })?;
         Ok(proj)
     }
 
@@ -447,7 +523,7 @@ impl LibraryService {
     ) -> Result<(TopicProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         let trimmed = title.trim();
-        if trimmed.is_empty() || trimmed.len() > 160 {
+        if trimmed.is_empty() || trimmed.chars().count() > 160 {
             return Err(DomainError::new("INVALID_NAME", "Tên chủ đề không được để trống.", false).with_field("title"));
         }
         let target_folder = folder_id.unwrap_or(SYSTEM_UNCLASSIFIED_FOLDER_ID).to_string();
@@ -460,6 +536,14 @@ impl LibraryService {
             "create_topic",
             &json!({ "title": trimmed, "description": desc, "folder_id": target_folder }),
             |ctx| {
+                let folder_exists: bool = ctx
+                    .tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL)", [&target_folder], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    == 1;
+                if !folder_exists {
+                    return Err(DomainError::not_found("FOLDER_NOT_FOUND", "Thư mục đích không tồn tại."));
+                }
                 let dup: Option<String> = ctx
                     .tx
                     .query_row(
@@ -478,7 +562,7 @@ impl LibraryService {
                     .execute(
                         "INSERT INTO topics (id, folder_id, title, normalized_name, description, kind, metadata_rev, created_at, updated_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
-                        params![&tid, &target_folder, trimmed, &norm, &desc, TopicKind::Structured.as_str(), now],
+                        params![&tid, &target_folder, trimmed, &norm, &desc, TopicKind::StandalonePractice.as_str(), now],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                 ctx.tx
@@ -502,10 +586,11 @@ impl LibraryService {
         topic_id: &str,
         title: &str,
         description: &str,
+        expected_metadata_rev: Option<i64>,
     ) -> Result<(TopicProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         let trimmed = title.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.chars().count() > 160 {
             return Err(DomainError::new("INVALID_NAME", "Tên chủ đề không hợp lệ.", false).with_field("title"));
         }
         let norm = normalize_entity_name(trimmed);
@@ -515,14 +600,27 @@ impl LibraryService {
             request_id,
             generation,
             "update_topic_metadata",
-            &json!({ "topic_id": topic_id, "title": trimmed, "description": desc }),
+            &json!({ "topic_id": topic_id, "title": trimmed, "description": desc, "expected_metadata_rev": expected_metadata_rev }),
             |ctx| {
-                let folder_id: String = ctx
+                let (folder_id, current_rev): (String, i64) = ctx
                     .tx
-                    .query_row("SELECT folder_id FROM topics WHERE id = ?1 AND deleted_at IS NULL", [topic_id], |r| r.get(0))
+                    .query_row(
+                        "SELECT folder_id, metadata_rev FROM topics WHERE id = ?1 AND deleted_at IS NULL",
+                        [topic_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                     .ok_or_else(|| DomainError::not_found("TOPIC_NOT_FOUND", "Không tìm thấy chủ đề."))?;
+                if let Some(expected) = expected_metadata_rev {
+                    if current_rev != expected {
+                        return Err(DomainError::new(
+                            "REVISION_CONFLICT",
+                            "Chủ đề đã được cập nhật ở nơi khác. Hãy tải lại trước khi sửa.",
+                            false,
+                        ));
+                    }
+                }
 
                 let dup: Option<String> = ctx
                     .tx
@@ -550,7 +648,9 @@ impl LibraryService {
                     params![topic_id, trimmed, normalize_search_key(trimmed), &desc, normalize_search_key(&desc)],
                 );
                 ctx.emit_event("library.metadata_changed", json!({ "topic_id": topic_id, "subtype": "metadata" }));
-                load_topic_projection(&ctx.tx, topic_id)
+                let mut proj = load_topic_projection(&ctx.tx, topic_id)?;
+                redact_locked_topic_practice(&ctx.tx, &mut proj)?;
+                Ok(proj)
             },
         )?;
         Ok((proj, events))
@@ -594,6 +694,18 @@ impl LibraryService {
                                 params![destination_folder_id, &safe, normalize_entity_name(&safe), now, tid],
                             )
                             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        if safe != title {
+                            let desc: String = ctx
+                                .tx
+                                .query_row("SELECT description FROM topics WHERE id = ?1", [tid], |r| r.get(0))
+                                .unwrap_or_default();
+                            let _ = ctx.tx.execute("DELETE FROM search_fts WHERE entity_id = ?1 AND group_kind = 'topic'", [tid]);
+                            let _ = ctx.tx.execute(
+                                "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                                 VALUES (?1, ?1, 'topic', ?2, ?3, ?4, ?5)",
+                                params![tid, &safe, normalize_search_key(&safe), &desc, normalize_search_key(&desc)],
+                            );
+                        }
                         out.push(tid.clone());
                     }
                 }
@@ -633,6 +745,14 @@ impl LibraryService {
                     .ok_or_else(|| DomainError::not_found("TOPIC_NOT_FOUND", "Không tìm thấy chủ đề."))?;
 
                 let dest_folder = target_folder_id.unwrap_or(&src_folder).to_string();
+                let folder_exists: bool = ctx
+                    .tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL)", [&dest_folder], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    == 1;
+                if !folder_exists {
+                    return Err(DomainError::not_found("FOLDER_NOT_FOUND", "Thư mục đích không tồn tại."));
+                }
                 let base_name = new_title
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -649,40 +769,105 @@ impl LibraryService {
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
-                // Clone source links
-                let mut src_stmt = ctx.tx.prepare("SELECT source_version_id FROM topic_documents WHERE topic_id = ?1 AND detached_at IS NULL").unwrap();
-                let sv_ids: Vec<String> = src_stmt.query_map([topic_id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+                // Clone source links + index sources in search_fts
+                let mut src_stmt = ctx
+                    .tx
+                    .prepare(
+                        "SELECT td.source_version_id, dv.filename, dv.format
+                         FROM topic_documents td
+                         JOIN document_versions dv ON dv.id = td.source_version_id
+                         WHERE td.topic_id = ?1 AND td.detached_at IS NULL",
+                    )
+                    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                let sv_rows: Vec<(String, String, String)> = src_stmt
+                    .query_map([topic_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                    .filter_map(Result::ok)
+                    .collect();
                 drop(src_stmt);
-                for sv in sv_ids {
-                    let _ = ctx.tx.execute(
-                        "INSERT OR IGNORE INTO topic_documents (topic_id, source_version_id, linked_at) VALUES (?1, ?2, ?3)",
-                        params![&new_tid, sv, now],
-                    );
+                for (sv, fname, fmt) in sv_rows {
+                    ctx.tx
+                        .execute(
+                            "INSERT OR IGNORE INTO topic_documents (topic_id, source_version_id, linked_at) VALUES (?1, ?2, ?3)",
+                            params![&new_tid, &sv, now],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    ctx.tx
+                        .execute(
+                            "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+                             VALUES (?1, ?2, 'source', ?3, ?4, ?5, '')",
+                            params![&sv, &new_tid, &fname, normalize_search_key(&fname), &fmt],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                 }
 
                 // Clone entities + current revisions in parent-first order
-                let mut ent_stmt = ctx.tx.prepare(
-                    "SELECT e.id, e.parent_id, e.kind, e.template_id, e.sort_order, e.status, e.origin,
-                            COALESCE(cr.title, ''), COALESCE(cr.payload_json, '{}'), COALESCE(cr.payload_hash, ''), COALESCE(cr.semantic_hash, '')
-                     FROM entities e
-                     LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
-                     WHERE e.topic_id = ?1 AND e.deleted_at IS NULL
-                     ORDER BY CASE e.kind WHEN 'chapter' THEN 1 WHEN 'lesson' THEN 2 WHEN 'summary' THEN 3 WHEN 'ku' THEN 4 WHEN 'slide' THEN 5 ELSE 6 END, e.sort_order ASC",
-                ).unwrap();
-                let rows: Vec<(String, Option<String>, String, Option<String>, i64, String, String, String, String, String, String)> =
-                    ent_stmt.query_map([topic_id], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
-                    }).unwrap().filter_map(Result::ok).collect();
+                let mut ent_stmt = ctx
+                    .tx
+                    .prepare(
+                        "SELECT e.id, e.parent_id, e.kind, e.template_id, e.sort_order, e.status, e.origin,
+                                COALESCE(cr.title, ''), COALESCE(cr.payload_json, '{}'), COALESCE(cr.payload_hash, ''), COALESCE(cr.semantic_hash, ''),
+                                e.current_revision_id, COALESCE(cr.source_ref_ids_json, '[]')
+                         FROM entities e
+                         LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
+                         WHERE e.topic_id = ?1 AND e.deleted_at IS NULL
+                         ORDER BY CASE e.kind WHEN 'chapter' THEN 1 WHEN 'lesson' THEN 2 WHEN 'summary' THEN 3 WHEN 'ku' THEN 4 WHEN 'slide' THEN 5 ELSE 6 END, e.sort_order ASC",
+                    )
+                    .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                let rows: Vec<(String, Option<String>, String, Option<String>, i64, String, String, String, String, String, String, Option<String>, String)> =
+                    ent_stmt
+                        .query_map([topic_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))
+                        })
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                        .filter_map(Result::ok)
+                        .collect();
                 drop(ent_stmt);
 
                 let mut id_map: HashMap<String, String> = HashMap::new();
                 for r in &rows {
                     id_map.insert(r.0.clone(), Uuid::new_v4().to_string());
                 }
-                for (old_id, old_parent, kind, tpl, sort_order, status, origin, title, p_json, p_hash, s_hash) in rows {
+                let mut fts_cloned_entities: Vec<(String, String, String, String)> = Vec::new();
+                let mut revision_map: HashMap<String, String> = HashMap::new();
+                for (old_id, old_parent, kind, tpl, sort_order, status, origin, title, p_json, p_hash, s_hash, old_rev, source_refs) in rows {
                     let new_eid = id_map[&old_id].clone();
                     let new_parent = old_parent.and_then(|p| id_map.get(&p).cloned());
                     let new_rev = Uuid::new_v4().to_string();
+                    if matches!(kind.as_str(), "lesson" | "flashcard" | "question" | "game_content") {
+                        let indexed_title = if matches!(tpl.as_deref(), Some("Q-T04" | "F-T03" | "G-T04")) {
+                            ctx.tx.query_row(
+                                "SELECT title_raw FROM search_fts
+                                 WHERE entity_id = ?1 AND topic_id = ?2 AND group_kind = 'practice' LIMIT 1",
+                                params![&old_id, topic_id],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()
+                            .map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?
+                        } else {
+                            None
+                        };
+                        fts_cloned_entities.push((
+                            new_eid.clone(),
+                            kind.clone(),
+                            indexed_title.unwrap_or_else(|| title.clone()),
+                            tpl.clone().unwrap_or_else(|| unique_name.clone()),
+                        ));
+                    }
+                    if let Some(old_rev) = &old_rev {
+                        revision_map.insert(old_rev.clone(), new_rev.clone());
+                    }
+                    let remapped_payload = remap_payload_entity_refs(&p_json, &id_map);
+                    let remapped_value: Option<Value> = serde_json::from_str(&remapped_payload).ok();
+                    let remapped_p_hash = remapped_value
+                        .as_ref()
+                        .map(canonical_json_sha256)
+                        .unwrap_or_else(|| p_hash.clone());
+                    let remapped_s_hash = remapped_value
+                        .as_ref()
+                        .and_then(|v| serde_json::from_value::<TemplatePayload>(v.clone()).ok())
+                        .map(|tpl| compute_semantic_hash(&tpl))
+                        .unwrap_or_else(|| s_hash.clone());
                     ctx.tx
                         .execute(
                             "INSERT INTO entities (id, topic_id, parent_id, kind, template_id, sort_order, current_revision_id, recall_revision_id, status, origin, created_at, updated_at)
@@ -692,11 +877,50 @@ impl LibraryService {
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                     ctx.tx
                         .execute(
-                            "INSERT INTO content_revisions (id, entity_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, created_at)
-                             VALUES (?1, ?2, ?3, 'semantic', ?4, ?5, ?6, ?7, ?8)",
-                            params![&new_rev, &new_eid, &origin, &title, &p_json, &p_hash, &s_hash, now],
+                            "INSERT INTO content_revisions (id, entity_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, source_ref_ids_json, created_at)
+                             VALUES (?1, ?2, ?3, 'semantic', ?4, ?5, ?6, ?7, ?8, ?9)",
+                            params![&new_rev, &new_eid, &origin, &title, &remapped_payload, &remapped_p_hash, &remapped_s_hash, &source_refs, now],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                }
+
+                // Keep graph links inside the duplicate instead of pointing back at the source topic.
+                let deps: Vec<(String, String, String)> = {
+                    let mut st = ctx.tx.prepare(
+                        "SELECT d.owner_revision_id, d.target_entity_id, d.dep_kind
+                         FROM content_dependencies d
+                         JOIN content_revisions cr ON cr.id = d.owner_revision_id
+                         JOIN entities e ON e.id = cr.entity_id
+                         WHERE e.topic_id = ?1",
+                    ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let rows: Result<Vec<(String, String, String)>, _> = st
+                        .query_map([topic_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                        .collect();
+                    rows.map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                };
+                for (old_owner_rev, target_eid, dep_kind) in deps {
+                    let Some(new_owner_rev) = revision_map.get(&old_owner_rev) else { continue };
+                    let Some(new_target_eid) = id_map.get(&target_eid) else { continue };
+                    let new_target_rev: Option<String> = ctx
+                        .tx
+                        .query_row(
+                            "SELECT current_revision_id FROM entities WHERE id = ?1",
+                            [new_target_eid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    if let Some(new_target_rev) = new_target_rev {
+                        ctx.tx
+                            .execute(
+                                "INSERT OR IGNORE INTO content_dependencies
+                                 (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![new_owner_rev, new_target_eid, new_target_rev, dep_kind],
+                            )
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    }
                 }
 
                 ctx.tx
@@ -706,12 +930,56 @@ impl LibraryService {
                         params![&new_tid, &unique_name, normalize_search_key(&unique_name), &src_desc, normalize_search_key(&src_desc)],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                for (eid, ekind, etitle, esub) in fts_cloned_entities {
+                    upsert_entity_search_fts(&ctx.tx, &new_tid, &eid, &ekind, &etitle, &esub)?;
+                }
 
                 ctx.emit_event("knowledge.changed", json!({ "topic_ids": [&new_tid], "subtype": "topic_duplicated" }));
-                load_topic_projection(&ctx.tx, &new_tid)
+                let mut proj = load_topic_projection(&ctx.tx, &new_tid)?;
+                redact_locked_topic_practice(&ctx.tx, &mut proj)?;
+                Ok(proj)
             },
         )?;
         Ok((proj, events))
+    }
+
+    fn compute_delete_topics_impact_state(
+        conn: &Connection,
+        topic_ids: &[Id],
+    ) -> (Vec<Id>, BTreeMap<String, i64>) {
+        let mut seen = std::collections::HashSet::new();
+        let mut active_ids = Vec::new();
+        let mut chapters = 0i64;
+        let mut lessons = 0i64;
+        let mut flashcards = 0i64;
+        let mut questions = 0i64;
+        let mut games = 0i64;
+        for tid in topic_ids {
+            if !seen.insert(tid.as_str()) {
+                continue;
+            }
+            let alive: bool = conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM topics WHERE id = ?1 AND deleted_at IS NULL)", [tid], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                == 1;
+            if !alive {
+                continue;
+            }
+            active_ids.push(tid.clone());
+            chapters += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'chapter' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            lessons += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'lesson' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            flashcards += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'flashcard' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            questions += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'question' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            games += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'game_content' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        }
+        let mut map = BTreeMap::new();
+        map.insert("topics".into(), active_ids.len() as i64);
+        map.insert("chapters".into(), chapters);
+        map.insert("lessons".into(), lessons);
+        map.insert("flashcards".into(), flashcards);
+        map.insert("questions".into(), questions);
+        map.insert("games".into(), games);
+        (active_ids, map)
     }
 
     pub fn get_delete_topics_impact(
@@ -719,29 +987,18 @@ impl LibraryService {
         generation: Option<&str>,
         topic_ids: &[Id],
     ) -> Result<ImpactProjection, DomainError> {
-        let (meta, counts) = self.boot.db.with_read(generation, |conn, _| {
-            let mut chapters = 0i64;
-            let mut lessons = 0i64;
-            let mut flashcards = 0i64;
-            let mut questions = 0i64;
-            for tid in topic_ids {
-                chapters += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'chapter' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
-                lessons += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'lesson' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
-                flashcards += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'flashcard' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
-                questions += conn.query_row("SELECT COUNT(*) FROM entities WHERE topic_id = ?1 AND kind = 'question' AND deleted_at IS NULL", [tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
-            }
-            let mut map = BTreeMap::new();
-            map.insert("topics".into(), topic_ids.len() as i64);
-            map.insert("chapters".into(), chapters);
-            map.insert("lessons".into(), lessons);
-            map.insert("flashcards".into(), flashcards);
-            map.insert("questions".into(), questions);
-            Ok(map)
+        let (meta, (active_ids, counts)) = self.boot.db.with_read(generation, |conn, _| {
+            Ok(Self::compute_delete_topics_impact_state(conn, topic_ids))
         })?;
-        let token = self.issue_impact_token(&meta.generation_id, "delete_topics", &json!({ "topic_ids": topic_ids }));
+        // Bind token to deduplicated active topic_ids AND live entity counts so content changes trigger STALE_IMPACT (H-22)
+        let token = self.issue_impact_token(
+            &meta.generation_id,
+            "delete_topics",
+            &json!({ "topic_ids": &active_ids, "counts": &counts }),
+        );
         Ok(ImpactProjection {
             token,
-            affected_ids: topic_ids.to_vec(),
+            affected_ids: active_ids,
             counts,
             history_policy: "Xóa vĩnh viễn lịch ôn FSRS và tiến độ của các chủ đề này; file gốc ngoài ứng dụng không bị ảnh hưởng.".into(),
             revision_class: None,
@@ -756,16 +1013,24 @@ impl LibraryService {
         impact_token: Option<&str>,
     ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
-        let cur_gen = self.boot.db.current_meta()?.generation_id;
-        if let Some(tok) = impact_token {
-            self.verify_impact_token(tok, &cur_gen, "delete_topics", &json!({ "topic_ids": topic_ids }))?;
-        }
         let (_, removed, events) = self.boot.db.with_write(
             request_id,
             generation,
             "delete_topics",
             &json!({ "topic_ids": topic_ids }),
             |ctx| {
+                // Verify & consume impact token INSIDE with_write against live counts (H-22)
+                let Some(tok) = impact_token.filter(|s| !s.trim().is_empty()) else {
+                    return Err(DomainError::new("STALE_IMPACT", "Thiếu mã xác nhận xóa chủ đề.", true));
+                };
+                let (active_ids, live_counts) = Self::compute_delete_topics_impact_state(&ctx.tx, topic_ids);
+                self.verify_impact_token(
+                    tok,
+                    &ctx.generation_id,
+                    "delete_topics",
+                    &json!({ "topic_ids": &active_ids, "counts": &live_counts }),
+                )?;
+
                 let now = WriteContext::now_ms();
                 let mut out = Vec::new();
                 for tid in topic_ids {
@@ -774,18 +1039,81 @@ impl LibraryService {
                         .execute("UPDATE topics SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL", params![now, tid])
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                     if n > 0 {
-                        let _ = ctx.tx.execute("UPDATE entities SET deleted_at = ?1 WHERE topic_id = ?2 AND deleted_at IS NULL", params![now, tid]);
-                        let _ = ctx.tx.execute("DELETE FROM flashcard_schedules WHERE card_id IN (SELECT id FROM entities WHERE topic_id = ?1)", [tid]);
-                        let _ = ctx.tx.execute("UPDATE learning_sessions SET status = 'invalidated', lease_id = NULL WHERE topic_id = ?1 AND status IN ('active', 'paused')", [tid]);
-                        let _ = ctx.tx.execute("DELETE FROM search_fts WHERE topic_id = ?1", [tid]);
+                        ctx.tx
+                            .execute("UPDATE entities SET deleted_at = ?1 WHERE topic_id = ?2 AND deleted_at IS NULL", params![now, tid])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        ctx.tx
+                            .execute("DELETE FROM flashcard_schedules WHERE card_id IN (SELECT id FROM entities WHERE topic_id = ?1)", [tid])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        ctx.tx
+                            .execute("DELETE FROM topic_access WHERE topic_id = ?1", [tid])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        ctx.tx
+                            .execute("UPDATE learning_sessions SET status = 'invalidated', lease_id = NULL WHERE topic_id = ?1 AND status IN ('active', 'paused')", [tid])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        // Also invalidate active/paused global sessions that contain items from the deleted topic
+                        ctx.tx
+                            .execute(
+                                "UPDATE learning_sessions SET status = 'invalidated', lease_id = NULL
+                                 WHERE scope_kind = 'global' AND status IN ('active', 'paused')
+                                   AND id IN (
+                                     SELECT DISTINCT si.session_id
+                                     FROM session_items si
+                                     JOIN entities e ON e.id = si.entity_id
+                                     WHERE e.topic_id = ?1
+                                   )",
+                                [tid],
+                            )
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                        ctx.tx
+                            .execute("DELETE FROM search_fts WHERE topic_id = ?1", [tid])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                         out.push(tid.clone());
                     }
                 }
                 ctx.emit_event("topic.deleted", json!({ "topic_ids": out }));
+                let gc_sql = format!(
+                    "UPDATE source_blobs SET state = 'gc_pending'
+                     WHERE state = 'ready'
+                       AND NOT {}",
+                    crate::infra::db::SOURCE_BLOB_IN_USE_PREDICATE.replace("sb.sha256", "source_blobs.sha256")
+                );
+                ctx.tx
+                    .execute(&gc_sql, [])
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                 Ok(out)
             },
         )?;
+        let _ = self.boot.db.gc_pending_source_blobs(&self.boot.blobs);
         Ok((removed, events))
+    }
+
+    /// Load the private editor draft for an entity, if one exists.
+    pub fn load_content_draft(
+        &self,
+        generation: Option<&str>,
+        entity_id: &str,
+    ) -> Result<Option<TemplatePayload>, DomainError> {
+        let (_, payload) = self.boot.db.with_read(generation, |conn, _| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT d.payload_json
+                     FROM content_drafts d
+                     JOIN entities e ON e.id = d.entity_id AND e.deleted_at IS NULL
+                     WHERE d.entity_id = ?1",
+                    [entity_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+            match raw {
+                Some(json) => serde_json::from_str::<TemplatePayload>(&json)
+                    .map(Some)
+                    .map_err(|e| DomainError::new("INVALID_DRAFT", format!("Bản nháp không hợp lệ: {e}"), false)),
+                None => Ok(None),
+            }
+        })?;
+        Ok(payload)
     }
 
     /// Save a draft in the private advanced content editor (never publishes or mutates progress).
@@ -803,24 +1131,28 @@ impl LibraryService {
             "save_content_draft",
             &json!({ "entity_id": entity_id, "payload": payload }),
             |ctx| {
+                // Reject soft-deleted or nonexistent entities with CONTENT_NOT_FOUND (M-24)
                 let base_rev: Option<String> = ctx
                     .tx
                     .query_row("SELECT current_revision_id FROM entities WHERE id = ?1 AND deleted_at IS NULL", [entity_id], |r| r.get(0))
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
-                    .flatten();
+                    .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy mục nội dung để lưu nháp."))?;
                 let did = Uuid::new_v4().to_string();
                 let now = WriteContext::now_ms();
                 let p_json = serde_json::to_string(payload).unwrap();
-                ctx.tx
-                    .execute(
+                let persisted_id: String = ctx
+                    .tx
+                    .query_row(
                         "INSERT INTO content_drafts (id, entity_id, base_revision_id, payload_json, updated_at)
                          VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(entity_id) DO UPDATE SET base_revision_id = excluded.base_revision_id, payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                         ON CONFLICT(entity_id) DO UPDATE SET base_revision_id = excluded.base_revision_id, payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                         RETURNING id",
                         params![&did, entity_id, base_rev, &p_json, now],
+                        |r| r.get(0),
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                Ok(did)
+                Ok(persisted_id)
             },
         )?;
         Ok((draft_id, events))
@@ -838,6 +1170,9 @@ impl LibraryService {
         payload: &TemplatePayload,
     ) -> Result<(EntityNodeProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
+        if title.trim().is_empty() {
+            return Err(DomainError::invalid_input("title", "Tiêu đề không được để trống."));
+        }
         validate_template_payload(payload).into_domain_error()?;
 
         let (_, proj, events) = self.boot.db.with_write(
@@ -846,19 +1181,30 @@ impl LibraryService {
             "publish_content_revision",
             &json!({ "entity_id": entity_id, "title": title, "payload": payload }),
             |ctx| {
-                let (topic_id, kind, cur_rev_opt, old_json_opt): (String, String, Option<String>, Option<String>) = ctx
+                let (topic_id, parent_id, kind, sort_order, cur_rev_opt, old_json_opt): (String, Option<String>, String, i64, Option<String>, Option<String>) = ctx
                     .tx
                     .query_row(
-                        "SELECT e.topic_id, e.kind, e.current_revision_id, cr.payload_json
+                        "SELECT e.topic_id, e.parent_id, e.kind, e.sort_order, e.current_revision_id, cr.payload_json
                          FROM entities e
                          LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
                          WHERE e.id = ?1 AND e.deleted_at IS NULL",
                         [entity_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                     )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                     .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy nội dung."))?;
+
+                let expected_kind = payload.expected_entity_kind().as_str();
+                let kind_ok = expected_kind == kind.as_str()
+                    || (matches!(payload, TemplatePayload::ST08 { .. })
+                        && matches!(kind.as_str(), "summary" | "chapter_summary"));
+                if !kind_ok {
+                    return Err(DomainError::invalid_input(
+                        "payload",
+                        &format!("Template '{}' không khớp loại nội dung '{}'.", payload.template_id(), kind),
+                    ));
+                }
 
                 let rev_class = old_json_opt
                     .as_deref()
@@ -880,57 +1226,111 @@ impl LibraryService {
                 ctx.tx
                     .execute(
                         "INSERT INTO content_revisions
-                         (id, entity_id, base_revision_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, created_at)
-                         VALUES (?1, ?2, ?3, 'user', ?4, ?5, ?6, ?7, ?7, ?8)",
+                         (id, entity_id, base_revision_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, source_ref_ids_json, created_at)
+                         VALUES (?1, ?2, ?3, 'user', ?4, ?5, ?6, ?7, ?7, COALESCE((SELECT source_ref_ids_json FROM content_revisions WHERE id = ?3), '[]'), ?8)",
                         params![&new_rev, entity_id, &cur_rev_opt, rc_str, title.trim(), &p_json, &s_hash, now],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if let Some(ref prev_rev) = cur_rev_opt {
+                    let _ = ctx.tx.execute(
+                        "INSERT OR IGNORE INTO content_dependencies (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+                         SELECT ?1, target_entity_id, target_revision_id, dep_kind
+                         FROM content_dependencies
+                         WHERE owner_revision_id = ?2 AND dep_kind != 'linked_item'",
+                        params![&new_rev, prev_rev],
+                    );
+                }
+                sync_linked_item_dependencies(&ctx.tx, &topic_id, entity_id, &new_rev, payload)?;
 
+                let published_status = if has_open_blocking_issues(&ctx.tx,entity_id,None)? { "suspended" } else { "valid" };
                 let is_semantic = matches!(rev_class, RevisionClass::Semantic | RevisionClass::Structural);
                 if is_semantic {
                     ctx.tx
                         .execute(
                             "UPDATE entities
                              SET template_id = ?1, current_revision_id = ?2, recall_revision_id = ?2,
-                                 origin = 'user', status = 'valid', updated_at = ?3
+                                 origin = 'user', status = ?5, updated_at = ?3
                              WHERE id = ?4",
-                            params![payload.template_id(), &new_rev, now, entity_id],
+                            params![payload.template_id(), &new_rev, now, entity_id, published_status],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
-                    // Semantic recall target change resets active schedule once (history preserved!)
+                    // Semantic recall target change resets active schedule once (history preserved!) and invalidates paused/active sessions (H-09)
                     if kind == "flashcard" {
                         let _ = ctx.tx.execute("DELETE FROM flashcard_schedules WHERE card_id = ?1", [entity_id]);
                         ctx.emit_event("learning.schedule_changed", json!({ "card_ids": [entity_id], "topic_ids": [&topic_id] }));
+                    } else if kind == "slide" {
+                        if let Some(ref lesson_id) = parent_id {
+                            let _ = ctx.tx.execute("DELETE FROM lesson_progress WHERE lesson_id = ?1", [lesson_id]);
+                        }
+                    } else if kind == "summary" {
+                        ctx.tx.execute("UPDATE chapter_progress SET summary_completed_at=NULL,summary_revision_id=NULL WHERE chapter_id=?1",[&parent_id])
+                            .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
                     }
+                    crate::app_services::learning_service::invalidate_entity_in_sessions(ctx, entity_id, now)?;
                 } else {
+                    // Cosmetic edits preserve open blocking issues and the existing recall target.
                     ctx.tx
                         .execute(
                             "UPDATE entities
-                             SET template_id = ?1, current_revision_id = ?2, origin = 'user', updated_at = ?3
+                             SET template_id = ?1, current_revision_id = ?2, origin = 'user', status = ?5, updated_at = ?3
                              WHERE id = ?4",
-                            params![payload.template_id(), &new_rev, now, entity_id],
+                            params![payload.template_id(), &new_rev, now, entity_id, published_status],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                 }
 
                 let _ = ctx.tx.execute("DELETE FROM content_drafts WHERE entity_id = ?1", [entity_id]);
+                upsert_entity_search_fts(&ctx.tx, &topic_id, entity_id, &kind, title.trim(), payload.template_id())?;
+                let completed: bool = if kind == "summary" {
+                    let completed = if let Some(chapter) = parent_id.as_deref() {
+                        crate::app_services::learning_service::summary_is_completed(&ctx.tx, chapter)?
+                    } else { false };
+                    if completed && !is_semantic {
+                        ctx.tx.execute("UPDATE chapter_progress SET summary_revision_id=?1 WHERE chapter_id=?2", params![&new_rev,&parent_id])
+                            .map_err(|e| DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+                    }
+                    completed
+                } else if kind == "slide" {
+                    if let Some(ref lesson_id) = parent_id {
+                        ctx.tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM lesson_progress lp JOIN entities le ON le.id = lp.lesson_id WHERE lp.lesson_id = ?1 AND lp.completed_revision_id = le.current_revision_id)",
+                                [lesson_id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .unwrap_or(0)
+                            == 1
+                    } else {
+                        false
+                    }
+                } else {
+                    ctx.tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM lesson_progress WHERE lesson_id = ?1 AND completed_revision_id = ?2)",
+                            params![entity_id, &new_rev],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 1
+                };
                 ctx.emit_event(
                     "knowledge.changed",
                     json!({ "topic_ids": [&topic_id], "entity_ids": [entity_id], "revision_class": rc_str }),
                 );
 
                 Ok(EntityNodeProjection {
+                practice_eligible: None,
                     id: entity_id.to_string(),
-                    parent_id: None,
+                    parent_id,
                     kind,
                     template_id: Some(payload.template_id().to_string()),
-                    sort_order: 0,
+                    sort_order,
                     current_revision_id: Some(new_rev),
-                    status: "valid".into(),
+                    status: published_status.into(),
                     title: title.trim().to_string(),
                     payload: serde_json::to_value(payload).unwrap(),
-                    completed: false,
+                    completed,
                 })
             },
         )?;
@@ -959,10 +1359,30 @@ impl LibraryService {
                         params![now, topic_id, source_version_id],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                ctx.emit_event("library.metadata_changed", json!({ "topic_id": topic_id, "detached_source": source_version_id }));
+                if n > 0 {
+                    ctx.tx
+                        .execute(
+                            "DELETE FROM search_fts WHERE topic_id = ?1 AND entity_id = ?2 AND group_kind = 'source'",
+                            params![topic_id, source_version_id],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    let gc_sql = format!(
+                        "UPDATE source_blobs SET state = 'gc_pending'
+                         WHERE state = 'ready'
+                           AND NOT {}",
+                        crate::infra::db::SOURCE_BLOB_IN_USE_PREDICATE.replace("sb.sha256", "source_blobs.sha256")
+                    );
+                    ctx.tx
+                        .execute(&gc_sql, [])
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    ctx.emit_event("library.metadata_changed", json!({ "topic_id": topic_id, "detached_source": source_version_id }));
+                }
                 Ok(n > 0)
             },
         )?;
+        if ok {
+            let _ = self.boot.db.gc_pending_source_blobs(&self.boot.blobs);
+        }
         Ok((ok, events))
     }
 
@@ -974,6 +1394,9 @@ impl LibraryService {
         action: &str, // "apply" | "resolve" | "dismiss"
     ) -> Result<(bool, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
+        if !matches!(action, "apply" | "resolve" | "dismiss") {
+            return Err(DomainError::invalid_input("action", "action phải là 'apply', 'resolve' hoặc 'dismiss'."));
+        }
         let next_state = if action == "dismiss" { "dismissed" } else { "resolved" };
         let (_, done, events) = self.boot.db.with_write(
             request_id,
@@ -981,62 +1404,159 @@ impl LibraryService {
             "resolve_review_issue",
             &json!({ "issue_id": issue_id, "action": action }),
             |ctx| {
-                let (topic_id, target_eid, issue_kind, prop_json): (String, Option<String>, String, Option<String>) = ctx
+                let (topic_id, target_eid, target_rev, issue_kind, issue_state, prop_json, issue_reason): (
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                ) = ctx
                     .tx
                     .query_row(
-                        "SELECT topic_id, target_entity_id, kind, proposed_payload_json FROM review_issues WHERE id = ?1",
+                        "SELECT ri.topic_id, ri.target_entity_id, ri.target_revision_id, ri.kind, ri.state, ri.proposed_payload_json, ri.reason_code
+                         FROM review_issues ri JOIN topics t ON t.id=ri.topic_id AND t.deleted_at IS NULL WHERE ri.id = ?1",
                         [issue_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
                     )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                     .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy mục cần kiểm tra."))?;
 
+                if issue_state != "open" && !(issue_state == next_state && action != "apply") {
+                    return Err(DomainError::conflict("STALE_STATE", "Mục cần kiểm tra này đã được xử lý trước đó.", None));
+                }
+
                 let now = WriteContext::now_ms();
                 if action == "apply" && issue_kind == "proposal" {
-                    if let (Some(eid), Some(raw_prop)) = (&target_eid, &prop_json) {
-                        if let Ok(tpl) = serde_json::from_str::<TemplatePayload>(raw_prop) {
-                            validate_template_payload(&tpl).into_domain_error()?;
-                            let cur_rev: Option<String> = ctx
-                                .tx
-                                .query_row("SELECT current_revision_id FROM entities WHERE id = ?1 AND deleted_at IS NULL", [eid], |r| r.get(0))
-                                .optional()
-                                .ok()
-                                .flatten();
-                            let new_rev = Uuid::new_v4().to_string();
-                            let p_json = serde_json::to_string(&tpl).unwrap();
-                            let s_hash = compute_semantic_hash(&tpl);
-                            let title = serde_json::to_value(&tpl)
-                                .ok()
-                                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
-                                .unwrap_or_else(|| "Nội dung cập nhật".into());
-                            ctx.tx
-                                .execute(
-                                    "INSERT INTO content_revisions
-                                     (id, entity_id, base_revision_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, created_at)
-                                     VALUES (?1, ?2, ?3, 'source', 'semantic', ?4, ?5, ?6, ?6, ?7)",
-                                    params![&new_rev, eid, cur_rev, &title, &p_json, &s_hash, now],
-                                )
-                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                            ctx.tx
-                                .execute(
-                                    "UPDATE entities SET template_id = ?1, current_revision_id = ?2, recall_revision_id = ?2, status = 'valid', updated_at = ?3 WHERE id = ?4",
-                                    params![tpl.template_id(), &new_rev, now, eid],
-                                )
-                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                            ctx.emit_event("knowledge.changed", json!({ "topic_ids": [&topic_id], "entity_ids": [eid], "subtype": "proposal_applied" }));
+                    let eid = target_eid
+                        .as_deref()
+                        .ok_or_else(|| DomainError::invalid_input("issue", "Đề xuất không gắn với nội dung để áp dụng."))?;
+                    let raw_prop = prop_json
+                        .as_deref()
+                        .ok_or_else(|| DomainError::invalid_input("issue", "Đề xuất không có nội dung để áp dụng."))?;
+                    let tpl = serde_json::from_str::<TemplatePayload>(raw_prop).map_err(|_| {
+                        DomainError::invalid_input("proposal", "Nội dung đề xuất không hợp lệ và không thể áp dụng.")
+                    })?;
+                    validate_template_payload(&tpl).into_domain_error()?;
+                    let cur_rev_and_title: Option<(Option<String>, Option<String>)> = ctx
+                        .tx
+                        .query_row(
+                            "SELECT e.current_revision_id, cr.title
+                             FROM entities e
+                             LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
+                             WHERE e.id = ?1 AND e.deleted_at IS NULL",
+                            [eid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let (cur_rev, prev_title) = cur_rev_and_title.unwrap_or((None, None));
+                    if cur_rev.is_none() || target_rev.as_deref() != cur_rev.as_deref() {
+                        return Err(DomainError::conflict(
+                            "STALE_PROPOSAL",
+                            "Nội dung đã thay đổi kể từ khi đề xuất được tạo. Hãy tổng hợp lại để nhận đề xuất mới.",
+                            None,
+                        ));
+                    }
+                    let cur_rev = cur_rev.unwrap();
+                    let (kind, parent_id): (String, Option<String>) = ctx
+                        .tx
+                        .query_row("SELECT kind, parent_id FROM entities WHERE id = ?1", [eid], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap_or_else(|_| (String::new(), None));
+                    let expected_kind = tpl.expected_entity_kind().as_str();
+                    let kind_ok = expected_kind == kind.as_str()
+                        || (matches!(tpl, TemplatePayload::ST08 { .. }) && kind == "summary");
+                    if !kind_ok {
+                        return Err(DomainError::invalid_input(
+                            "payload",
+                            "Loại nội dung đề xuất không khớp với thực thể đích.",
+                        ));
+                    }
+                    let new_rev = Uuid::new_v4().to_string();
+                    let p_json = serde_json::to_string(&tpl).unwrap();
+                    let s_hash = compute_semantic_hash(&tpl);
+                    let title = serde_json::to_value(&tpl)
+                        .ok()
+                        .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                        .or_else(|| prev_title.filter(|t| !t.trim().is_empty()))
+                        .unwrap_or_else(|| "Nội dung cập nhật".into());
+                    ctx.tx
+                        .execute(
+                            "INSERT INTO content_revisions
+                             (id, entity_id, base_revision_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, source_ref_ids_json, created_at)
+                             VALUES (?1, ?2, ?3, 'source', 'semantic', ?4, ?5, ?6, ?6, COALESCE((SELECT source_ref_ids_json FROM content_revisions WHERE id = ?3), '[]'), ?7)",
+                            params![&new_rev, eid, &cur_rev, &title, &p_json, &s_hash, now],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    let _ = ctx.tx.execute(
+                        "INSERT OR IGNORE INTO content_dependencies (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+                         SELECT ?1, target_entity_id, target_revision_id, dep_kind
+                         FROM content_dependencies
+                         WHERE owner_revision_id = ?2 AND dep_kind != 'linked_item'",
+                        params![&new_rev, &cur_rev],
+                    );
+                    sync_linked_item_dependencies(&ctx.tx, &topic_id, eid, &new_rev, &tpl)?;
+                    let published_status = if has_open_blocking_issues(&ctx.tx,eid,Some(issue_id))? {"suspended"} else {"valid"};
+                    ctx.tx
+                        .execute(
+                            "UPDATE entities SET template_id = ?1, current_revision_id = ?2, recall_revision_id = ?2, status = ?5, updated_at = ?3 WHERE id = ?4",
+                            params![tpl.template_id(), &new_rev, now, eid, published_status],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    let _ = ctx.tx.execute("DELETE FROM content_drafts WHERE entity_id = ?1", [eid]);
+                    upsert_entity_search_fts(&ctx.tx, &topic_id, eid, &kind, &title, tpl.template_id())?;
+                    if kind == "flashcard" {
+                        let _ = ctx.tx.execute("DELETE FROM flashcard_schedules WHERE card_id = ?1", [eid]);
+                        ctx.emit_event("learning.schedule_changed", json!({ "card_ids": [eid], "topic_ids": [&topic_id] }));
+                    } else if kind == "slide" {
+                        if let Some(ref lesson_id) = parent_id {
+                            let _ = ctx.tx.execute("DELETE FROM lesson_progress WHERE lesson_id = ?1", [lesson_id]);
                         }
                     }
+                    if kind == "summary" {
+                        ctx.tx.execute("UPDATE chapter_progress SET summary_completed_at=NULL,summary_revision_id=NULL WHERE chapter_id=?1",[&parent_id])
+                            .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+                    }
+                    crate::app_services::learning_service::invalidate_entity_in_sessions(ctx, eid, now)?;
+                    ctx.emit_event("knowledge.changed", json!({ "topic_ids": [&topic_id], "entity_ids": [eid], "subtype": "proposal_applied" }));
                 }
 
                 ctx.tx
                     .execute("UPDATE review_issues SET state = ?1, updated_at = ?2 WHERE id = ?3", params![next_state, now, issue_id])
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
 
-                if next_state == "resolved" {
-                    if let Some(eid) = target_eid {
-                        let _ = ctx.tx.execute("UPDATE entities SET status = 'valid', updated_at = ?1 WHERE id = ?2 AND status = 'suspended'", params![now, eid]);
+                if let Some(eid) = target_eid {
+                    let blocking = has_open_blocking_issues(&ctx.tx,&eid,None)?;
+                    let target: Option<(String,Option<String>)> = ctx.tx.query_row(
+                        "SELECT e.kind,cr.payload_json FROM entities e LEFT JOIN content_revisions cr ON cr.id=e.current_revision_id
+                         WHERE e.id=?1 AND e.deleted_at IS NULL", [&eid], |r|Ok((r.get(0)?,r.get(1)?))).optional()
+                        .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
+                    let valid = target.is_some_and(|(kind,payload)| {
+                        let legacy_chapter = kind == "chapter" && issue_kind == "lesson"
+                            && matches!(action,"resolve"|"dismiss")
+                            && matches!(issue_reason.as_str(),"incorrect"|"bad-answer"|"knowledge_wrong"|"answer_wrong");
+                        let valid_ku = kind == "ku" && payload.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok())
+                            .and_then(|v|v.get("statement").and_then(Value::as_str).map(|s|!s.trim().is_empty())).unwrap_or(false);
+                        legacy_chapter || valid_ku || payload.and_then(|s|serde_json::from_str::<TemplatePayload>(&s).ok())
+                            .is_some_and(|p|validate_template_payload(&p).valid)
+                    });
+                    let caused_by_issue: bool = ctx.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM review_issues WHERE target_entity_id=?1
+                         AND reason_code IN ('incorrect','bad-answer','knowledge_wrong','answer_wrong'))", [&eid], |r|r.get(0))
+                        .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
+                    if blocking {
+                        ctx.tx.execute("UPDATE entities SET status='suspended',updated_at=?1 WHERE id=?2 AND status='valid'",params![now,&eid])
+                            .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+                    } else if valid && caused_by_issue {
+                        ctx.tx.execute("UPDATE entities SET status='valid',updated_at=?1 WHERE id=?2 AND status='suspended' AND deleted_at IS NULL
+                         AND NOT EXISTS(SELECT 1 FROM content_dependencies d JOIN entities owner ON owner.current_revision_id=d.owner_revision_id
+                           JOIN entities target ON target.id=d.target_entity_id WHERE owner.id=?2 AND (target.deleted_at IS NOT NULL OR target.status!='valid'))",params![now,&eid])
+                            .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
                     }
+                    ctx.emit_event("knowledge.changed",json!({"topic_ids":[&topic_id],"entity_ids":[&eid]}));
+                    ctx.emit_event("learning.schedule_changed",json!({"topic_ids":[&topic_id],"card_ids":[&eid]}));
                 }
                 ctx.emit_event("review_issues.changed", json!({ "topic_id": topic_id, "issue_id": issue_id, "state": next_state }));
                 Ok(true)
@@ -1057,6 +1577,12 @@ impl LibraryService {
         self.boot.require_ready_for_mutation()?;
         validate_template_payload(payload).into_domain_error()?;
         let kind = payload.expected_entity_kind().as_str().to_string();
+        if !matches!(kind.as_str(), "slide" | "flashcard" | "question" | "game_content") {
+            return Err(DomainError::invalid_input(
+                "payload",
+                "Chỉ hỗ trợ tạo mới Slide, Flashcard, Q&A hoặc Mini Game qua lệnh này.",
+            ));
+        }
         let clean_title = if title.trim().is_empty() {
             "Mục mới".to_string()
         } else {
@@ -1069,10 +1595,56 @@ impl LibraryService {
             "create_practice_entity",
             &json!({ "topic_id": topic_id, "parent_id": parent_id, "kind": &kind, "title": &clean_title, "payload": payload }),
             |ctx| {
+                let topic_exists: bool = ctx
+                    .tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM topics WHERE id = ?1 AND deleted_at IS NULL)",
+                        [topic_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    == 1;
+                if !topic_exists {
+                    return Err(DomainError::not_found("TOPIC_NOT_FOUND", "Không tìm thấy chủ đề."));
+                }
                 let target_parent: Option<String> = if let Some(pid) = parent_id {
+                    let parent_kind: Option<String> = ctx
+                        .tx
+                        .query_row(
+                            "SELECT kind FROM entities WHERE id = ?1 AND topic_id = ?2 AND deleted_at IS NULL",
+                            params![pid, topic_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let Some(pkind) = parent_kind else {
+                        return Err(DomainError::not_found("CONTENT_NOT_FOUND", "Chương hoặc bài học đích không tồn tại trong chủ đề."));
+                    };
+                    if kind == "slide" && pkind != "lesson" {
+                        return Err(DomainError::invalid_input("parent_id", "Slide mới phải thuộc một bài học hợp lệ."));
+                    }
+                    if kind != "slide" && pkind != "chapter" && pkind != "lesson" {
+                        return Err(DomainError::invalid_input("parent_id", "Mục luyện tập phải thuộc một chương hoặc bài học hợp lệ."));
+                    }
                     Some(pid.to_string())
+                } else if kind == "slide" {
+                    let first_lesson: Option<String> = ctx
+                        .tx
+                        .query_row(
+                            "SELECT id FROM entities WHERE topic_id = ?1 AND kind = 'lesson' AND deleted_at IS NULL ORDER BY sort_order ASC LIMIT 1",
+                            [topic_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    if first_lesson.is_none() {
+                        return Err(DomainError::not_found("CONTENT_NOT_FOUND", "Chủ đề chưa có bài học để thêm slide."));
+                    }
+                    first_lesson
                 } else {
-                    ctx.tx
+                    let first_chapter: Option<String> = ctx
+                        .tx
                         .query_row(
                             "SELECT id FROM entities WHERE topic_id = ?1 AND kind = 'chapter' AND deleted_at IS NULL ORDER BY sort_order ASC LIMIT 1",
                             [topic_id],
@@ -1080,7 +1652,14 @@ impl LibraryService {
                         )
                         .optional()
                         .ok()
-                        .flatten()
+                        .flatten();
+                    if first_chapter.is_none() {
+                        let _ = ctx.tx.execute(
+                            "UPDATE topics SET kind = ?1 WHERE id = ?2 AND kind = 'structured'",
+                            params![TopicKind::StandalonePractice.as_str(), topic_id],
+                        );
+                    }
+                    first_chapter
                 };
                 let max_ord: i64 = ctx
                     .tx
@@ -1107,15 +1686,18 @@ impl LibraryService {
                         params![&rev_id, &eid, &clean_title, &p_json, &s_hash, now],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                ctx.tx
-                    .execute(
-                        "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
-                         VALUES (?1, ?2, 'practice', ?3, ?4, ?5, '')",
-                        params![&eid, topic_id, &clean_title, normalize_search_key(&clean_title), payload.template_id()],
-                    )
-                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                // Adding a new slide to a completed lesson invalidates RULE-SEEN progress (M-22)
+                if kind == "slide" {
+                    if let Some(ref lesson_id) = target_parent {
+                        let _ = ctx.tx.execute("DELETE FROM lesson_progress WHERE lesson_id = ?1", [lesson_id]);
+                    }
+                }
+                // Validate and record linked_item dependency for G-T03 (question_ref) / G-T04 (cloze_ref) (H-11)
+                sync_linked_item_dependencies(&ctx.tx, topic_id, &eid, &rev_id, payload)?;
+                upsert_entity_search_fts(&ctx.tx, topic_id, &eid, &kind, &clean_title, payload.template_id())?;
                 ctx.emit_event("knowledge.changed", json!({ "topic_ids": [topic_id], "entity_ids": [&eid], "subtype": "entity_created" }));
                 Ok(EntityNodeProjection {
+                practice_eligible: None,
                     id: eid,
                     parent_id: target_parent,
                     kind: kind.clone(),
@@ -1138,30 +1720,76 @@ impl LibraryService {
         generation: Option<&str>,
         source_version_id: &str,
     ) -> Result<String, DomainError> {
-        let (_, (filename, sha_opt)) = self.boot.db.with_read(generation, |conn, _| {
+        let (_, ((filename, format, sha_opt), pinned)) = self.boot.db.with_read(generation, |conn, _| {
             conn.query_row(
-                "SELECT filename, blob_sha256 FROM document_versions WHERE id = ?1",
+                "SELECT filename, format, blob_sha256 FROM document_versions WHERE id = ?1",
                 [source_version_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
             )
             .optional()
             .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
             .ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Không tìm thấy tài liệu nguồn."))
+                .and_then(|row| { let pinned = pin_source_for_read(&self.boot,row.2.as_deref())?; Ok((row,pinned)) })
         })?;
         let sha = sha_opt.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Bản lưu nguồn không còn tồn tại."))?;
-        let blob_path = self.boot.blobs.read().unwrap().resolve_blob_path(&sha)?;
-        let safe_name: String = Path::new(&filename)
-            .file_name()
+        let pinned = pinned.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND","Bản lưu nguồn không còn tồn tại."))?;
+        let blob_path = pinned.path();
+        #[cfg(test)] tests::source_io_checkpoint();
+        let expected_ext = match format.as_str() {
+            "pdf" => "pdf",
+            "docx" => "docx",
+            "markdown" => "md",
+            "json" => "json",
+            _ => "txt",
+        };
+        let raw_stem = Path::new(&filename)
+            .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("source_document")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("source_document");
+        let safe_stem: String = raw_stem
             .chars()
-            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+            .map(|c| if c == '/' || c == '\\' || c == '\0' || c == ':' { '_' } else { c })
             .collect();
+        let safe_name = format!("{safe_stem}.{expected_ext}");
         let ext_dir = self.boot.cache_dir.join("open_external");
         fs::create_dir_all(&ext_dir).map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), true))?;
         let dst = ext_dir.join(format!("{}-{}", &sha[..8], safe_name));
         fs::copy(&blob_path, &dst).map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), true))?;
         Ok(dst.to_string_lossy().to_string())
+    }
+
+    /// Copy the original source blob to a user-chosen destination path (POP-07-source export-orig).
+    pub fn export_original_source(
+        &self,
+        generation: Option<&str>,
+        source_version_id: &str,
+        dest_path: &Path,
+    ) -> Result<bool, DomainError> {
+        self.boot.ensure_outside_app_dirs(
+            dest_path,
+            "Không thể xuất tệp nguồn vào bên trong thư mục dữ liệu ứng dụng.",
+        )?;
+        let (_, (sha_opt, pinned)) = self.boot.db.with_read(generation, |conn, _| {
+            conn.query_row(
+                "SELECT blob_sha256 FROM document_versions WHERE id = ?1",
+                [source_version_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+            .ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Không tìm thấy tài liệu nguồn."))
+                .and_then(|row| { let pinned = pin_source_for_read(&self.boot,row.as_deref())?; Ok((row,pinned)) })
+        })?;
+        let _sha = sha_opt.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Bản lưu nguồn không còn tồn tại."))?;
+        let pinned = pinned.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND","Bản lưu nguồn không còn tồn tại."))?;
+        let blob_path = pinned.path();
+        #[cfg(test)] tests::source_io_checkpoint();
+        if let Some(parent) = dest_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::copy(&blob_path, dest_path).map_err(|e| DomainError::new("EXPORT_FAILED", e.to_string(), true))?;
+        Ok(true)
     }
 
     /// Global / Library FTS5 search with Vietnamese accent folding (`đ→d`) and literal quoting.
@@ -1176,13 +1804,21 @@ impl LibraryService {
         if norm.is_empty() {
             return Ok(Vec::new());
         }
-        // Escape FTS5 syntax operators safely by quoting each whitespace token as a literal prefix
-        let fts_expr: String = norm
+        // Escape FTS5 syntax operators safely: strip quotes and control chars (including NUL) and drop empty tokens (M-28)
+        let tokens: Vec<String> = norm
             .split_whitespace()
+            .map(|t| {
+                t.chars()
+                    .filter(|c| *c != '"' && !c.is_control())
+                    .collect::<String>()
+            })
             .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" ");
+            .map(|t| format!("\"{t}\"*"))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_expr = tokens.join(" ");
 
         let cap = limit.clamp(1, 50) as i64;
         let (_, hits) = self.boot.db.with_read(generation, |conn, _| {
@@ -1220,8 +1856,9 @@ impl LibraryService {
         source_version_id: &str,
         page: u32,
         scale_percent: f64,
+        password: Option<&str>,
     ) -> Result<SourcePageRender, DomainError> {
-        let (_, (filename, format, blob_sha_opt, page_count, is_missing)) =
+        let (_, ((filename, format, blob_sha_opt, page_count, is_missing), pinned)) =
             self.boot.db.with_read(generation, |conn, _| {
                 conn.query_row(
                     "SELECT filename, format, blob_sha256, COALESCE(page_count, 1), is_missing
@@ -1240,9 +1877,23 @@ impl LibraryService {
                 .optional()
                 .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                 .ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Không tìm thấy tài liệu nguồn."))
+                .and_then(|row| { let pinned = pin_source_for_read(&self.boot,row.2.as_deref())?; Ok((row,pinned)) })
             })?;
 
-        let Some(sha) = blob_sha_opt else {
+        if is_missing {
+            return Ok(SourcePageRender {
+                source_version_id: source_version_id.to_string(),
+                filename,
+                format,
+                page: page.max(1),
+                total_pages: page_count.max(1) as u32,
+                is_missing: true,
+                image_data_url: None,
+                text_content: None,
+            });
+        }
+
+        let Some(_sha) = blob_sha_opt else {
             return Ok(SourcePageRender {
                 source_version_id: source_version_id.to_string(),
                 filename,
@@ -1255,25 +1906,23 @@ impl LibraryService {
             });
         };
 
-        let blob_path = match self.boot.blobs.read().unwrap().resolve_blob_path(&sha) {
-            Ok(p) => p,
-            Err(_) => {
-                return Ok(SourcePageRender {
-                    source_version_id: source_version_id.to_string(),
-                    filename,
-                    format,
-                    page: page.max(1),
-                    total_pages: page_count.max(1) as u32,
-                    is_missing: true,
-                    image_data_url: None,
-                    text_content: None,
-                });
-            }
+        let Some(pinned) = pinned else {
+            return Ok(SourcePageRender {
+                source_version_id:source_version_id.to_string(),filename,format,page:page.max(1),
+                total_pages:page_count.max(1) as u32,is_missing:true,image_data_url:None,text_content:None,
+            });
         };
+        let blob_path = pinned.path();
 
+        #[cfg(test)] tests::source_io_checkpoint();
         if format == "pdf" && !is_missing {
             let safe_page = page.clamp(1, page_count.max(1) as u32);
-            let png = render_pdf_page_png(&blob_path, None, safe_page, scale_percent)?;
+            let safe_scale = if scale_percent.is_finite() && scale_percent > 0.0 {
+                scale_percent.clamp(25.0, 400.0)
+            } else {
+                100.0
+            };
+            let png = render_pdf_page_png(&blob_path, password, safe_page, safe_scale)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
             Ok(SourcePageRender {
                 source_version_id: source_version_id.to_string(),
@@ -1285,15 +1934,53 @@ impl LibraryService {
                 image_data_url: Some(format!("data:image/png;base64,{b64}")),
                 text_content: None,
             })
-        } else {
-            let text_body = fs::read_to_string(&blob_path).unwrap_or_default();
+        } else if format == "docx" && !is_missing {
+            let extracted = docx::extract_docx(&blob_path, &filename)
+                .map_err(|e| DomainError::new("SOURCE_RENDER_FAILED", e.message_key, false))?;
+            let mut parts = Vec::new();
+            for block in extracted.blocks {
+                if block.table_columns.is_empty() && block.table_rows.is_empty() && !block.raw_text.trim().is_empty() {
+                    parts.push(block.raw_text);
+                }
+                if !block.table_columns.is_empty() {
+                    parts.push(block.table_columns.join(" | "));
+                }
+                for row in block.table_rows {
+                    parts.push(row.join(" | "));
+                }
+            }
             Ok(SourcePageRender {
                 source_version_id: source_version_id.to_string(),
                 filename,
                 format,
                 page: 1,
                 total_pages: 1,
-                is_missing,
+                is_missing: false,
+                image_data_url: None,
+                text_content: Some(parts.join("\n\n")),
+            })
+        } else {
+            let text_body = if format == "text" {
+                crate::infra::extractors::text::read_text_for_view(&blob_path)
+                    .map_err(|e| DomainError::new("SOURCE_RENDER_FAILED", e.message_key, e.retryable))?
+            } else {
+                const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
+                let file = fs::File::open(&blob_path).map_err(|e| DomainError::new("SOURCE_RENDER_FAILED", e.to_string(), true))?;
+                let mut raw_bytes = Vec::new();
+                file.take(MAX_VIEW_BYTES + 1).read_to_end(&mut raw_bytes)
+                    .map_err(|e| DomainError::new("SOURCE_RENDER_FAILED", e.to_string(), true))?;
+                if raw_bytes.len() as u64 > MAX_VIEW_BYTES {
+                    return Err(DomainError::new("SOURCE_RENDER_FAILED", "Tệp văn bản vượt quá giới hạn 64 MiB.", false));
+                }
+                String::from_utf8_lossy(&raw_bytes).into_owned()
+            };
+            Ok(SourcePageRender {
+                source_version_id: source_version_id.to_string(),
+                filename,
+                format,
+                page: 1,
+                total_pages: 1,
+                is_missing: false,
                 image_data_url: None,
                 text_content: Some(text_body),
             })
@@ -1307,39 +1994,146 @@ impl LibraryService {
         topic_ids: &[Id],
         dest_path: &Path,
     ) -> Result<usize, DomainError> {
+        self.boot.ensure_outside_app_dirs(
+            dest_path,
+            "Không thể xuất tệp kiến thức vào bên trong thư mục dữ liệu ứng dụng.",
+        )?;
         let (_, pkg) = self.boot.db.with_read(generation, |conn, _| {
             let mut pkg_topics = Vec::new();
             for tid in topic_ids {
                 let proj = load_topic_projection(conn, tid)?;
-                let sources = proj
-                    .sources
-                    .iter()
-                    .map(|s| PackageSourceMeta {
+                let mut sources: Vec<PackageSourceMeta> = Vec::new();
+                let mut seen_source_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for s in &proj.sources {
+                    let meta_row: Option<(Option<String>, Option<i64>, i64, String)> = conn
+                        .query_row(
+                            "SELECT blob_sha256, page_count, is_missing, metadata_json FROM document_versions WHERE id = ?1",
+                            [&s.id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()
+                        .map_err(|err| DomainError::new("READ_FAILED", err.to_string(), true))?;
+                    let (sha256, page_count, is_missing, metadata_json) =
+                        meta_row.unwrap_or((None, None, if s.is_missing { 1 } else { 0 }, "{}".into()));
+                    seen_source_ids.insert(s.id.clone());
+                    sources.push(PackageSourceMeta {
                         id: s.id.clone(),
                         filename: s.filename.clone(),
                         format: s.format.clone(),
-                        sha256: conn
-                            .query_row("SELECT blob_sha256 FROM document_versions WHERE id = ?1", [&s.id], |r| r.get(0))
-                            .ok()
-                            .flatten(),
+                        sha256,
                         byte_length: s.byte_length.max(0) as u64,
-                    })
-                    .collect();
+                        page_count,
+                        is_missing: is_missing != 0,
+                        metadata_json,
+                        linked_in_library: true,
+                    });
+                }
 
-                let entities = proj
-                    .entities
-                    .iter()
-                    .map(|e| PackageNode {
+                let mut source_refs: Vec<PackageSourceRef> = Vec::new();
+                let mut seen_ref_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut entities = Vec::with_capacity(proj.entities.len());
+                for e in &proj.entities {
+                    let mut dependency_ids: Vec<Id> = Vec::new();
+                    let mut source_version_ids: Vec<Id> = Vec::new();
+                    let mut source_ref_ids: Vec<Id> = Vec::new();
+                    if let Some(rev_id) = &e.current_revision_id {
+                        let mut dep_stmt = conn
+                            .prepare(
+                                "SELECT DISTINCT target_entity_id FROM content_dependencies
+                                 WHERE owner_revision_id = ?1",
+                            )
+                            .map_err(|err| DomainError::new("READ_FAILED", err.to_string(), true))?;
+                        dependency_ids = dep_stmt
+                            .query_map([rev_id], |r| r.get(0))
+                            .map_err(|err| DomainError::new("READ_FAILED", err.to_string(), true))?
+                            .filter_map(Result::ok)
+                            .collect();
+                        drop(dep_stmt);
+
+                        let ref_ids_json: String = conn
+                            .query_row(
+                                "SELECT source_ref_ids_json FROM content_revisions WHERE id = ?1",
+                                [rev_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or_else(|_| "[]".into());
+                        let ref_ids: Vec<String> = serde_json::from_str(&ref_ids_json).unwrap_or_default();
+                        for ref_id in ref_ids {
+                            let ref_row: Option<(String, String, Option<String>, String, Option<String>)> = conn
+                                .query_row(
+                                    "SELECT source_version_id, locator_json, quote, availability, reason
+                                     FROM source_references WHERE id = ?1",
+                                    [&ref_id],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                                )
+                                .optional()
+                                .map_err(|err| DomainError::new("READ_FAILED", err.to_string(), true))?;
+                            if let Some((sv, locator_json, quote, availability, reason)) = ref_row {
+                                source_ref_ids.push(ref_id.clone());
+                                if !source_version_ids.contains(&sv) {
+                                    source_version_ids.push(sv.clone());
+                                }
+                                if seen_ref_ids.insert(ref_id.clone()) {
+                                    source_refs.push(PackageSourceRef {
+                                        id: ref_id,
+                                        source_version_id: sv.clone(),
+                                        locator_json,
+                                        quote,
+                                        availability,
+                                        reason,
+                                    });
+                                }
+                                if !seen_source_ids.contains(&sv) {
+                                    if let Some(dv) = conn
+                                        .query_row(
+                                            "SELECT filename, format, blob_sha256, byte_length, page_count, is_missing, metadata_json
+                                             FROM document_versions WHERE id = ?1",
+                                            [&sv],
+                                            |r| {
+                                                Ok((
+                                                    r.get::<_, String>(0)?,
+                                                    r.get::<_, String>(1)?,
+                                                    r.get::<_, Option<String>>(2)?,
+                                                    r.get::<_, i64>(3)?,
+                                                    r.get::<_, Option<i64>>(4)?,
+                                                    r.get::<_, i64>(5)?,
+                                                    r.get::<_, String>(6)?,
+                                                ))
+                                            },
+                                        )
+                                        .optional()
+                                        .map_err(|err| DomainError::new("READ_FAILED", err.to_string(), true))?
+                                    {
+                                        seen_source_ids.insert(sv.clone());
+                                        sources.push(PackageSourceMeta {
+                                            id: sv,
+                                            filename: dv.0,
+                                            format: dv.1,
+                                            sha256: dv.2,
+                                            byte_length: dv.3.max(0) as u64,
+                                            page_count: dv.4,
+                                            is_missing: dv.5 != 0,
+                                            metadata_json: dv.6,
+                                            linked_in_library: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    entities.push(PackageNode {
                         id: e.id.clone(),
                         parent_id: e.parent_id.clone(),
                         kind: e.kind.clone(),
                         sort_order: e.sort_order,
-                        title: e.title.clone(),
+                        title: if e.kind == "ku" { e.payload.get("statement").and_then(Value::as_str).unwrap_or("").to_string() } else { e.title.clone() },
+                        status: e.status.clone(),
                         payload: serde_json::from_value::<TemplatePayload>(e.payload.clone()).ok(),
-                        dependency_ids: Vec::new(),
-                        source_version_ids: Vec::new(),
-                    })
-                    .collect();
+                        dependency_ids,
+                        source_version_ids,
+                        source_ref_ids,
+                    });
+                }
 
                 pkg_topics.push(PackageTopic {
                     id: proj.id,
@@ -1348,6 +2142,7 @@ impl LibraryService {
                     folder_name: Some(proj.folder_name),
                     kind: TopicKind::from_str(&proj.kind).unwrap_or(TopicKind::Structured),
                     sources,
+                    source_refs,
                     entities,
                 });
             }
@@ -1368,6 +2163,133 @@ impl LibraryService {
             .map_err(|e| DomainError::new("EXPORT_FAILED", e.to_string(), true))?;
         Ok(pkg.topics.len())
     }
+}
+
+pub(crate) fn redact_locked_topic_practice(
+    conn: &rusqlite::Connection,
+    proj: &mut TopicProjection,
+) -> Result<(), DomainError> {
+    let mut gate_cache = crate::app_services::learning_service::GateEvalCache::default();
+    redact_locked_topic_practice_cached(conn, proj, &mut gate_cache)
+}
+
+fn redact_locked_topic_practice_cached(
+    conn: &rusqlite::Connection,
+    proj: &mut TopicProjection,
+    gate_cache: &mut crate::app_services::learning_service::GateEvalCache,
+) -> Result<(), DomainError> {
+    project_topic_practice_cached(conn, proj, gate_cache, true)
+}
+
+fn project_topic_practice_cached(
+    conn: &rusqlite::Connection,
+    proj: &mut TopicProjection,
+    gate_cache: &mut crate::app_services::learning_service::GateEvalCache,
+    redact_answers: bool,
+) -> Result<(), DomainError> {
+    for ent in &mut proj.entities {
+        if matches!(ent.kind.as_str(), "flashcard" | "question" | "game_content") {
+            let eligible = matches!(
+                crate::app_services::learning_service::evaluate_entity_gate_cached(
+                    conn,
+                    &ent.id,
+                    gate_cache,
+                )?,
+                crate::domain::gate::GateDecision::Eligible
+            );
+            ent.practice_eligible = Some(eligible);
+            if redact_answers && !eligible {
+                if let Some(obj) = ent.payload.as_object_mut() {
+                    for key in [
+                        "answer",
+                        "definition",
+                        "mapping",
+                        "ordered_steps",
+                        "pairs",
+                        "correct_id",
+                        "correct",
+                        "reference_answer",
+                        "criteria",
+                        "explanation",
+                        "distinction",
+                        "example",
+                    ] {
+                        obj.remove(key);
+                    }
+                    if let Some(Value::Array(blanks)) = obj.get_mut("blanks") {
+                        for b in blanks {
+                            if let Some(m) = b.as_object_mut() {
+                                m.remove("answer");
+                                m.remove("accepted_answers");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pin_source_for_read(boot: &AppBootstrap, sha: Option<&str>) -> Result<Option<crate::infra::blob_store::PinnedSourceBlob>,DomainError> {
+    let Some(sha) = sha else { return Ok(None); };
+    boot.blobs.read().map_err(|_|DomainError::new("INTERNAL_LOCK_ERROR","blob store lock poisoned",true))?.pin_source(sha)
+}
+
+fn upsert_entity_search_fts(
+    tx: &rusqlite::Transaction<'_>, topic_id: &str, entity_id: &str,
+    kind: &str, title: &str, subtitle: &str,
+) -> Result<(), DomainError> {
+    let group_kind = match kind {
+        "lesson" => "lesson",
+        "flashcard" | "question" | "game_content" => "practice",
+        _ => return Ok(()),
+    };
+    let (payload, parent): (String, Option<String>) = tx.query_row(
+        "SELECT cr.payload_json, parent.title FROM entities e
+         JOIN content_revisions cr ON cr.id=e.current_revision_id
+         LEFT JOIN entities p ON p.id=e.parent_id
+         LEFT JOIN content_revisions parent ON parent.id=p.current_revision_id WHERE e.id=?1",
+        [entity_id], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).map_err(|e| DomainError::new("READ_FAILED",e.to_string(),true))?;
+    let payload = serde_json::from_str::<TemplatePayload>(&payload).ok();
+    let safe_title = crate::infra::db::cloze_index_title(title,payload.as_ref(),parent.as_deref());
+    tx.execute("DELETE FROM search_fts WHERE entity_id = ?1", [entity_id])
+        .map_err(|e| DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+    tx.execute(
+        "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '')",
+        params![entity_id,topic_id,group_kind,safe_title.as_ref(),normalize_search_key(&safe_title),subtitle],
+    ).map_err(|e| DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+    Ok(())
+}
+
+fn remap_payload_entity_refs(raw: &str, id_map: &HashMap<String, String>) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    fn walk(value: &mut Value, id_map: &HashMap<String, String>) {
+        match value {
+            Value::String(s) => {
+                if let Some(mapped) = id_map.get(s) {
+                    *s = mapped.clone();
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, id_map);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values_mut() {
+                    walk(item, id_map);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&mut value, id_map);
+    serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
 }
 
 fn unique_topic_title_in_folder(
@@ -1454,17 +2376,35 @@ pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicP
         .prepare(
             "SELECT e.id, e.parent_id, e.kind, e.template_id, e.sort_order, e.current_revision_id, e.status,
                     COALESCE(cr.title, ''), COALESCE(cr.payload_json, '{}'),
-                    EXISTS(SELECT 1 FROM lesson_progress lp WHERE lp.lesson_id = e.id AND lp.completed_revision_id = e.current_revision_id)
+                    CASE
+                      WHEN e.kind = 'summary' THEN EXISTS(
+                        SELECT 1 FROM chapter_progress cp
+                        WHERE cp.chapter_id = e.parent_id
+                          AND cp.summary_completed_at IS NOT NULL
+                          AND (cp.summary_revision_id = e.current_revision_id OR cp.summary_revision_id IS NULL)
+                      )
+                      WHEN e.kind = 'slide' THEN EXISTS(
+                        SELECT 1 FROM lesson_progress lp
+                        JOIN entities parent_les ON parent_les.id = e.parent_id
+                        WHERE lp.lesson_id = parent_les.id
+                          AND lp.completed_revision_id = parent_les.current_revision_id
+                      )
+                      ELSE EXISTS(
+                        SELECT 1 FROM lesson_progress lp
+                        WHERE lp.lesson_id = e.id AND lp.completed_revision_id = e.current_revision_id
+                      )
+                    END
              FROM entities e
              LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
              WHERE e.topic_id = ?1 AND e.deleted_at IS NULL
              ORDER BY e.sort_order ASC, e.id ASC",
         )
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-    let entities: Vec<EntityNodeProjection> = e_stmt
+    let mut entities: Vec<EntityNodeProjection> = e_stmt
         .query_map([topic_id], |r| {
             let p_str: String = r.get(8)?;
             Ok(EntityNodeProjection {
+                practice_eligible: None,
                 id: r.get(0)?,
                 parent_id: r.get(1)?,
                 kind: r.get(2)?,
@@ -1481,6 +2421,14 @@ pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicP
         .filter_map(Result::ok)
         .collect();
 
+    for entity in &mut entities {
+        if entity.kind == "summary" {
+            entity.completed = match entity.parent_id.as_deref() {
+                Some(chapter) => crate::app_services::learning_service::summary_is_completed(conn, chapter)?,
+                None => false,
+            };
+        }
+    }
     let mut i_stmt = conn
         .prepare(
             "SELECT id, topic_id, target_entity_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label
@@ -1551,6 +2499,98 @@ pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicP
     })
 }
 
+pub(crate) fn sync_linked_item_dependencies(
+    tx: &rusqlite::Connection,
+    topic_id: &str,
+    entity_id: &str,
+    rev_id: &str,
+    payload: &TemplatePayload,
+) -> Result<(), DomainError> {
+    sync_linked_item_dependencies_with_policy(tx,topic_id,entity_id,rev_id,payload,
+        crate::app_services::learning_service::CompletionReferencePolicy::Playable)
+}
+
+pub(crate) fn sync_linked_item_dependencies_with_policy(
+    tx: &rusqlite::Connection,
+    topic_id: &str,
+    entity_id: &str,
+    rev_id: &str,
+    payload: &TemplatePayload,
+    policy: crate::app_services::learning_service::CompletionReferencePolicy,
+) -> Result<(), DomainError> {
+    let linked = match payload {
+        TemplatePayload::GT03 { question_ref: Some(r), .. } if !r.trim().is_empty() => Some((r.trim(), "question_ref")),
+        TemplatePayload::GT04 { cloze_ref: Some(r), .. } if !r.trim().is_empty() => Some((r.trim(), "cloze_ref")),
+        _ => None,
+    };
+    let Some((target_id, ref_field)) = linked else {
+        return Ok(());
+    };
+    if target_id == entity_id {
+        return Err(DomainError::invalid_input(ref_field, "Mục không thể tự tham chiếu chính nó."));
+    }
+    let target_row: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT current_revision_id, template_id
+             FROM entities
+             WHERE id = ?1 AND topic_id = ?2 AND deleted_at IS NULL",
+            params![target_id, topic_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+    let Some((Some(target_rev), Some(target_tpl))) = target_row else {
+        return Err(DomainError::not_found(
+            "CONTENT_NOT_FOUND",
+            "Mục được tham chiếu không tồn tại trong cùng chủ đề.",
+        ));
+    };
+    let valid_target = match ref_field {
+        "question_ref" => target_tpl == "Q-T01",
+        "cloze_ref" => target_tpl == "Q-T04" || target_tpl == "G-T04",
+        _ => false,
+    };
+    if !valid_target {
+        return Err(DomainError::invalid_input(
+            ref_field,
+            "Loại nội dung được tham chiếu không khớp với mẫu Mini Game.",
+        ));
+    }
+    if matches!(payload,TemplatePayload::GT04 {..}) {
+        crate::app_services::learning_service::resolve_gt04_db_with_policy(tx,payload,topic_id,policy)?;
+    }
+    let mut edges: Vec<(String, String)> = {
+        let mut st = tx
+            .prepare(
+                "SELECT e.id, cd.target_entity_id
+                 FROM entities e
+                 JOIN content_dependencies cd ON cd.owner_revision_id = e.current_revision_id
+                 WHERE e.topic_id = ?1 AND e.deleted_at IS NULL AND e.id != ?2",
+            )
+            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+        let rows = st
+            .query_map(params![topic_id, entity_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+        rows
+    };
+    edges.push((entity_id.to_string(), target_id.to_string()));
+    if crate::domain::validator::has_dependency_cycle(&edges) {
+        return Err(DomainError::invalid_input(
+            ref_field,
+            "Tham chiếu tạo thành vòng lặp phụ thuộc.",
+        ));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO content_dependencies (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+         VALUES (?1, ?2, ?3, 'linked_item')",
+        params![rev_id, target_id, &target_rev],
+    )
+    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+    Ok(())
+}
+
 fn summarize_payload_preview(v: &Value) -> Option<String> {
     let mut parts = Vec::new();
     for key in ["title", "definition", "explanation", "question", "statement", "text", "situation"] {
@@ -1573,6 +2613,32 @@ mod tests {
     use super::*;
     use crate::app_services::import_service::{ImportService, StartImportPayload};
     use tempfile::tempdir;
+
+    thread_local! { static SOURCE_IO_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
+    pub(super) fn source_io_checkpoint() {
+        let hook = SOURCE_IO_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook { hook(); }
+    }
+    #[test]
+    fn wave6_source_read_pin_survives_topic_deletion_and_gc() {
+        for operation in 0..3 {
+            let d=tempdir().unwrap();let boot=Arc::new(AppBootstrap::start(&d.path().join("data"),&d.path().join("cache")).unwrap());
+            let source=d.path().join("source.md");fs::write(&source,"# Chapter\n## Lesson\nPinned source body.\n").unwrap();
+            let import=ImportService::new(boot.clone());let handles=import.register_native_paths(&[source]);let(batch,_)=import.start_import("w6-pin-import",None,&StartImportPayload{handle_ids:vec![handles[0].handle_id.clone()],target_mode:"separate".into(),target_folder_id:None,target_topic_id:None,group_title:None}).unwrap();let job=import.process_job(&batch.job_ids[0]).unwrap().0;let topic=job.published_topic_ids[0].clone();
+            let lib=LibraryService::new(boot.clone());let sid=lib.get_topic_detail(None,&topic).unwrap().sources[0].id.clone();let sha:String=boot.db.lock_writer().unwrap().query_row("SELECT blob_sha256 FROM document_versions WHERE id=?1",[&sid],|r|r.get(0)).unwrap();
+            let delete_lib=LibraryService::new(boot.clone());let hook_boot=boot.clone();let hook_sha=sha.clone();
+            SOURCE_IO_HOOK.with(|slot|*slot.borrow_mut()=Some(Box::new(move||{
+                let impact=delete_lib.get_delete_topics_impact(None,&[topic.clone()]).unwrap();delete_lib.delete_topics("w6-pin-delete",None,&[topic],Some(&impact.token)).unwrap();
+                assert!(hook_boot.blobs.read().unwrap().resolve_blob_path(&hook_sha).is_ok(),"source collected while IO is pending");
+            })));
+            match operation {
+                0=>assert!(lib.render_source_page(None,&sid,1,100.0,None).unwrap().text_content.unwrap().contains("Pinned source body")),
+                1=>{let copied=lib.prepare_external_source_file(None,&sid).unwrap();assert!(fs::read_to_string(copied).unwrap().contains("Pinned source body"));},
+                _=>{let target=d.path().join("export.md");assert!(lib.export_original_source(None,&sid,&target).unwrap());assert!(fs::read_to_string(target).unwrap().contains("Pinned source body"));}
+            }
+            boot.db.gc_pending_source_blobs(&boot.blobs).unwrap();assert!(boot.blobs.read().unwrap().resolve_blob_path(&sha).is_err());
+        }
+    }
 
     #[test]
     fn library_crud_duplicate_export_and_fts5_no_answer_leak() {
@@ -1660,6 +2726,15 @@ mod tests {
         assert_eq!(created_fc.kind, "flashcard");
         assert_eq!(created_fc.template_id.as_deref(), Some("F-T01"));
 
+        let draft_payload = TemplatePayload::FT01 {
+            question: "Bản nháp?".into(),
+            answer: "Nội dung nháp.".into(),
+            explanation: None,
+        };
+        lib.save_content_draft("rdraft", Some(&gen), &created_fc.id, &draft_payload).unwrap();
+        let loaded_draft = lib.load_content_draft(Some(&gen), &created_fc.id).unwrap();
+        assert_eq!(loaded_draft, Some(draft_payload));
+
         // Reprocess creates linked proposal with target_entity_id + preview strings
         let (prop_ids, _) = imp.reprocess_document("rrep", Some(&gen), &tid, None).unwrap();
         assert!(!prop_ids.is_empty());
@@ -1673,5 +2748,97 @@ mod tests {
         assert!(applied);
         let detail_after = lib.get_topic_detail(Some(&gen), &tid).unwrap();
         assert!(detail_after.issues.iter().all(|i| i.id != prop.id));
+
+        // create_practice_entity rejects unknown topic_id
+        assert!(lib
+            .create_practice_entity(
+                "rbadtop",
+                Some(&gen),
+                "non-existent-topic",
+                None,
+                "Test",
+                &TemplatePayload::FT01 {
+                    question: "Q?".into(),
+                    answer: "A.".into(),
+                    explanation: None,
+                },
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn fts5_syncs_on_duplicate_and_detach_source() {
+        let dir = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+        let imp = ImportService::new(boot.clone());
+        let lib = LibraryService::new(boot.clone());
+
+        let md = dir.path().join("QuantumUniqueSrc.md");
+        std::fs::write(&md, "# Chương 1\n## Bài lượng tử\nQubit là đơn vị thông tin lượng tử.\n").unwrap();
+        let handles = imp.register_native_paths(&[md]);
+        let gen = boot.db.current_meta().unwrap().generation_id;
+        let (st, _) = imp.start_import("rfts1", Some(&gen), &StartImportPayload {
+            handle_ids: vec![handles[0].handle_id.clone()],
+            target_mode: "separate".into(),
+            target_folder_id: None,
+            target_topic_id: None,
+            group_title: None,
+        }).unwrap();
+        let (job, _) = imp.process_job(&st.job_ids[0]).unwrap();
+        let tid = job.published_topic_ids[0].clone();
+
+        // Duplicate topic -> cloned entities searchable in FTS5
+        let (dup, _) = lib.duplicate_topic("rfts-dup", Some(&gen), &tid, Some("Bản sao Lượng tử"), None).unwrap();
+        let hits = lib.search(Some(&gen), "Bản sao Lượng tử", 10).unwrap();
+        assert!(hits.iter().any(|h| h.topic_id == dup.id));
+
+        // Detach source -> source FTS5 row removed for that topic (while present before detach)
+        let before_src_hits = lib.search(Some(&gen), "QuantumUniqueSrc", 20).unwrap();
+        assert!(before_src_hits.iter().any(|h| h.topic_id == dup.id && h.group_kind == "source"));
+        let src_id = dup.sources[0].id.clone();
+        lib.detach_source("rfts-det", Some(&gen), &dup.id, &src_id).unwrap();
+        let src_hits = lib.search(Some(&gen), "QuantumUniqueSrc", 20).unwrap();
+        assert!(src_hits.iter().all(|h| !(h.topic_id == dup.id && h.group_kind == "source")));
+
+        // CRIT-1: create_practice_entity allows creating a slide under an existing lesson and rejects non-lesson parent
+        let les_id = dup.entities.iter().find(|e| e.kind == "lesson").unwrap().id.clone();
+        let ch_id = dup.entities.iter().find(|e| e.kind == "chapter").unwrap().id.clone();
+        let slide_payload = TemplatePayload::ST02 {
+            title: "Slide thêm mới".into(),
+            definition: "Định nghĩa slide mới".into(),
+            explanation: "Diễn giải chi tiết.".into(),
+            example: None,
+        };
+        let (created_slide, _) = lib
+            .create_practice_entity("radd-sl-ok", Some(&gen), &dup.id, Some(&les_id), "Slide thêm mới", &slide_payload)
+            .unwrap();
+        assert_eq!(created_slide.kind, "slide");
+        assert!(lib
+            .create_practice_entity("radd-sl-bad", Some(&gen), &dup.id, Some(&ch_id), "Slide sai cha", &slide_payload)
+            .is_err());
+
+        // H-22: delete_topics rejects STALE_IMPACT when topic entities change after token issuance
+        let impact = lib.get_delete_topics_impact(Some(&gen), &[dup.id.clone()]).unwrap();
+        lib.create_practice_entity(
+            "radd-fc-drift",
+            Some(&gen),
+            &dup.id,
+            None,
+            "Thẻ mới gây drift",
+            &TemplatePayload::FT01 {
+                question: "Drift?".into(),
+                answer: "Có.".into(),
+                explanation: None,
+            },
+        )
+        .unwrap();
+        let stale_err = lib
+            .delete_topics("rdel-stale", Some(&gen), &[dup.id.clone()], Some(&impact.token))
+            .unwrap_err();
+        assert_eq!(stale_err.code, "STALE_IMPACT");
+
+        // M-28: FTS5 search tolerates control chars / NUL bytes without crashing
+        let safe_hits = lib.search(Some(&gen), "Lượng\0\x01tử", 10).unwrap();
+        assert!(safe_hits.len() <= 10);
     }
 }

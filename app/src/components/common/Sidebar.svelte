@@ -1,6 +1,8 @@
 <script lang="ts">
   import Icon, { type IconName } from '../primitives/Icon.svelte';
   import Tooltip from '../primitives/Tooltip.svelte';
+  import { getMessages } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import type { MainTab } from '../../lib/stores/layout';
 
   interface Props {
@@ -23,11 +25,12 @@
     onCloseOverlay,
   }: Props = $props();
 
-  const NAV_ITEMS: { id: MainTab; label: string; icon: IconName; shortcut: string; actionId: string }[] = [
-    { id: 'dashboard', label: 'Tổng quan', icon: 'home', shortcut: '⌘1', actionId: 'UI-001.nav-dashboard' },
-    { id: 'library', label: 'Thư viện', icon: 'folder', shortcut: '⌘2', actionId: 'UI-001.nav-library' },
-    { id: 'learning', label: 'Học tập', icon: 'book-open', shortcut: '⌘3', actionId: 'UI-001.nav-learning' },
-  ];
+  const m = $derived(getMessages(settingsStore.values['appearance.locale']));
+  const NAV_ITEMS = $derived<{ id: MainTab; label: string; icon: IconName; shortcut: string; actionId: string }[]>([
+    { id: 'dashboard', label: m.nav.dashboard, icon: 'home', shortcut: '⌘1', actionId: 'UI-001.nav-dashboard' },
+    { id: 'library', label: m.nav.library, icon: 'folder', shortcut: '⌘2', actionId: 'UI-001.nav-library' },
+    { id: 'learning', label: m.nav.learning, icon: 'book-open', shortcut: '⌘3', actionId: 'UI-001.nav-learning' },
+  ]);
 </script>
 
 <aside
@@ -55,7 +58,7 @@
 
   <div class="k-sidebar__search-wrap">
     {#if collapsed && !overlay}
-      <Tooltip text="Tìm kiếm" shortcut="⌘K">
+      <Tooltip text={m.nav.search} shortcut="⌘K">
         <button
           type="button"
           class="k-search-trigger k-search-trigger--icon"
@@ -74,7 +77,7 @@
         onclick={onOpenSearch}
       >
         <Icon name="search" size={16} />
-        <span class="k-search-trigger__label">Tìm kiếm</span>
+        <span class="k-search-trigger__label">{m.nav.search}</span>
         <span class="k-search-trigger__key">⌘ K</span>
       </button>
     {/if}
@@ -115,11 +118,11 @@
   <div class="k-sidebar__bottom">
     <hr class="k-divider" />
     {#if collapsed && !overlay}
-      <Tooltip text="Cài đặt" shortcut="⌘,">
+      <Tooltip text={m.nav.settings} shortcut="⌘,">
         <button
           type="button"
           class="k-nav-item k-nav-item--icon"
-          aria-label="Cài đặt"
+          aria-label={m.nav.settings}
           data-action-id="UI-035.open"
           onclick={onOpenSettings}
         >
@@ -134,7 +137,7 @@
         onclick={onOpenSettings}
       >
         <Icon name="settings" size={18} />
-        <span class="k-nav-item__label">Cài đặt</span>
+        <span class="k-nav-item__label">{m.nav.settings}</span>
       </button>
     {/if}
   </div>

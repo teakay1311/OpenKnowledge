@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS source_blobs (
 
 CREATE TABLE IF NOT EXISTS document_versions (
     id TEXT PRIMARY KEY,
-    blob_sha256 TEXT REFERENCES source_blobs(sha256) ON DELETE RESTRICT,
+    blob_sha256 TEXT REFERENCES source_blobs(sha256) ON DELETE SET NULL,
     filename TEXT NOT NULL,
     format TEXT NOT NULL CHECK (format IN ('pdf', 'docx', 'markdown', 'text', 'json')),
     byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
@@ -329,6 +329,7 @@ CREATE TABLE IF NOT EXISTS review_events (
 );
 CREATE INDEX IF NOT EXISTS idx_review_events_card ON review_events(card_id, committed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_review_events_committed ON review_events(committed_at DESC, undone_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_events_card_session_occ ON review_events(card_id, session_id, occurrence_id) WHERE undone_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS practice_attempts (
     id TEXT PRIMARY KEY,
@@ -475,3 +476,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     body_norm,
     tokenize = 'unicode61'
 );
+
+CREATE INDEX IF NOT EXISTS idx_practice_attempts_entity_committed ON practice_attempts(entity_id, committed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_session_items_entity ON session_items(entity_id);
+CREATE INDEX IF NOT EXISTS idx_document_versions_blob ON document_versions(blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_review_events_session_committed ON review_events(session_id, committed_at DESC);
