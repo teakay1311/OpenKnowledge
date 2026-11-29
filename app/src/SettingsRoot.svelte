@@ -1,5 +1,7 @@
 <script lang="ts">
+  const uiText = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import { onMount } from 'svelte';
+  import { translateUi } from './lib/i18n';
   import { settingsStore } from './lib/stores/settings.svelte';
   import { aiStore } from './lib/stores/ai.svelte';
   import { dataStore } from './lib/stores/data.svelte';
@@ -15,7 +17,7 @@
     openNativeSavePicker,
     openNativeImportPicker,
   } from './lib/adapters/tauri-native';
-  import { isCurrentDatabaseGeneration, bootstrapApp, formatDomainError, IpcCallError } from './lib/ipc/client';
+  import { isCurrentDatabaseGeneration, getDatabaseGenerationId, bootstrapApp, formatDomainError, IpcCallError } from './lib/ipc/client';
   import { subscribeDomainEvents } from './lib/ipc/events';
   import { formatBytesLabel, ipcCommands } from './lib/ipc/commands';
   import { playSoundCue } from './lib/ipc/audio';
@@ -41,6 +43,7 @@
   let aiScenario = $state<AiPanelScenario>('default');
   let popupBusy = $state(false);
   let popupEpoch = 0;
+  let popupOperation = 0;
   let activePopup = $state<SettingsPopupSpec | null>(null);
   let editingShortcut = $state<ShortcutEntry | null>(null);
   let popupModelName = $state('Qwen3 1.7B');
@@ -54,7 +57,7 @@
   const isCompact = $derived(settingsLayout.settingsSidebarMode === 'horizontal');
   const freeDiskLabel = $derived(
     isTauriRuntime() && typeof dataStore.storage?.free_bytes === 'number'
-      ? formatBytesLabel(dataStore.storage.free_bytes)
+      ? formatBytesLabel(dataStore.storage.free_bytes, settingsStore.values['appearance.locale'])
       : undefined,
   );
 
@@ -202,12 +205,12 @@
             ipcCommands
               .getNotificationPermissionStatus()
               .then((res) => {
-                if (!disposed) notificationDenied = res.data !== 'granted';
+                if (!disposed && res.status === 'ok') notificationDenied = res.data !== 'granted';
               })
               .catch(() => {}),
           ]);
         } catch (err) {
-          if (!disposed) notifyError(err, 'Không thể tải dữ liệu cài đặt.');
+          if (!disposed) notifyError(err, uiText('Không thể tải dữ liệu cài đặt.'));
         }
       }
     })();
@@ -228,6 +231,7 @@
 
     return () => {
       disposed = true;
+      popupOperation++;
       stopTheme();
       window.removeEventListener('resize', onResize);
       unlistenSync();
@@ -240,6 +244,11 @@
     if (popupBusy || !activePopup) return;
     const current = activePopup;
     const epoch = popupEpoch;
+    const operation = ++popupOperation;
+    const fromGeneration = getDatabaseGenerationId();
+    const ownTransition = (toGeneration: string | null) =>
+      operation === popupOperation && Boolean(fromGeneration && toGeneration &&
+        fromGeneration !== toGeneration && toGeneration === getDatabaseGenerationId());
     popupBusy = true;
     let succeeded = true;
     try {
@@ -249,10 +258,10 @@
         try {
           await settingsStore.saveShortcut(editingShortcut.id, payload);
           if (epoch !== popupEpoch) return;
-          toastStore.push({ title: `Đã lưu phím tắt ${payload}`, variant: 'success' });
+          toastStore.push({ title: uiText(`Đã lưu phím tắt ${payload}`), variant: 'success' });
         } catch (err) {
           succeeded = false;
-          notifyError(err, 'Không thể lưu phím tắt.');
+          notifyError(err, uiText('Không thể lưu phím tắt.'));
         }
       } else {
         const nextOverrides = {
@@ -261,17 +270,17 @@
         };
         settingsStore.update('shortcuts.overrides', nextOverrides);
         syncOut();
-        toastStore.push({ title: `Đã lưu phím tắt ${payload}`, variant: 'success' });
+        toastStore.push({ title: uiText(`Đã lưu phím tắt ${payload}`), variant: 'success' });
       }
     } else if (current === 'POP-32') {
       const ok = await settingsStore.update('shortcuts.overrides', {});
           if (epoch !== popupEpoch) return;
       syncOut();
       if (ok) {
-        toastStore.push({ title: 'Đã đặt lại toàn bộ phím tắt mặc định', variant: 'success' });
+        toastStore.push({ title: uiText('Đã đặt lại toàn bộ phím tắt mặc định'), variant: 'success' });
       } else {
         succeeded = false;
-        toastStore.push({ title: 'Không thể đặt lại phím tắt mặc định.', variant: 'error' });
+        toastStore.push({ title: uiText('Không thể đặt lại phím tắt mặc định.'), variant: 'error' });
       }
     } else if (current === 'POP-35') {
       if (isTauriRuntime()) {
@@ -280,12 +289,12 @@
           if (epoch !== popupEpoch) return;
         } catch (err) {
           succeeded = false;
-          notifyError(err, 'Không thể hủy tải model.');
+          notifyError(err, uiText('Không thể hủy tải model.'));
           return;
         }
       }
       aiScenario = 'default';
-      toastStore.push({ title: 'Đã hủy tải model', variant: 'info' });
+      toastStore.push({ title: uiText('Đã hủy tải model'), variant: 'info' });
     } else if (current === 'POP-36') {
       if (isTauriRuntime()) {
         const mode = payload === 'safe-cancel' ? 'safe_cancel' : 'finish_then_off';
@@ -296,17 +305,17 @@
           if (epoch !== popupEpoch) return;
           if (!ok) {
             succeeded = false;
-            toastStore.push({ title: 'Không thể lưu trạng thái tắt AI.', variant: 'error' });
+            toastStore.push({ title: uiText('Không thể lưu trạng thái tắt AI.'), variant: 'error' });
             return;
           }
         } catch (err) {
           succeeded = false;
-          notifyError(err, 'Không thể tắt AI.');
+          notifyError(err, uiText('Không thể tắt AI.'));
           return;
         }
       }
       aiScenario = 'installed-off';
-      toastStore.push({ title: 'Đã tắt AI Offline an toàn', variant: 'info' });
+      toastStore.push({ title: uiText('Đã tắt AI Offline an toàn'), variant: 'info' });
     } else if (current === 'POP-37') {
       if (isTauriRuntime()) {
         try {
@@ -315,59 +324,58 @@
           void dataStore.refreshStorage();
         } catch (err) {
           succeeded = false;
-          notifyError(err, 'Không thể xóa model.');
+          notifyError(err, uiText('Không thể xóa model.'));
           return;
         }
       }
       aiScenario = 'default';
-      toastStore.push({ title: `Đã xóa ${popupModelName}`, variant: 'info' });
+      toastStore.push({ title: uiText(`Đã xóa ${popupModelName}`), variant: 'info' });
     } else if (current === 'POP-41') {
       if (isTauriRuntime()) {
         try {
           const res = await dataStore.confirmRestore();
-          if (epoch !== popupEpoch) return;
-          if (!res) succeeded = false;
-          if (res) {
-            toastStore.push({
-              title: 'Đã khôi phục dữ liệu thành công (đã tạo bản sao an toàn)',
-              variant: 'success',
-            });
-          }
+          succeeded = Boolean(res);
+          if (res && ownTransition(res.database_generation_id)) toastStore.push({
+            title: uiText('Đã khôi phục dữ liệu thành công (đã tạo bản sao an toàn)'),
+            variant: 'success',
+          });
         } catch (err) {
           succeeded = false;
-          notifyError(err, 'Không thể khôi phục gói sao lưu.');
+          if (epoch === popupEpoch && operation === popupOperation) notifyError(err, uiText('Không thể khôi phục gói sao lưu.'));
         }
       } else {
-        toastStore.push({ title: 'Đã khôi phục bản sao lưu mẫu', variant: 'success' });
+        toastStore.push({ title: uiText('Đã khôi phục bản sao lưu mẫu'), variant: 'success' });
       }
     } else if (current === 'POP-42') {
       try {
         await settingsStore.resetAll();
           if (epoch !== popupEpoch) return;
         syncOut();
-        toastStore.push({ title: 'Đã đặt lại toàn bộ cài đặt về mặc định', variant: 'success' });
+        toastStore.push({ title: uiText('Đã đặt lại toàn bộ cài đặt về mặc định'), variant: 'success' });
       } catch (err) {
           succeeded = false;
-        notifyError(err, 'Không thể đặt lại cài đặt (AI hoặc tác vụ nền đang bận).');
+        notifyError(err, uiText('Không thể đặt lại cài đặt (AI hoặc tác vụ nền đang bận).'));
       }
     } else if (current === 'POP-43' || current === 'POP-43-confirmed') {
       const confirmPhrase = settingsStore.values['appearance.locale'] === 'en' ? 'DELETE' : 'XÓA';
       if (isTauriRuntime()) {
         try {
-          await dataStore.deleteAll(confirmPhrase);
-          if (epoch !== popupEpoch) return;
-          toastStore.push({ title: 'Đã xóa toàn bộ kiến thức và đặt lại không gian trống', variant: 'warning' });
+          const toGeneration = await dataStore.deleteAll(confirmPhrase);
+          succeeded = Boolean(toGeneration);
+          if (ownTransition(toGeneration)) toastStore.push({
+            title: uiText('Đã xóa toàn bộ kiến thức và đặt lại không gian trống'), variant: 'success',
+          });
         } catch (err) {
           succeeded = false;
-          notifyError(err, 'Không thể xóa dữ liệu.');
+          if (epoch === popupEpoch && operation === popupOperation) notifyError(err, uiText('Không thể xóa dữ liệu.'));
         }
       } else {
-        toastStore.push({ title: 'Đã xóa toàn bộ kiến thức mẫu (UI preview)', variant: 'warning' });
+        toastStore.push({ title: uiText('Đã xóa toàn bộ kiến thức mẫu (UI preview)'), variant: 'warning' });
       }
     }
     } finally {
       if (succeeded && epoch === popupEpoch && activePopup === current) activePopup = null;
-      popupBusy = false;
+      if (operation === popupOperation) popupBusy = false;
     }
   }
   $effect(() => {
@@ -420,7 +428,7 @@
               const res = await ipcCommands.requestNotificationPermission();
               if (res.status !== 'ok') {
                 toastStore.push({
-                  title: res.error ? formatDomainError(res.error) : 'Không thể kiểm tra quyền thông báo.',
+                  title: res.error ? formatDomainError(res.error) : uiText('Không thể kiểm tra quyền thông báo.'),
                   variant: 'error',
                 });
                 return;
@@ -429,20 +437,20 @@
               toastStore.push({
                 title:
                   res.data === 'granted'
-                    ? 'Đã cấp quyền thông báo macOS'
-                    : 'Mở Cài đặt hệ thống macOS để cấp quyền thông báo',
+                    ? uiText('Đã cấp quyền thông báo macOS')
+                    : uiText('Mở Cài đặt hệ thống macOS để cấp quyền thông báo'),
                 variant: res.data === 'granted' ? 'success' : 'info',
               });
             } catch (err) {
-              notifyError(err, 'Không thể yêu cầu quyền thông báo.');
+              notifyError(err, uiText('Không thể yêu cầu quyền thông báo.'));
             }
           } else {
-            toastStore.push({ title: 'Mở Cài đặt hệ thống macOS để cấp quyền thông báo', variant: 'info' });
+            toastStore.push({ title: uiText('Mở Cài đặt hệ thống macOS để cấp quyền thông báo'), variant: 'info' });
           }
         }}
         onPlaySoundSample={() => {
           playSoundCue('sample');
-          toastStore.push({ title: 'Đã phát âm mẫu', variant: 'info' });
+          toastStore.push({ title: uiText('Đã phát âm mẫu'), variant: 'info' });
         }}
         onSettingsChanged={syncOut}
       />
@@ -452,20 +460,24 @@
         compact={isCompact}
         {freeDiskLabel}
         models={aiStore.models}
+        catalogState={isTauriRuntime() ? aiStore.catalogState : undefined}
+        catalogError={aiStore.catalogError}
         aiEnabled={isTauriRuntime() ? settingsStore.values['ai.enabled'] : undefined}
         activeDownload={aiStore.activeDownload}
-        onToggleAi={(enabled) => {
-          void settingsStore.update('ai.enabled', enabled);
+        onToggleAi={async (enabled) => {
+          const ok = await settingsStore.update('ai.enabled', enabled);
+          if (!ok) toastStore.push({ title: uiText('Không thể lưu cài đặt AI.'), variant: 'error' });
           if (!isTauriRuntime()) syncOut();
+          return ok;
         }}
         onSelectModel={async (modelId) => {
           const ok = await settingsStore.update('ai.selected_model_id', modelId);
           if (!isTauriRuntime()) syncOut();
           if (ok) {
             if (isTauriRuntime()) await aiStore.refresh();
-            toastStore.push({ title: `Đã chọn model ${modelId}`, variant: 'success' });
+            toastStore.push({ title: uiText(`Đã chọn model ${modelId}`), variant: 'success' });
           } else {
-            toastStore.push({ title: 'Không thể chuyển model AI.', variant: 'error' });
+            toastStore.push({ title: uiText('Không thể chuyển model AI.'), variant: 'error' });
           }
         }}
         onTestModel={async (modelId) => {
@@ -479,15 +491,15 @@
                 });
               } else {
                 toastStore.push({
-                  title: res?.sample_output || 'Kiểm tra model không đạt.',
+                  title: res?.sample_output || uiText('Kiểm tra model không đạt.'),
                   variant: 'warning',
                 });
               }
             } catch (err) {
-              notifyError(err, 'Không thể kiểm tra model.');
+              notifyError(err, uiText('Không thể kiểm tra model.'));
             }
           } else {
-            toastStore.push({ title: `Kiểm tra ${modelId}: sẵn sàng (UI preview)`, variant: 'success' });
+            toastStore.push({ title: uiText(`Kiểm tra ${modelId}: sẵn sàng (UI preview)`), variant: 'success' });
           }
         }}
         onStartDownload={async (modelId) => {
@@ -496,9 +508,9 @@
           if (isTauriRuntime()) {
             try {
               await aiStore.startDownload(modelId);
-              toastStore.push({ title: `Đang tải ${popupModelName} từ Hugging Face…`, variant: 'info' });
+              toastStore.push({ title: uiText(`Đang tải ${popupModelName} từ Hugging Face…`), variant: 'info' });
             } catch (err) {
-              notifyError(err, 'Không thể bắt đầu tải model.');
+              notifyError(err, uiText('Không thể bắt đầu tải model.'));
             }
           } else {
             aiScenario = 'download';
@@ -509,7 +521,7 @@
             try {
               await aiStore.pauseDownload();
             } catch (err) {
-              notifyError(err, 'Không thể tạm dừng tải model.');
+              notifyError(err, uiText('Không thể tạm dừng tải model.'));
             }
           }
         }}
@@ -529,10 +541,10 @@
             try {
               await ipcCommands.openModelFolder();
             } catch (err) {
-              notifyError(err, 'Không thể mở thư mục model.');
+              notifyError(err, uiText('Không thể mở thư mục model.'));
             }
           } else {
-            toastStore.push({ title: 'Thư mục model: ~/Library/Application Support/Knowledge/models', variant: 'info' });
+            toastStore.push({ title: uiText('Thư mục model: ~/Library/Application Support/Knowledge/models'), variant: 'info' });
           }
         }}
         onCopyChecksum={(modelId) => {
@@ -540,13 +552,14 @@
             (modelId ? aiStore.models.find((x) => x.id === modelId) : undefined) ??
             aiStore.models.find((x) => x.is_selected) ??
             aiStore.models[0];
+          if (!m && isTauriRuntime()) return;
           const text = m
             ? `${m.repo} @ ${m.revision} | SHA-256: ${m.sha256}`
             : 'bartowski/Qwen_Qwen3-0.6B-GGUF @ 60b85c0e3d8fe0f6474f406922a26d12aca4550d | SHA-256: 9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14';
           if (typeof navigator !== 'undefined' && navigator.clipboard) {
             void navigator.clipboard.writeText(text).catch(() => {});
           }
-          toastStore.push({ title: 'Đã sao chép revision và checksum SHA-256', variant: 'success' });
+          toastStore.push({ title: uiText('Đã sao chép revision và checksum SHA-256'), variant: 'success' });
         }}
       />
     {:else}
@@ -554,28 +567,30 @@
         compact={isCompact}
         busy={dataStore.busy || popupBusy}
         storage={dataStore.storage}
+        storageState={isTauriRuntime() ? dataStore.storageState : undefined}
+        storageError={dataStore.storageError}
         onOpenFinder={async () => {
           if (isTauriRuntime()) {
             try {
               await ipcCommands.openDataFolder();
             } catch (err) {
-              notifyError(err, 'Không thể mở thư mục dữ liệu.');
+              notifyError(err, uiText('Không thể mở thư mục dữ liệu.'));
             }
           } else {
-            toastStore.push({ title: 'Thư mục dữ liệu: ~/Library/Application Support/Knowledge', variant: 'info' });
+            toastStore.push({ title: uiText('Thư mục dữ liệu: ~/Library/Application Support/Knowledge'), variant: 'info' });
           }
         }}
         onCleanCache={async () => {
           if (isTauriRuntime()) {
             try {
               const r = await dataStore.cleanCache();
-              const freed = r ? formatBytesLabel(r.removed_bytes_logical) : '0 B';
-              toastStore.push({ title: `Đã dọn bộ nhớ đệm (giải phóng ${freed})`, variant: 'success' });
+              const freed = r ? formatBytesLabel(r.removed_bytes_logical, settingsStore.values['appearance.locale']) : '0 B';
+              toastStore.push({ title: uiText(`Đã dọn bộ nhớ đệm (giải phóng ${freed})`), variant: 'success' });
             } catch (err) {
-              notifyError(err, 'Không thể dọn bộ nhớ đệm.');
+              notifyError(err, uiText('Không thể dọn bộ nhớ đệm.'));
             }
           } else {
-            toastStore.push({ title: 'Đã dọn dẹp bộ nhớ đệm', variant: 'success' });
+            toastStore.push({ title: uiText('Đã dọn dẹp bộ nhớ đệm'), variant: 'success' });
           }
         }}
         onBackupNow={async () => {
@@ -586,16 +601,16 @@
               const receipt = await dataStore.createBackup(picked, false);
               if (receipt) {
                 toastStore.push({
-                  title: `Đã sao lưu ${receipt.counts.topics} chủ đề (${formatBytesLabel(receipt.size_bytes)})`,
+                  title: uiText(`Đã sao lưu ${receipt.counts.topics} chủ đề (${formatBytesLabel(receipt.size_bytes, settingsStore.values['appearance.locale'])})`),
                   variant: 'success',
                 });
               }
             } catch (err) {
-              notifyError(err, 'Không thể tạo bản sao lưu.');
+              notifyError(err, uiText('Không thể tạo bản sao lưu.'));
             }
           } else {
             toastStore.push({
-              title: picked ? `Đã chọn vị trí sao lưu: ${picked}` : 'Mở hộp thoại sao lưu (UI preview)',
+              title: picked ? uiText(`Đã chọn vị trí sao lưu: ${picked}`) : uiText('Mở hộp thoại sao lưu (UI preview)'),
               variant: 'info',
             });
           }
@@ -608,7 +623,7 @@
               await dataStore.preflightRestore(picked);
               activePopup = 'POP-41';
             } catch (err) {
-              notifyError(err, 'Gói sao lưu không hợp lệ.');
+              notifyError(err, uiText('Gói sao lưu không hợp lệ.'));
             }
           } else {
             await openNativeImportPicker();
@@ -622,27 +637,32 @@
               try {
                 await ipcCommands.validateBackupFolder(folder);
               } catch (err) {
-                notifyError(err, 'Thư mục sao lưu không thể ghi hoặc nằm trong thư mục dữ liệu.');
+                notifyError(err, uiText('Thư mục sao lưu không thể ghi hoặc nằm trong thư mục dữ liệu.'));
                 return;
               }
             }
             const ok = await settingsStore.update('backup.folder', folder);
             syncOut();
             if (ok) {
-              toastStore.push({ title: `Đã chọn: ${folder}`, variant: 'success' });
+              toastStore.push({ title: uiText(`Đã chọn: ${folder}`), variant: 'success' });
             } else {
-              toastStore.push({ title: 'Không thể lưu thư mục sao lưu.', variant: 'error' });
+              toastStore.push({ title: uiText('Không thể lưu thư mục sao lưu.'), variant: 'error' });
             }
           } else if (!isTauriRuntime()) {
-            toastStore.push({ title: 'Đã chọn thư mục sao lưu mẫu', variant: 'info' });
+            toastStore.push({ title: uiText('Đã chọn thư mục sao lưu mẫu'), variant: 'info' });
           }
         }}
         onResetSettings={() => { activePopup = 'POP-42'; }}
         onDeleteAllData={async () => {
           const epoch = popupEpoch;
           if (isTauriRuntime()) {
-            const impact = await dataStore.refreshDeleteImpact();
-            if (epoch !== popupEpoch || !impact || !isCurrentDatabaseGeneration(impact.generation_id)) return;
+            try {
+              const impact = await dataStore.refreshDeleteImpact();
+              if (epoch !== popupEpoch || !impact || !isCurrentDatabaseGeneration(impact.generation_id)) return;
+            } catch (error) {
+              if (epoch === popupEpoch) notifyError(error, uiText('Không thể kiểm tra dữ liệu sẽ xóa. Vui lòng thử lại.'));
+              return;
+            }
           }
           activePopup = 'POP-43';
         }}
@@ -665,12 +685,12 @@
           ? [
               `${restoreCounts.topics} topics · ${restoreCounts.chapters} chapters · ${restoreCounts.lessons} lessons`,
               `${restoreCounts.flashcards} flashcards and review history`,
-              `Settings and source data (${formatBytesLabel(restoreBytes)})`,
+              `Settings and source data (${formatBytesLabel(restoreBytes, settingsStore.values['appearance.locale'])})`,
             ]
           : [
               `${restoreCounts.topics} chủ đề · ${restoreCounts.chapters} chương · ${restoreCounts.lessons} bài`,
               `${restoreCounts.flashcards} Flashcard và lịch sử ôn tập`,
-              `Cài đặt và dữ liệu nguồn (${formatBytesLabel(restoreBytes)})`,
+              `Cài đặt và dữ liệu nguồn (${formatBytesLabel(restoreBytes, settingsStore.values['appearance.locale'])})`,
             ])
       : undefined}
     deleteImpactItems={dataStore.deleteImpact

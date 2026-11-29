@@ -402,7 +402,8 @@ fn linked_game_reads_retained_qt01_option_ids_after_publish() {
         .find(|i| i.entity_id == game.id)
         .unwrap();
     assert_eq!(item.public_payload["options"].as_array().unwrap().len(), 2);
-    assert_eq!(item.public_payload["options"][0]["id"], "original-correct");
+    let option = item.public_payload["options"].as_array().unwrap().iter().find(|v|v["text"]=="Hơi").unwrap();
+    assert_ne!(option["id"], "original-correct");
     assert!(item.public_payload.get("correct_id").is_none());
     let (graded, _) = f
         .learning
@@ -411,7 +412,7 @@ fn linked_game_reads_retained_qt01_option_ids_after_publish() {
             Some(&f.generation),
             &session.id,
             &item.id,
-            &json!({ "option_id": "original-correct" }),
+            &json!({ "option_id": option["id"] }),
         )
         .unwrap();
     assert_eq!(
@@ -814,4 +815,158 @@ fn chapter_credit_accepts_multiple_cosmetic_revisions_and_does_not_duplicate() {
     f.boot.db.lock_writer().unwrap().execute("DELETE FROM practice_credits WHERE session_id=?1",[&session.id]).unwrap();
     f.learning.finish_or_pause_session("reconcile-existing-completion",Some(&f.generation),&session.id,true,0).unwrap();
     let count:i64=f.boot.db.lock_writer().unwrap().query_row("SELECT COUNT(*) FROM practice_credits WHERE session_id=?1 AND revoked_at IS NULL",[&session.id],|r|r.get(0)).unwrap();assert_eq!(count,1);
+}
+
+#[test]
+fn stale_summary_edit_preserves_revision_draft_and_linked_learning_data() {
+    let fixture = StudyFixture::new();
+    let generation = Some(fixture.generation.as_str());
+    let session = fixture.chapter_flashcards("start-before-summary-edit");
+    fixture.reveal_and_grade("review-before-summary-edit", &session);
+    let topic = fixture.library.get_topic_detail_with_mode(generation, &fixture.topic, true).unwrap();
+    let summary = topic.entities.iter().find(|entity| entity.kind == "summary").unwrap();
+    let original_id = summary.current_revision_id.as_deref().unwrap();
+    let original_payload: TemplatePayload = serde_json::from_value(summary.payload.clone()).unwrap();
+
+    let mut revised = summary.payload.clone();
+    revised["key_points"][0]["text"] = json!("Phần tổng kết vừa cập nhật");
+    let new_payload: TemplatePayload = serde_json::from_value(revised).unwrap();
+    let linked_state = || fixture.boot.db.with_read(generation, |db, _| {
+        let mut snapshot = Vec::new();
+        for table in [
+            "entities", "content_revisions", "content_drafts", "content_dependencies",
+            "source_references", "lesson_progress", "chapter_progress", "flashcard_schedules", "review_events",
+        ] {
+            let mut statement = db.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+            let columns = statement.column_count();
+            let rows = statement.query_map([], |row| {
+                (0..columns).map(|column| row.get::<_, rusqlite::types::Value>(column)).collect::<Result<Vec<_>, _>>()
+            }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+            snapshot.push((table, rows));
+        }
+        Ok(snapshot)
+    }).unwrap();
+
+    let (_, mut before_drafts) = linked_state();
+    for (request_id, payload) in [
+        ("save-first-summary-draft", &original_payload),
+        ("save-second-summary-draft", &new_payload),
+    ] {
+        fixture.library.save_content_draft_checked(
+            request_id, generation, &summary.id, payload, Some(original_id),
+        ).unwrap();
+    }
+    let (_, mut after_drafts) = linked_state();
+    before_drafts.retain(|(table, _)| *table != "content_drafts");
+    after_drafts.retain(|(table, _)| *table != "content_drafts");
+    assert_eq!(before_drafts, after_drafts);
+    fixture.boot.db.with_read(generation, |db, _| {
+        let drafts: i64 = db.query_row("SELECT count(*) FROM content_drafts", [], |row| row.get(0)).unwrap();
+        assert_eq!(drafts, 1);
+        let (entity, base, payload): (String, String, String) = db.query_row(
+            "SELECT entity_id, base_revision_id, payload_json FROM content_drafts",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(entity, summary.id);
+        assert_eq!(base, original_id);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&payload).unwrap(), serde_json::to_value(&new_payload).unwrap());
+        Ok(())
+    }).unwrap();
+    println!("SUMMARY_DRAFT_OK entity={} base={original_id} linked_tables={}", summary.id, after_drafts.len());
+
+    let (published, _) = fixture.library.publish_content_revision_checked(
+        "publish-current-summary", generation, &summary.id, &summary.title, &new_payload, Some(original_id),
+    ).unwrap();
+    let current_id = published.current_revision_id.as_deref().unwrap();
+
+    let baseline = fixture.boot.db.with_read(generation, |db, _| {
+        let remaining_drafts: i64 = db.query_row(
+            "SELECT count(*) FROM content_drafts WHERE entity_id=?1",
+            [&summary.id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(remaining_drafts, 0);
+        let lineage: (String, String) = db.query_row(
+            "SELECT base_revision_id, source_ref_ids_json FROM content_revisions WHERE id=?1",
+            [current_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let source_refs: String = db.query_row(
+            "SELECT source_ref_ids_json FROM content_revisions WHERE id=?1",
+            [original_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(lineage, (original_id.to_owned(), source_refs));
+        let dependencies = |revision: &str| {
+            let mut statement = db.prepare(
+                "SELECT target_entity_id, target_revision_id, dep_kind FROM content_dependencies
+                 WHERE owner_revision_id=?1 ORDER BY target_entity_id, dep_kind",
+            ).unwrap();
+            statement.query_map([revision], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            }).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(dependencies(current_id), dependencies(original_id));
+        assert!(db.query_row(
+            "SELECT summary_revision_id IS NULL AND summary_completed_at IS NULL FROM chapter_progress WHERE chapter_id=?1",
+            [&fixture.chapter], |row| row.get::<_, bool>(0),
+        ).unwrap());
+        Ok(())
+    }).unwrap().0;
+    let (_, after_publish) = linked_state();
+    for table in ["source_references", "flashcard_schedules", "review_events"] {
+        assert_eq!(
+            after_drafts.iter().find(|(name, _)| *name == table),
+            after_publish.iter().find(|(name, _)| *name == table),
+            "publishing the summary changed {table}",
+        );
+    }
+    println!("SUMMARY_PUBLISH_OK base={original_id} published={current_id} revision={}", baseline.data_revision);
+
+    fixture.library.save_content_draft_checked(
+        "save-current-summary", generation, &summary.id, &new_payload, Some(current_id),
+    ).unwrap();
+    let (_, loaded) = fixture.library.load_content_draft_versioned(generation, &summary.id, Some(current_id)).unwrap();
+    assert_eq!(serde_json::to_value(loaded.unwrap()).unwrap(), serde_json::to_value(&new_payload).unwrap());
+
+    let (meta_before, before) = linked_state();
+    let stale_draft = fixture.library.save_content_draft_checked(
+        "stale-summary-draft", generation, &summary.id, &original_payload, Some(original_id),
+    ).unwrap_err();
+    let stale_publish = fixture.library.publish_content_revision_checked(
+        "stale-summary-publish", generation, &summary.id, &summary.title, &original_payload, Some(original_id),
+    ).unwrap_err();
+    let stale_read = fixture.library.load_content_draft_versioned(generation, &summary.id, Some(original_id)).unwrap_err();
+    for error in [&stale_draft, &stale_publish, &stale_read] {
+        assert_eq!(error.code, "REVISION_CONFLICT");
+    }
+    let (meta_after, after) = linked_state();
+    assert_eq!(meta_before.data_revision, meta_after.data_revision);
+    assert_eq!(before, after);
+    fixture.boot.db.with_read(generation, |db, _| {
+        let violations: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0)).unwrap();
+        assert_eq!(violations, 0);
+        println!("STALE_SUMMARY_REJECTED snapshot_tables={} foreign_key_violations={violations}", before.len());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn checked_draft_read_rejects_an_unbound_legacy_draft_without_deleting_it() {
+    let fixture = StudyFixture::new();
+    let generation = Some(fixture.generation.as_str());
+    let detail = fixture.library.get_topic_detail_with_mode(generation, &fixture.topic, true).unwrap();
+    let summary = detail.entities.iter().find(|entity| entity.kind == "summary").unwrap();
+    let revision = summary.current_revision_id.as_deref().unwrap();
+    let payload = serde_json::from_value(summary.payload.clone()).unwrap();
+    fixture.library.save_content_draft_checked(
+        "save-before-legacy-fixture", generation, &summary.id, &payload, Some(revision),
+    ).unwrap();
+    fixture.boot.db.lock_writer().unwrap().execute(
+        "UPDATE content_drafts SET base_revision_id=NULL WHERE entity_id=?1", [&summary.id],
+    ).unwrap();
+
+    assert_eq!(
+        fixture.library.load_content_draft_versioned(generation, &summary.id, Some(revision)).unwrap_err().code,
+        "REVISION_CONFLICT",
+    );
+    let legacy = fixture.library.load_content_draft(generation, &summary.id).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), serde_json::to_value(payload).unwrap());
 }

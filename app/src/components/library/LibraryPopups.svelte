@@ -1,10 +1,11 @@
 <script lang="ts">
+  import { isTauriRuntime } from '../../lib/adapters/tauri-native';
   import { translateUi } from '../../lib/i18n';
   import { settingsStore } from '../../lib/stores/settings.svelte';
   const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import { untrack } from 'svelte';
-  import { flashcardClozeError, flashcardClozeIds, GAME_COMPLETION_INPUT_ERROR, parseGameCompletionInput, qaChoicesError, readFlashcardClozeBlanks } from '../../lib/content/payloads';
+  import { flashcardClozeError, flashcardClozeIds, GAME_COMPLETION_INPUT_ERROR, GAME_PAIR_INPUT_ERROR, parseGameCompletionInput, parseGamePairRows, qaChoicesError, readFlashcardClozeBlanks } from '../../lib/content/payloads';
   import ModalDialog from '../primitives/ModalDialog.svelte';
   import ConfirmDialog from '../primitives/ConfirmDialog.svelte';
   import ContextMenu from '../primitives/ContextMenu.svelte';
@@ -217,10 +218,10 @@
   $effect(() => {
     const baseKey = `${spec}:${targetTopic?.id ?? ''}:${targetFolder?.id ?? ''}:${String(initialValues?.entityId ?? '')}:${Boolean(initialValues)}`;
     const draftTag = String(initialValues?.draftKey ?? '');
-    const initKey = `${baseKey}:${draftTag}`;
+    const initKey = `${baseKey}:${draftTag}:${JSON.stringify(initialValues)}`;
     if (initKey === lastInitKey) return;
-    const onlyDraftArrived = lastInitKey.startsWith(`${baseKey}:`) && draftTag !== '';
-    if (onlyDraftArrived && untrack(() => currentFormSnapshot()) !== loadedFormSnapshot) {
+    const sameLoadedEntity = lastInitKey.startsWith(`${baseKey}:`);
+    if (sameLoadedEntity && untrack(() => currentFormSnapshot()) !== loadedFormSnapshot) {
       lastInitKey = initKey;
       return;
     }
@@ -236,6 +237,20 @@
     }
     fcBackFromCloze = null;
     fcUnresolvedTransfer = false;
+      fcFront = '';
+      fcBack = '';
+      fcClozeBlanks = [];
+      fcExplain = '';
+      qaQuestion = '';
+      qaExplain = '';
+      qaOptions = ['', ''];
+      qaCorrectIndex = null;
+      qaOptionIds = [null, null];
+      qaCorrectBoolean = false;
+      qaRefAnswer = '';
+      qaClozeAnswer = '';
+      qaClozeAccepted = [];
+      gameInput = '';
     if (initialValues) {
       if (typeof initialValues.front === 'string') fcFront = initialValues.front;
       if (typeof initialValues.back === 'string') fcBack = initialValues.back;
@@ -261,21 +276,6 @@
       }
       if (typeof initialValues.correctBoolean === 'boolean') qaCorrectBoolean = initialValues.correctBoolean;
       if (typeof initialValues.gameInput === 'string') gameInput = initialValues.gameInput;
-    } else if (spec.startsWith('POP-14') || spec.startsWith('POP-15') || spec.startsWith('POP-16')) {
-      fcFront = '';
-      fcBack = '';
-      fcClozeBlanks = [];
-      fcExplain = '';
-      qaQuestion = '';
-      qaExplain = '';
-      qaOptions = ['', ''];
-      qaCorrectIndex = null;
-      qaOptionIds = [null, null];
-      qaCorrectBoolean = false;
-      qaRefAnswer = '';
-      qaClozeAnswer = '';
-      qaClozeAccepted = [];
-      gameInput = '';
     }
     if (spec.startsWith('POP-06')) {
       createName = '';
@@ -286,6 +286,8 @@
       if (spec === 'POP-08') {
         nameInput = targetTopic.title;
         descInput = targetTopic.description || '';
+      } else if (spec === 'POP-09' && bulkCount <= 1) {
+        folderId = targetTopic.folderId;
       } else if (spec === 'POP-10') {
         copyTitleInput = `${targetTopic.title} (Bản sao)`;
         folderId = targetTopic.folderId;
@@ -356,29 +358,18 @@
   const pop11ConfirmLabel = $derived(pop11IsFolder ? t("Xóa thư mục") : t("Xóa chủ đề"));
 
   const gameValidationError = $derived.by(() => {
+    const unchanged = initialValues?.entityId && initialValues.templateId === gameType && initialValues.gameInput === gameInput;
     if (gameType === 'G-T04') {
-      if (initialValues?.entityId && initialValues.templateId === gameType && initialValues.gameInput === gameInput) {
-        return '';
-      }
-      return parseGameCompletionInput(gameInput) ? '' : GAME_COMPLETION_INPUT_ERROR;
+      return unchanged || parseGameCompletionInput(gameInput) ? '' : GAME_COMPLETION_INPUT_ERROR;
+    }
+    if (gameType === 'G-T01' || gameType === 'G-T02') {
+      return unchanged || parseGamePairRows(gameInput) ? '' : t(GAME_PAIR_INPUT_ERROR);
     }
     const rows = gameInput
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
     if (rows.length < 2) return t("Cần tối thiểu 2 dòng dữ liệu hợp lệ.");
-    if (gameType === 'G-T01' || gameType === 'G-T02') {
-      const validRows = rows.filter((line) => {
-        const parts = line.split('|').map((s) => s.trim());
-        return parts.length >= 2 && parts[0].length > 0 && parts[1].length > 0;
-      });
-      if (validRows.length < 2) {
-        return gameType === 'G-T02'
-          ? t("G-T02 cần tối thiểu 2 bước dạng \"Tên bước | Nội dung\".")
-          : t("G-T01 cần tối thiểu 2 cặp dạng \"Thuật ngữ | Định nghĩa\".");
-      }
-      return '';
-    }
     if (gameType === 'G-T03') {
       const first = rows[0].split('|').map((s) => s.trim());
       if (first.length < 2 || !first[0] || !first[1]) {
@@ -604,7 +595,7 @@
     {/if}
     {#snippet footer()}
       <Button variant="secondary" disabled={submitting} onclick={onClose}>{t("Hủy")}</Button>
-      {#if spec !== 'POP-14-invalid'}
+      {#if spec !== 'POP-14-invalid' && (!isTauriRuntime() || initialValues?.entityId)}
         <Button variant="secondary" disabled={submitting || fcUnresolvedTransfer || !!fcDraftClozeError} onclick={() => submitFlashcard(true)}>{t("Lưu nháp")}</Button>
       {/if}
       <Button variant="primary" disabled={submitting || spec === 'POP-14-invalid' || fcUnresolvedTransfer || !!fcClozeError || !fcFront.trim() || (fcType !== 'F-T03' && !fcBack.trim())} onclick={() => submitFlashcard()}>
@@ -744,7 +735,7 @@
 
     {#snippet footer()}
       <Button variant="secondary" disabled={submitting} onclick={onClose}>{t("Hủy")}</Button>
-      {#if spec !== 'POP-15-invalid'}
+      {#if spec !== 'POP-15-invalid' && (!isTauriRuntime() || initialValues?.entityId)}
         <Button
           variant="secondary"
           disabled={submitting}

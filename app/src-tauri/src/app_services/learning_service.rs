@@ -20,7 +20,9 @@ use crate::domain::resume::{
 };
 use crate::domain::settings_policy::local_day_utc_bounds;
 use crate::domain::types::{DomainError, EventEnvelope, Id, NodeStatus, TemplatePayload, TopicKind};
-use crate::infra::db::WriteContext;
+use crate::infra::db::{DbMeta, WriteContext};
+#[path = "presentation.rs"]
+mod presentation;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -68,6 +70,8 @@ pub struct SessionItemView {
     pub latest_outcome: Option<String>,
     /// Safe public payload — NEVER contains unrevealed flashcard answer or unsubmitted Q&A/game answer!
     pub public_payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_answer: Option<Value>,
     pub quote: Option<IntervalQuote>,
 }
 
@@ -103,6 +107,16 @@ pub struct SessionResultSummary {
     pub accuracy_percent: Option<u8>,
     pub completed_full: bool,
     pub can_undo_last: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flashcard_counts: Option<FlashcardCounts>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FlashcardCounts {
+    pub graded_unique: usize,
+    pub good_easy: usize,
+    pub again_hard: usize,
+    pub practiced_unique: usize,
 }
 
 pub struct LearningService {
@@ -184,10 +198,17 @@ impl LearningService {
         &self,
         generation: Option<&str>,
     ) -> Result<DashboardSnapshot, DomainError> {
+        self.get_dashboard_snapshot_versioned(generation).map(|(_, snapshot)| snapshot)
+    }
+
+    pub fn get_dashboard_snapshot_versioned(
+        &self,
+        generation: Option<&str>,
+    ) -> Result<(DbMeta, DashboardSnapshot), DomainError> {
         let now = Utc::now().timestamp_millis();
         let (day_start, day_end, _) = local_day_utc_bounds(now);
 
-        let (_, snap) = self.boot.db.with_read(generation, |conn, _| {
+        self.boot.db.with_read(generation, |conn, _| {
             let mut t_stmt = conn
                 .prepare("SELECT id, kind FROM topics WHERE deleted_at IS NULL")
                 .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
@@ -281,6 +302,7 @@ impl LearningService {
                     .filter_map(Result::ok)
                     .collect();
 
+                prime_candidate_gates(conn, practice_rows.iter().map(|r|r.0.as_str()), &mut gate_cache)?;
                 for (eid, tid, kind, status, chapter_id) in practice_rows {
                     if kind == "flashcard" {
                         total_cards += 1;
@@ -526,8 +548,7 @@ impl LearningService {
                 new_topics,
                 chapter_flashcard_review,
             })
-        })?;
-        Ok(snap)
+        })
     }
 
     /// Complete a lesson atomically after slides are seen (RULE-SEEN, Spec A §7).
@@ -796,6 +817,26 @@ impl LearningService {
         resume_session_id: Option<&str>,
         resume_only: bool,
     ) -> Result<(SessionSnapshot, Vec<EventEnvelope<Value>>), DomainError> {
+        self.start_or_resume_session_with_options(request_id, generation, scope_kind, topic_id, chapter_id,
+            mode, submode, game_type, max_count, resume_session_id, resume_only, false, None)
+    }
+
+    pub fn start_or_resume_session_with_options(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        scope_kind: &str, // "chapter" | "topic_review" | "global" | "standalone"
+        topic_id: Option<&str>,
+        chapter_id: Option<&str>,
+        mode: &str, // "flashcard" | "qa" | "game"
+        submode: &str, // "scheduled" | "due" | "new" | "extra" | "default"
+        game_type: Option<&str>,
+        max_count: Option<usize>,
+        resume_session_id: Option<&str>,
+        resume_only: bool,
+        force_new: bool,
+        retry_source_session_id: Option<&str>,
+    ) -> Result<(SessionSnapshot, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         if !matches!(scope_kind, "chapter" | "topic" | "topic_review" | "global" | "standalone" | "retry") {
             return Err(DomainError::invalid_input("scope_kind", "Phạm vi phiên học không hợp lệ."));
@@ -805,6 +846,12 @@ impl LearningService {
         }
         if matches!(scope_kind, "topic" | "topic_review" | "standalone" | "retry") && topic_id.is_none() {
             return Err(DomainError::invalid_input("topic_id", "Phạm vi phiên học yêu cầu topic_id."));
+        }
+        if force_new && (resume_only || resume_session_id.is_some()) {
+            return Err(DomainError::invalid_input("force_new", "A fresh session cannot resume a previous session."));
+        }
+        if retry_source_session_id.is_some() && (scope_kind != "retry" || !matches!(mode, "qa" | "game")) {
+            return Err(DomainError::invalid_input("retry_source_session_id", "Expected a Q&A or game retry."));
         }
         let chapter_auto = submode == "chapter_auto";
         if chapter_auto && (scope_kind != "chapter" || mode != "flashcard" || game_type.is_some() || resume_session_id.is_some()) {
@@ -827,6 +874,8 @@ impl LearningService {
         });
         // False/omitted retains the legacy operation receipt fingerprint.
         if resume_only { payload["resume_only"]=json!(true); }
+        if force_new { payload["force_new"]=json!(true); }
+        if let Some(source) = retry_source_session_id { payload["retry_source_session_id"]=json!(source); }
 
         let (_, snap, events) = self.boot.db.with_write(
             request_id,
@@ -834,6 +883,18 @@ impl LearningService {
             "start_or_resume_session",
             &payload,
             |ctx| {
+                if let Some(source) = retry_source_session_id {
+                    let valid: bool = ctx.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE id=?1 AND status IN ('completed_full','completed_partial')
+                         AND topic_id IS ?2 AND chapter_id IS ?3 AND mode=?4 AND game_type IS ?5)",
+                        params![source, topic_id, chapter_id, mode, game_type], |r| r.get(0)).map_err(read_failed)?;
+                    if !valid { return Err(DomainError::invalid_input("retry_source_session_id", "Retry source scope or status is invalid.")); }
+                    if let Some(sid) = resume_session_id {
+                        let expected = format!("{}:{}:{}:{}:{}:retry-source:{}",scope_kind,topic_id.unwrap_or("all"),chapter_id.unwrap_or("all"),mode,game_type.unwrap_or(submode),source);
+                        let compatible: bool = ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE id=?1 AND session_key=?2)",params![sid,expected],|r|r.get(0)).map_err(read_failed)?;
+                        if !compatible {return Err(DomainError::invalid_input("resume_session_id","Retry source does not match the session."));}
+                    }
+                }
                 if resume_only {
                     let sid=resume_session_id.ok_or_else(||DomainError::invalid_input("resume_session_id","Thiếu mã phiên."))?;
                     let exists:bool=ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE id=?1)",[sid],|r|r.get(0)).map_err(read_failed)?;
@@ -883,7 +944,7 @@ impl LearningService {
                 let decision = if chapter_auto {
                     let tid = topic_id.ok_or_else(|| DomainError::invalid_input("topic_id", "Thiếu chủ đề."))?;
                     let cid = chapter_id.ok_or_else(|| DomainError::invalid_input("chapter_id", "Thiếu chương."))?;
-                    Some(resolve_chapter_flashcard_review(&ctx.tx, tid, cid, now)?)
+                    Some(resolve_chapter_flashcard_review(&ctx.tx, tid, cid, now, !force_new)?)
                 } else {
                     None
                 };
@@ -899,7 +960,7 @@ impl LearningService {
                         close_empty_zombie_session(ctx, sid, scope_kind, topic_id, chapter_id, mode, now)?;
                         let tid = topic_id.ok_or_else(|| DomainError::invalid_input("topic_id", "Thiếu chủ đề."))?;
                         let cid = chapter_id.ok_or_else(|| DomainError::invalid_input("chapter_id", "Thiếu chương."))?;
-                        let next_dec = resolve_chapter_flashcard_review(&ctx.tx, tid, cid, now)?;
+                        let next_dec = resolve_chapter_flashcard_review(&ctx.tx, tid, cid, now, true)?;
                         if next_dec.action == "unavailable" {
                             return Err(DomainError::new(
                                 "NO_ELIGIBLE_CONTENT", "Không có nội dung phù hợp để bắt đầu phiên.", false,
@@ -914,8 +975,13 @@ impl LearningService {
                     None => submode.to_string(),
                 };
                 let submode = resolved_action.as_str();
-                let session_key = format!("{}:{}:{}:{}:{}", scope_kind, topic_id.unwrap_or("all"),
+                let mut session_key = format!("{}:{}:{}:{}:{}", scope_kind, topic_id.unwrap_or("all"),
                     chapter_id.unwrap_or("all"), mode, game_type.unwrap_or(submode));
+
+                if let Some(source) = retry_source_session_id {
+                    session_key.push_str(":retry-source:");
+                    session_key.push_str(source);
+                }
 
                 // The dashboard carries the exact unfinished session id. Resume it directly so
                 // sessions whose key includes game_type/submode are not silently replaced.
@@ -953,7 +1019,7 @@ impl LearningService {
                 }
 
                 // Invalidate superseded incompatible chapter flashcard sessions when chapter_auto creates a replacement
-                if chapter_auto {
+                if chapter_auto && !force_new {
                     if let (Some(tid), Some(cid)) = (topic_id, chapter_id) {
                         let _ = ctx.tx.execute(
                             "UPDATE learning_sessions SET status = 'invalidated', lease_id = NULL
@@ -965,23 +1031,24 @@ impl LearningService {
                 }
 
                 // Pause any other currently active session so there is strictly 1 foreground lease
-                let _ = ctx.tx.execute(
+                ctx.tx.execute(
                     "UPDATE learning_sessions SET status = 'paused', lease_id = NULL WHERE status = 'active' AND (session_key != ?1 OR ?2)",
-                    params![&session_key, chapter_auto],
-                );
+                    params![&session_key, chapter_auto || force_new],
+                ).map_err(read_failed)?;
 
                 // Resume existing unfinished session for exact key only if it still has actionable items
                 let existing_id: Option<String> = ctx
                     .tx
                     .query_row(
-                        "SELECT id FROM learning_sessions WHERE session_key = ?1 AND status IN ('active', 'paused') ORDER BY started_at DESC LIMIT 1",
+                        "SELECT id FROM learning_sessions WHERE session_key = ?1 AND status IN ('active', 'paused')
+                         ORDER BY (status='active') DESC, started_at DESC, rowid DESC LIMIT 1",
                         [&session_key],
                         |r| r.get(0),
                     )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
 
-                if let Some(sid) = existing_id.filter(|_| !chapter_auto) {
+                if let Some(sid) = existing_id.filter(|_| !chapter_auto && !force_new) {
                     if session_has_actionable_items(&ctx.tx, &sid, mode, now)? {
                         resume_existing_session(ctx, &sid, now)?;
                         return load_session_snapshot(&ctx.tx, &sid);
@@ -1000,6 +1067,7 @@ impl LearningService {
 
                 let mut candidate_ids: Vec<(String, String, String, String)> = Vec::new();
                 let mut locked_missing: Vec<String> = Vec::new();
+                let mut invalid_quizzes = Vec::new();
 
                 {
                     let mut stmt = ctx
@@ -1012,18 +1080,26 @@ impl LearningService {
                                AND (?2 IS NULL OR e.topic_id = ?2)
                                AND (?3 IS NULL OR e.parent_id = ?3 OR e.parent_id IN (SELECT id FROM entities WHERE parent_id = ?3))
                                AND (?4 IS NULL OR e.template_id = ?4)
+                               AND (?5 IS NULL OR EXISTS (
+                                   SELECT 1 FROM session_items i WHERE i.session_id = ?5 AND i.entity_id = e.id
+                                     AND i.revision_id = e.current_revision_id AND i.assisted=0 AND i.first_outcome IN ('wrong', 'self_wrong')
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM json_each(i.snapshot_json, '$.presentation_v1.reference_revisions') ref
+                                         LEFT JOIN content_revisions bound ON bound.id=ref.value
+                                         LEFT JOIN entities target ON target.id=bound.entity_id
+                                         WHERE COALESCE(target.recall_revision_id,target.current_revision_id) IS NOT ref.value)))
                              ORDER BY e.sort_order ASC, e.id ASC",
                         )
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
                     let rows: Vec<(String, String, String, String)> = stmt
-                        .query_map(params![entity_kind, topic_id, chapter_id, game_type], |r| {
+                        .query_map(params![entity_kind, topic_id, chapter_id, game_type, retry_source_session_id], |r| {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                         })
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
-                        .filter_map(Result::ok)
-                        .collect();
+                        .collect::<Result<Vec<_>,_>>().map_err(read_failed)?;
 
                     let mut gate_cache = GateEvalCache::default();
+                    prime_candidate_gates(&ctx.tx, rows.iter().map(|r|r.0.as_str()), &mut gate_cache)?;
                     let schedules_map = if mode == "flashcard" {
                         load_all_schedules_map(&ctx.tx)?
                     } else {
@@ -1032,7 +1108,7 @@ impl LearningService {
                     for (eid, tid, rev, tpl) in rows {
                         match evaluate_entity_gate_cached(&ctx.tx, &eid, &mut gate_cache)? {
                             GateDecision::Eligible => {
-                                if scope_kind == "retry" {
+                                if scope_kind == "retry" && retry_source_session_id.is_none() {
                                     let is_wrong = if mode == "flashcard" {
                                         let sched = schedules_map.get(&eid);
                                         let last_rating: Option<i64> = ctx
@@ -1080,6 +1156,7 @@ impl LearningService {
                             GateDecision::Locked { missing_ids } => {
                                 locked_missing.extend(missing_ids);
                             }
+                            GateDecision::Unavailable { reason, .. } if reason == "invalid_quiz_payload" => invalid_quizzes.push(eid),
                             GateDecision::Unavailable { .. } => {}
                         }
                     }
@@ -1093,6 +1170,10 @@ impl LearningService {
                             false,
                         )
                         .with_affected(locked_missing));
+                    }
+                    if !invalid_quizzes.is_empty() {
+                        return Err(DomainError::new("NO_ELIGIBLE_CONTENT","Nội dung câu hỏi của vòng chơi không hợp lệ.",false)
+                            .with_affected(invalid_quizzes).with_detail("unavailable_reason",json!("invalid_quiz_payload")));
                     }
                     let code = if submode == "due" { "NO_DUE_CARDS" } else { "NO_ELIGIBLE_CONTENT" };
                     return Err(DomainError::new(code, "Không có nội dung phù hợp để bắt đầu phiên.", false));
@@ -1211,6 +1292,7 @@ impl LearningService {
                 }
 
                 super::matching_session::ensure(&ctx.tx, &session_id)?;
+                presentation::ensure(&ctx.tx, &session_id)?;
                 ctx.emit_event(
                     "learning.session_changed",
                     json!({ "session_id": session_id, "mode": mode, "status": "active" }),
@@ -1242,6 +1324,7 @@ impl LearningService {
         expected_session_version: Option<i64>,
     ) -> Result<(SessionSnapshot, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
+        self.boot.db.with_read(generation, |conn, _| verify_flashcard_item_kind(conn, session_id, item_id))?;
         let now = learning_interaction_now_ms();
         let (_, (snap, quote_opt), events) = self.boot.db.with_write(
             request_id,
@@ -1249,6 +1332,7 @@ impl LearningService {
             "reveal_flashcard",
             &json!({ "session_id": session_id, "item_id": item_id }),
             |ctx| {
+                verify_flashcard_item_kind(&ctx.tx, session_id, item_id)?;
                 verify_session_lease_and_version(&ctx.tx, session_id, lease_id, expected_session_version, true)?;
                 let (sess_status, submode): (String, String) = ctx
                     .tx
@@ -1441,6 +1525,7 @@ impl LearningService {
         expected_session_version: Option<i64>,
     ) -> Result<(SessionSnapshot, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
+        self.boot.db.with_read(generation, |conn, _| verify_flashcard_item_kind(conn, session_id, item_id))?;
         let rating = FsrsRating::from_u8(rating_u8)
             .ok_or_else(|| DomainError::invalid_input("rating", "rating must be 1..=4"))?;
         let now = learning_interaction_now_ms();
@@ -1451,6 +1536,7 @@ impl LearningService {
             "grade_flashcard",
             &json!({ "session_id": session_id, "item_id": item_id, "rating": rating_u8 }),
             |ctx| {
+                verify_flashcard_item_kind(&ctx.tx, session_id, item_id)?;
                 verify_session_lease_and_version(&ctx.tx, session_id, lease_id, expected_session_version, true)?;
                 let (card_id, rev_id, phase, assisted, first_revealed, snap_json): (String, String, String, i64, Option<i64>, String) = ctx
                     .tx
@@ -1703,7 +1789,7 @@ impl LearningService {
                     .ok_or_else(|| DomainError::new("UNDO_NOT_AVAILABLE", "Không có lượt đánh giá hợp lệ để hoàn tác.", false))?;
 
                 let (ev_id, card_id, occ_id, before_json, after_ver) = row;
-                verify_session_item_entity_valid(&ctx.tx, &card_id, "", false)?;
+                verify_undo_gate(&ctx.tx, &card_id, &occ_id)?;
                 let cur_sched = read_schedule(&ctx.tx, &card_id)?;
                 if cur_sched.as_ref().map(|s| s.schedule_version) != Some(after_ver) {
                     return Err(DomainError::new(
@@ -1904,6 +1990,12 @@ impl LearningService {
 
                 let tpl: TemplatePayload = serde_json::from_str(&raw_payload)
                     .map_err(|e| DomainError::new("CONTENT_INVALID", e.to_string(), false))?;
+
+                let decoded;
+                let answer_payload = if matches!(tpl,TemplatePayload::QT01 { .. }) {
+                    decoded = presentation::decode(&ctx.tx, item_id, &rev_id, &[], "Q-T01", answer_payload)?;
+                    &decoded
+                } else { answer_payload };
 
                 let (next_phase, outcome) = match tpl {
                     TemplatePayload::QT01 { correct_id, .. } => {
@@ -2170,6 +2262,16 @@ impl LearningService {
                 let tpl: TemplatePayload = serde_json::from_str(&raw_payload)
                     .map_err(|e| DomainError::new("CONTENT_INVALID", e.to_string(), false))?;
 
+                let decoded;
+                let mut resolved_game = serde_json::from_str(&raw_payload).map_err(presentation::invalid)?;
+                let action_payload = if matches!(tpl,TemplatePayload::GT03 {..}|TemplatePayload::GT04 {..}) {
+                    let topic: String = ctx.tx.query_row("SELECT topic_id FROM entities WHERE id=?1", [&eid], |r|r.get(0)).map_err(read_failed)?;
+                    let kind = if matches!(tpl,TemplatePayload::GT03 {..}) {"G-T03"} else {"G-T04"};
+                    let references = hydrate_game_reference_payload(&ctx.tx, kind, &mut resolved_game, &topic)?;
+                    decoded = presentation::decode(&ctx.tx, item_id, &rev_id, &references, kind, action_payload)?;
+                    &decoded
+                } else {action_payload};
+
                 let assisted_reveal = matches!(tpl, TemplatePayload::GT01 { .. } | TemplatePayload::GT02 { .. } | TemplatePayload::GT04 { .. })
                     && action_payload.get("reveal_answer").and_then(|v| v.as_bool()) == Some(true);
                 let matching = if matches!(tpl, TemplatePayload::GT01 { .. }) {
@@ -2201,41 +2303,8 @@ impl LearningService {
                             .unwrap_or_default();
                         submitted == expected
                     }
-                    TemplatePayload::GT03 { correct_id, question_ref, .. } => {
-                        let expected_id = if let Some(cid) = correct_id {
-                            cid
-                        } else if let Some(qref) = question_ref {
-                            let target_raw = ctx
-                                .tx
-                                .query_row(
-                                    "SELECT cr.payload_json FROM entities e JOIN content_revisions cr ON cr.id = e.current_revision_id WHERE e.id = ?1 AND e.deleted_at IS NULL AND e.status = 'valid'",
-                                    [&qref],
-                                    |r| r.get::<_, String>(0),
-                                )
-                                .optional()
-                                .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
-                                .ok_or_else(|| {
-                                    DomainError::new(
-                                        "INVALID_STATE",
-                                        "Nội dung tham chiếu của vòng chơi không còn hợp lệ.",
-                                        false,
-                                    )
-                                })?;
-                            match serde_json::from_str::<TemplatePayload>(&target_raw) {
-                                Ok(TemplatePayload::QT01 { correct_id, .. }) => correct_id,
-                                _ => {
-                                    return Err(DomainError::new(
-                                        "INVALID_STATE",
-                                        "Nội dung tham chiếu của vòng chơi không còn hợp lệ.",
-                                        false,
-                                    ));
-                                }
-                            }
-                        } else {
-                            String::new()
-                        };
-                        !expected_id.is_empty()
-                            && action_payload.get("option_id").and_then(|v| v.as_str()) == Some(expected_id.as_str())
+                    TemplatePayload::GT03 { .. } => {
+                        action_payload.get("option_id").and_then(Value::as_str) == resolved_game["correct_id"].as_str()
                     }
                     TemplatePayload::GT04 { .. } => {
                         let submitted:HashMap<String,String>=action_payload.get("assignments").and_then(Value::as_object)
@@ -2527,6 +2596,13 @@ impl LearningService {
             "report_content_issue",
             &payload,
             |ctx| {
+                if skip_current {
+                    let active: bool = ctx.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM learning_sessions s JOIN session_items i ON i.session_id=s.id
+                         WHERE s.id=?1 AND s.status='active' AND i.id=?2 AND i.entity_id=?3)",
+                        params![session_id,item_id,entity_id], |r| r.get(0)).map_err(read_failed)?;
+                    if !active { return Err(DomainError::new("INVALID_STATE","Only an active session can skip this item.",false)); }
+                }
                 if let Some(time)=time_context {
                     let sid=session_id.ok_or_else(||DomainError::invalid_input("timeContext","Timed report requires a session."))?;
                     let item=item_id.ok_or_else(||DomainError::invalid_input("timeContext","Timed report requires an item."))?;
@@ -2706,7 +2782,7 @@ pub(crate) fn invalidate_entity_in_sessions(
                  JOIN learning_sessions ls ON ls.id = si.session_id
                  WHERE si.entity_id = ?1
                    AND ls.status IN ('active', 'paused')
-                   AND si.phase IN ('front', 'ready', 'back', 'waiting', 'self_compare', 'feedback')",
+                   AND si.phase IN ('front', 'ready', 'back', 'waiting', 'self_compare', 'feedback', 'skipped')",
             )
             .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
         let rows: Vec<(String, String, Option<String>, Option<String>, String, String)> = st
@@ -2732,9 +2808,9 @@ pub(crate) fn invalidate_entity_in_sessions(
         ctx.tx
             .execute(
                 "UPDATE session_items
-                 SET phase = 'invalidated', snapshot_json = '{}', updated_at = ?1
+                 SET phase = 'invalidated', snapshot_json = json_remove(snapshot_json, '$.quote'), updated_at = ?1
                  WHERE entity_id = ?2
-                   AND phase IN ('front', 'ready', 'back', 'waiting', 'self_compare', 'feedback')
+                   AND phase IN ('front', 'ready', 'back', 'waiting', 'self_compare', 'feedback', 'skipped')
                    AND session_id IN (SELECT id FROM learning_sessions WHERE status IN ('active', 'paused'))",
                 params![now, tid],
             )
@@ -2798,12 +2874,12 @@ fn session_has_actionable_items(
 }
 
 fn has_invalid_completion_occurrences(conn: &Connection, session_id: &str) -> Result<bool, DomainError> {
-    let mut stmt=conn.prepare("SELECT entity_id FROM session_items WHERE session_id=?1 AND item_kind='G-T04' AND phase IN ('front','back','ready','feedback','waiting','self_compare')").map_err(read_failed)?;
+    let mut stmt=conn.prepare("SELECT entity_id FROM session_items WHERE session_id=?1 AND item_kind IN ('G-T03','G-T04') AND phase IN ('front','back','ready','feedback','waiting','self_compare')").map_err(read_failed)?;
     let ids=stmt.query_map([session_id],|r|r.get::<_,String>(0)).map_err(read_failed)?.collect::<Result<Vec<_>,_>>().map_err(read_failed)?;
     drop(stmt);
     let mut cache = GateEvalCache::default();
     for id in ids {
-        if matches!(evaluate_entity_gate_cached(conn,&id,&mut cache)?,GateDecision::Unavailable{reason,..} if reason=="invalid_completion_payload") {
+        if matches!(evaluate_entity_gate_cached(conn,&id,&mut cache)?,GateDecision::Unavailable{reason,..} if matches!(reason.as_str(),"invalid_completion_payload"|"invalid_quiz_payload")) {
             return Ok(true);
         }
     }
@@ -2890,6 +2966,18 @@ pub(crate) fn flashcard_revision_matches_recall(
         |row| row.get(0),
     )
     .map_err(read_failed)
+}
+
+fn verify_flashcard_item_kind(conn: &Connection, session_id: &str, item_id: &str) -> Result<(), DomainError> {
+    let kind: Option<(String, String)> = conn.query_row(
+        "SELECT s.mode, i.item_kind FROM learning_sessions s JOIN session_items i ON i.session_id=s.id WHERE s.id=?1 AND i.id=?2",
+        params![session_id, item_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(read_failed)?;
+    match kind {
+        Some((mode, kind)) if mode == "flashcard" && kind.starts_with("F-T") => Ok(()),
+        Some(_) => Err(DomainError::invalid_input("item_id", "Flashcard command requires a flashcard session and item.")),
+        None => Err(DomainError::not_found("SESSION_NOT_FOUND", "Không tìm thấy thẻ trong phiên.")),
+    }
 }
 
 fn verify_session_lease_and_version(
@@ -2996,6 +3084,12 @@ fn verify_practice_item_gate(
             false,
         )),
     }
+}
+
+fn verify_undo_gate(conn:&Connection,card_id:&str,occurrence:&str)->Result<(),DomainError> {
+    let revision:String=conn.query_row("SELECT revision_id FROM session_items WHERE id=?1 AND entity_id=?2",params![occurrence,card_id],|r|r.get(0)).optional().map_err(read_failed)?
+        .ok_or_else(||DomainError::new("INVALID_STATE","Review occurrence is unavailable.",false))?;
+    verify_practice_item_gate(conn,card_id,&revision,true)
 }
 
 fn persist_item_quote(
@@ -3129,6 +3223,7 @@ fn resume_existing_session(
         return Err(error);
     };
     super::matching_session::ensure(&ctx.tx, sid)?;
+    presentation::ensure(&ctx.tx, sid)?;
     let lease = Uuid::new_v4().to_string();
     ctx.tx.execute(
         "UPDATE learning_sessions SET status='paused',lease_id=NULL WHERE status='active' AND id!=?1", [sid])
@@ -3218,6 +3313,11 @@ pub(crate) struct GateEvalCache {
 }
 
 pub(crate) fn prime_topic_gate_cache(conn: &Connection, topic: &TopicProjection, cache: &mut GateEvalCache) -> Result<(),DomainError> {
+    prime_topics_gate_cache(conn,std::slice::from_ref(topic),cache)
+}
+
+pub(crate) fn prime_topics_gate_cache(conn: &Connection, topics: &[TopicProjection], cache: &mut GateEvalCache) -> Result<(),DomainError> {
+    for topic in topics {
     for entity in &topic.entities {
         let payload = if matches!(entity.template_id.as_deref(),Some("G-T03"|"G-T04")) { entity.payload.to_string() } else { "{}".into() };
         cache.entities.insert(entity.id.clone(),(topic.id.clone(),entity.parent_id.clone(),entity.status.clone(),None,topic.kind.clone(),entity.template_id.clone(),payload));
@@ -3227,8 +3327,31 @@ pub(crate) fn prime_topic_gate_cache(conn: &Connection, topic: &TopicProjection,
         if entity.kind=="chapter" { cache.parent_to_chapter.insert(entity.id.clone(),Some(entity.id.clone())); }
         else if entity.kind=="lesson" { cache.parent_to_chapter.insert(entity.id.clone(),entity.parent_id.clone()); }
     }
-    let mut st=conn.prepare("SELECT owner.id,d.dep_kind,d.target_entity_id,d.target_revision_id,target.status,target.deleted_at FROM entities owner JOIN content_dependencies d ON d.owner_revision_id=owner.current_revision_id LEFT JOIN entities target ON target.id=d.target_entity_id WHERE owner.topic_id=?1 AND owner.deleted_at IS NULL").map_err(read_failed)?;
-    let rows=st.query_map([&topic.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).map_err(read_failed)?.collect::<Result<Vec<_>,_>>().map_err(read_failed)?;
+    }
+    let ids:Vec<_> = topics.iter().flat_map(|topic|topic.entities.iter().map(|e|e.id.as_str())).collect();
+    prime_dependencies(conn, &json!(ids).to_string(), cache)
+}
+
+fn prime_candidate_gates<'a>(conn: &Connection, ids: impl Iterator<Item=&'a str>, cache: &mut GateEvalCache) -> Result<(),DomainError> {
+    let ids = json!(ids.collect::<Vec<_>>()).to_string();
+    let mut st=conn.prepare(
+        "SELECT e.id,e.topic_id,e.parent_id,e.status,e.deleted_at,t.kind,e.template_id,
+             CASE WHEN e.template_id IN ('G-T03','G-T04') THEN cr.payload_json ELSE '{}' END
+         FROM entities e JOIN topics t ON t.id=e.topic_id LEFT JOIN content_revisions cr ON cr.id=e.current_revision_id
+         WHERE e.id IN (SELECT value FROM json_each(?1))").map_err(read_failed)?;
+    let rows = st.query_map([&ids],|r| Ok((r.get::<_,String>(0)?,(r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))) .map_err(read_failed)?;
+    for row in rows {
+        let (id,entity) = row.map_err(read_failed)?;
+        cache.entities.insert(id.clone(),entity);
+        cache.dependencies.insert(id.clone(),vec![]);
+        cache.broken_links.insert(id,vec![]);
+    }
+    prime_dependencies(conn, &ids, cache)
+}
+
+fn prime_dependencies(conn:&Connection, ids:&str, cache:&mut GateEvalCache)->Result<(),DomainError> {
+    let mut st=conn.prepare("SELECT owner.id,d.dep_kind,d.target_entity_id,d.target_revision_id,target.status,target.deleted_at FROM entities owner JOIN content_dependencies d ON d.owner_revision_id=owner.current_revision_id LEFT JOIN entities target ON target.id=d.target_entity_id WHERE owner.id IN (SELECT value FROM json_each(?1)) AND owner.deleted_at IS NULL").map_err(read_failed)?;
+    let rows=st.query_map([ids],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<i64>>(5)?))).map_err(read_failed)?.collect::<Result<Vec<_>,_>>().map_err(read_failed)?;
     for(owner,kind,id,revision,status,deleted) in rows {
         let valid=status.as_deref()==Some("valid") && deleted.is_none();
         cache.target_valid.insert(id.clone(),valid);
@@ -3282,13 +3405,13 @@ pub(crate) fn evaluate_entity_gate_cached(
         });
     };
 
-    if tpl_opt.as_deref()==Some("G-T04") && status_s=="valid" && deleted_at.is_none() {
-        let resolved=serde_json::from_str::<TemplatePayload>(&payload_s)
-            .map_err(|e|DomainError::new("CONTENT_INVALID",e.to_string(),false))
-            .and_then(|owner|resolve_gt04_db(conn,&owner,&_tid));
-        if let Err(error)=resolved {
-            if error.code!="CONTENT_INVALID" {return Err(error);}
-            return Ok(GateDecision::Unavailable {reason:"invalid_completion_payload".into(),affected_ids:vec![entity_id.into()]});
+    if let Some(kind @ ("G-T03" | "G-T04")) = tpl_opt.as_deref().filter(|_| status_s == "valid" && deleted_at.is_none()) {
+        let resolved = serde_json::from_str::<Value>(&payload_s).map_err(presentation::invalid)
+            .and_then(|mut raw| hydrate_game_reference_payload(conn, kind, &mut raw, &_tid));
+        if let Err(error) = resolved {
+            if error.code != "CONTENT_INVALID" { return Err(error); }
+            let reason = if kind == "G-T04" {"invalid_completion_payload"} else {"invalid_quiz_payload"};
+            return Ok(GateDecision::Unavailable {reason:reason.into(),affected_ids:vec![entity_id.into()]});
         }
     }
     let status = match status_s.as_str() {
@@ -3525,7 +3648,7 @@ fn find_first_incomplete_summary_chapter_cached(
         } else {
             continue;
         };
-        if snap.summary_id.is_some() && snap.missing_lesson_ids.is_empty() && snap.summary_missing {
+        if snap.summary_id.is_some() && snap.missing_lesson_ids.is_empty() && snap.summary_missing && !snap.summary_unavailable {
             return Some(cid);
         }
     }
@@ -3610,7 +3733,7 @@ fn resumable_chapter_flashcards(
 }
 
 fn resolve_chapter_flashcard_review(
-    conn: &Connection, topic_id: &str, chapter_id: &str, now: i64,
+    conn: &Connection, topic_id: &str, chapter_id: &str, now: i64, allow_resume: bool,
 ) -> Result<ChapterFlashcardReview, DomainError> {
     let mut stmt = conn.prepare(
         "SELECT e.id FROM entities e
@@ -3633,7 +3756,7 @@ fn resolve_chapter_flashcard_review(
             ids.insert(id);
         }
     }
-    let session_id = resumable_chapter_flashcards(conn, Some(chapter_id), &ids)?.remove(chapter_id);
+    let session_id = if allow_resume { resumable_chapter_flashcards(conn, Some(chapter_id), &ids)?.remove(chapter_id) } else { None };
     Ok(chapter_flashcard_decision(&ids, &schedules, now, session_id))
 }
 
@@ -3895,8 +4018,7 @@ fn compute_session_result_summary(conn: &Connection, session_id: &str) -> Result
     let rows: Vec<(String, String, i64, Option<String>)> = stmt
         .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<Vec<_>,_>>().map_err(read_failed)?;
 
     // Deduplicate short-step repeat occurrences by entity_id so processed_count <= planned_count and accuracy reflects first attempt (M-10)
     let mut by_entity: HashMap<String, Vec<(&str, i64, Option<&str>)>> = HashMap::new();
@@ -3924,6 +4046,13 @@ fn compute_session_result_summary(conn: &Connection, session_id: &str) -> Result
         let any_assisted = occs.iter().any(|(_, ass, _)| *ass == 1);
         let first_out = occs.first().and_then(|(_, _, o)| *o);
         let final_phase = occs.last().map(|(p, _, _)| *p).unwrap_or("");
+        if sess_mode == "game" {
+            match first_out {
+                Some("correct") => correct += 1,
+                Some("wrong") => wrong += 1,
+                _ => {}
+            }
+        }
         match final_phase {
             "feedback" if sess_mode == "game" => {
                 // Wrong game attempt keeps round active until solved or skipped (H-04)
@@ -3934,7 +4063,7 @@ fn compute_session_result_summary(conn: &Connection, session_id: &str) -> Result
                 if any_assisted {
                     assisted += 1;
                 }
-                if !any_assisted {
+                if !any_assisted && sess_mode != "game" {
                     match first_out {
                         Some("correct" | "good" | "easy") => correct += 1,
                         Some("wrong" | "again" | "hard") => wrong += 1,
@@ -3962,25 +4091,22 @@ fn compute_session_result_summary(conn: &Connection, session_id: &str) -> Result
         }
     }
 
-    let latest_review: Option<(String, i64)> = conn
+    let latest_review: Option<(String, i64, String)> = conn
         .query_row(
-            "SELECT card_id, after_version FROM review_events
+            "SELECT card_id, after_version, occurrence_id FROM review_events
              WHERE session_id = ?1 AND undone_at IS NULL
              ORDER BY committed_at DESC, rowid DESC LIMIT 1",
             [session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
         )
         .optional()
-        .unwrap_or(None);
-    let can_undo_last: bool = if let Some((card_id, after_ver)) = latest_review {
-        let entity_ok: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ?1 AND status = 'valid' AND deleted_at IS NULL)",
-                [&card_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            == 1;
+        .map_err(read_failed)?;
+    let can_undo_last: bool = if let Some((card_id, after_ver, occurrence)) = latest_review {
+        let entity_ok = match verify_undo_gate(conn,&card_id,&occurrence) {
+            Ok(()) => true,
+            Err(e) if matches!(e.code.as_str(),"LEARNING_GATE_LOCKED"|"INVALID_STATE"|"QUOTE_STALE_REVISION") => false,
+            Err(e) => return Err(e),
+        };
         let sched_ver: Option<i64> = conn
             .query_row(
                 "SELECT schedule_version FROM flashcard_schedules WHERE card_id = ?1",
@@ -3994,7 +4120,19 @@ fn compute_session_result_summary(conn: &Connection, session_id: &str) -> Result
         false
     };
 
+    let flashcard_counts = if sess_mode == "flashcard" {
+        Some(conn.query_row(
+            "WITH ranked AS (
+                SELECT rating, ROW_NUMBER() OVER (PARTITION BY card_id ORDER BY committed_at DESC, rowid DESC) AS n
+                FROM review_events WHERE session_id=?1 AND undone_at IS NULL
+             ) SELECT COUNT(*), COUNT(CASE WHEN rating IN (3,4) THEN 1 END), COUNT(CASE WHEN rating IN (1,2) THEN 1 END),
+                 (SELECT COUNT(DISTINCT entity_id) FROM practice_attempts WHERE session_id=?1 AND attempt_kind='flashcard_practice')
+               FROM ranked WHERE n=1", [session_id], |r| Ok(FlashcardCounts {
+                   graded_unique:r.get(0)?, good_easy:r.get(1)?, again_hard:r.get(2)?, practiced_unique:r.get(3)?,
+               })).map_err(read_failed)?)
+    } else { None };
     Ok(SessionResultSummary {
+        flashcard_counts,
         planned_count,
         processed_count: processed,
         independent_correct: correct,
@@ -4105,15 +4243,16 @@ fn load_session_snapshot(
             "SELECT si.id, si.ordinal, si.entity_id, si.revision_id, si.item_kind, si.phase,
                     si.assisted, si.skip_count, si.first_revealed_at, si.waiting_until,
                     si.first_outcome, si.latest_outcome, COALESCE(cr.payload_json, '{}'),
-                    COALESCE(si.snapshot_json, '{}')
+                    COALESCE(si.snapshot_json, '{}'), e.topic_id, si.draft_json
              FROM session_items si
              LEFT JOIN content_revisions cr ON cr.id = si.revision_id
+             LEFT JOIN entities e ON e.id=si.entity_id
              WHERE si.session_id = ?1
              ORDER BY si.ordinal ASC",
         )
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
 
-    let raw_items: Vec<(String, i64, String, String, String, String, bool, i64, bool, Option<i64>, Option<String>, Option<String>, String, String)> = stmt
+    let raw_items: Vec<(String, i64, String, String, String, String, bool, i64, bool, Option<i64>, Option<String>, Option<String>, String, String, Option<String>, Option<String>)> = stmt
         .query_map([session_id], |r| {
             Ok((
                 r.get(0)?,
@@ -4130,26 +4269,46 @@ fn load_session_snapshot(
                 r.get(11)?,
                 r.get(12)?,
                 r.get(13)?,
+                r.get(14)?,
+                r.get(15)?,
             ))
         })
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<Vec<_>,_>>().map_err(read_failed)?;
 
     let sess_seed = row.14 as u64;
     let items: Vec<SessionItemView> = raw_items
         .into_iter()
-        .map(|(id, ordinal, entity_id, revision_id, kind, phase, assisted, skip_count, first_revealed, waiting_until, first_outcome, latest_outcome, raw_s, snap_s)| {
-            let item_topic:Option<String>=conn.query_row("SELECT topic_id FROM entities WHERE id=?1",[&entity_id],|r|r.get(0)).optional().map_err(read_failed)?;
-            let mut raw_v: Value = serde_json::from_str(&raw_s).unwrap_or(json!({}));
+        .map(|(id, ordinal, entity_id, revision_id, kind, phase, assisted, skip_count, first_revealed, waiting_until, first_outcome, latest_outcome, raw_s, snap_s, item_topic, draft)| {
+            let mut raw_v: Value = serde_json::from_str(&raw_s).map_err(presentation::invalid)?;
             let mut phase = phase;
-            if let Err(error)=hydrate_game_reference_payload(conn, &kind, &mut raw_v, item_topic.as_deref()) {
-                if kind!="G-T04" || error.code!="CONTENT_INVALID" {return Err(error);}
+            let snapshot: Value = serde_json::from_str(&snap_s).map_err(presentation::invalid)?;
+            let map = presentation::from_snapshot(&snapshot)?;
+            let prepared = hydrate_game_reference_payload(conn, &kind, &mut raw_v, item_topic.as_deref().unwrap_or(""))
+                .and_then(|references| {
+                    if let Some(map)=&map {
+                        map.check_binding(&revision_id, &references)?;
+                        map.project(&kind, &mut raw_v)?;
+                    }
+                    Ok(())
+                });
+            if let Err(error) = prepared {
+                if !matches!(kind.as_str(),"G-T03"|"G-T04") || !matches!(error.code.as_str(),"CONTENT_INVALID"|"REVISION_CONFLICT") {return Err(error);}
                 if matches!(phase.as_str(),"front"|"back"|"ready"|"waiting"|"feedback"|"self_compare") {phase="invalidated".into();}
-                raw_v=json!({"template_id":"G-T04","unavailable_reason":"invalid_completion_payload"});
+                let reason=if kind=="G-T04" {"invalid_completion_payload"} else {"invalid_quiz_payload"};
+                raw_v=json!({"template_id":kind,"unavailable_reason":reason});
+            }
+            let submitted_answer = if kind.starts_with("Q-T") && matches!(phase.as_str(),"feedback"|"resolved"|"self_compare"|"self_assessed") {
+                draft.as_deref().map(serde_json::from_str::<Value>).transpose().map_err(presentation::invalid)?
+                    .map(|mut answer| {if let Some(map)=&map {map.encode_choice(&mut answer)?;} Ok::<_,DomainError>(answer)}).transpose()?
+            } else {None};
+            if map.is_none() && matches!(kind.as_str(),"Q-T01"|"G-T03"|"G-T04") &&
+                (matches!(phase.as_str(),"front"|"ready"|"skipped"|"invalidated") || (kind.starts_with("G-T") && phase=="feedback")) &&
+                matches!(row.8.as_str(),"paused"|"active") {
+                raw_v[if kind=="G-T04" {"word_bank"} else {"options"}]=json!([]);
             }
             let public_payload = if kind == "G-T01" {
-                super::matching_session::project(&raw_v, &serde_json::from_str::<Value>(&snap_s).unwrap_or(json!({})), &phase)
+                super::matching_session::project(&raw_v, &snapshot, &phase)
                     ?
             } else { redact_public_payload(&raw_v, &kind, &phase, sess_seed ^ (ordinal as u64)) };
             let persisted_quote = read_persisted_item_quote(&snap_s);
@@ -4168,6 +4327,7 @@ fn load_session_snapshot(
                 first_outcome,
                 latest_outcome,
                 public_payload,
+                submitted_answer,
             })
         })
         .collect::<Result<Vec<_>,DomainError>>()?;
@@ -4210,62 +4370,56 @@ pub(crate) fn resolve_gt04_db(conn:&Connection, owner:&TemplatePayload, topic_id
 pub(crate) fn resolve_gt04_db_with_policy(
     conn:&Connection, owner:&TemplatePayload, topic_id:&str, policy:CompletionReferencePolicy,
 ) -> Result<crate::domain::compilers::ResolvedGt04,DomainError> {
-    crate::domain::compilers::resolve_gt04_reference(owner,|id| {
-        let row:Option<(String,String)>=conn.query_row(
-            "SELECT cr.payload_json,e.status FROM entities e JOIN content_revisions cr ON cr.id=e.current_revision_id WHERE e.id=?1 AND e.topic_id=?2 AND e.deleted_at IS NULL",
-            params![id,topic_id],|r|Ok((r.get(0)?,r.get(1)?)),
+    resolve_gt04_bound(conn, owner, topic_id, policy, &mut Vec::new())
+}
+
+fn resolve_gt04_bound(
+    conn: &Connection, owner: &TemplatePayload, topic_id: &str, policy: CompletionReferencePolicy, revisions: &mut Vec<Id>,
+) -> Result<crate::domain::compilers::ResolvedGt04, DomainError> {
+    crate::domain::compilers::resolve_gt04_reference(owner, |id| {
+        let row: Option<(String,String,String)> = conn.query_row(
+            "SELECT cr.payload_json,e.status,COALESCE(e.recall_revision_id,cr.id) FROM entities e JOIN content_revisions cr ON cr.id=e.current_revision_id
+             WHERE e.id=?1 AND e.topic_id=?2 AND e.deleted_at IS NULL", params![id,topic_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
         ).optional().map_err(read_failed)?;
-        let (raw,status)=row.ok_or_else(||DomainError::new("CONTENT_INVALID","Completion reference is unavailable.",false))?;
+        let (raw,status,revision)=row.ok_or_else(||DomainError::new("CONTENT_INVALID","Completion reference is unavailable.",false))?;
         let accepted=match policy {
             CompletionReferencePolicy::Playable => status=="valid",
             CompletionReferencePolicy::PackageRestore => matches!(status.as_str(),"valid"|"suspended"|"quarantined"),
         };
         if !accepted {return Err(DomainError::new("CONTENT_INVALID","Completion reference is unavailable.",false));}
-        serde_json::from_str(&raw).map_err(|e|DomainError::new("CONTENT_INVALID",e.to_string(),false))
+        revisions.push(revision);
+        serde_json::from_str(&raw).map_err(presentation::invalid)
     })
 }
 
-fn hydrate_game_reference_payload(conn: &Connection, item_kind: &str, raw_v: &mut Value, topic_id: Option<&str>) -> Result<(),DomainError> {
-    let Some(obj) = raw_v.as_object_mut() else {
-        return Ok(());
-    };
-    let is_gt03 = item_kind == "G-T03"
-        || obj.get("template_id").and_then(|v| v.as_str()) == Some("G-T03");
-    if is_gt03
-        && ["question", "options", "correct_id", "explanation"]
-            .iter()
-            .any(|k| obj.get(*k).map(|v| v.is_null()).unwrap_or(true))
-    {
-        if let Some(q_id) = obj.get("question_ref").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string()) {
-            if let Ok(q_raw) = conn.query_row(
-                "SELECT COALESCE(cr.payload_json, '{}')
-                 FROM entities e
-                 JOIN content_revisions cr ON cr.id = e.current_revision_id
-                 WHERE e.id = ?1 AND e.deleted_at IS NULL AND e.status = 'valid'",
-                [&q_id],
-                |r| r.get::<_, String>(0),
-            ) {
-                if let Ok(Value::Object(q_obj)) = serde_json::from_str::<Value>(&q_raw) {
-                    for key in ["question", "options", "correct_id", "explanation"] {
-                        if obj.get(key).map(|v| v.is_null()).unwrap_or(true) {
-                            if let Some(val) = q_obj.get(key) {
-                                obj.insert(key.to_string(), val.clone());
-                            }
-                        }
-                    }
-                }
-            }
+// Projection, grading and eligibility resolve the same validated question.
+fn hydrate_game_reference_payload(conn: &Connection, kind: &str, raw: &mut Value, topic: &str) -> Result<Vec<Id>,DomainError> {
+    let mut revisions = Vec::new();
+    if kind == "G-T03" {
+        let owner: TemplatePayload = serde_json::from_value(raw.clone()).map_err(presentation::invalid)?;
+        crate::domain::validator::validate_template_payload(&owner).into_domain_error().map_err(|e|presentation::invalid(e.message_key))?;
+        if let TemplatePayload::GT03 { question_ref:Some(id), .. } = owner {
+            if id.trim().is_empty() {return Ok(revisions);}
+            let target: Option<(String,String)> = conn.query_row(
+                "SELECT COALESCE(e.recall_revision_id,cr.id),cr.payload_json FROM entities e JOIN content_revisions cr ON cr.id=e.current_revision_id
+                 WHERE e.id=?1 AND e.topic_id=?2 AND e.status='valid' AND e.deleted_at IS NULL AND e.template_id='Q-T01'",
+                params![id,topic], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(read_failed)?;
+            let (revision, source) = target.ok_or_else(||presentation::invalid("Unavailable quiz question"))?;
+            let source: TemplatePayload = serde_json::from_str(&source).map_err(presentation::invalid)?;
+            let TemplatePayload::QT01 {question,options,correct_id,explanation} = &source else {return Err(presentation::invalid("Invalid quiz reference type"));};
+            crate::domain::validator::validate_template_payload(&source).into_domain_error().map_err(|e|presentation::invalid(e.message_key))?;
+            raw["question"]=json!(question);
+            raw["options"]=json!(options);
+            raw["correct_id"]=json!(correct_id);
+            if raw["explanation"].is_null() {raw["explanation"]=json!(explanation);}
+            revisions.push(revision);
         }
-        return Ok(());
+    } else if kind == "G-T04" {
+        let owner = serde_json::from_value(raw.clone()).map_err(presentation::invalid)?;
+        let resolved = resolve_gt04_bound(conn,&owner,topic,CompletionReferencePolicy::Playable,&mut revisions)?;
+        *raw=serde_json::to_value(resolved.payload).map_err(presentation::invalid)?;
     }
-
-    let is_gt04 = item_kind == "G-T04" || obj.get("template_id").and_then(Value::as_str)==Some("G-T04");
-    if is_gt04 {
-        let owner:TemplatePayload=serde_json::from_value(raw_v.clone()).map_err(|e|DomainError::new("CONTENT_INVALID",e.to_string(),false))?;
-        let resolved=resolve_gt04_db(conn,&owner,topic_id.unwrap_or(""))?;
-        *raw_v=serde_json::to_value(resolved.payload).map_err(|e|DomainError::new("CONTENT_INVALID",e.to_string(),false))?;
-    }
-    Ok(())
+    Ok(revisions)
 }
 
 #[cfg(test)]
@@ -4555,10 +4709,10 @@ mod tests {
                 cloze_ref: Some(qt04.id.clone()),
                 sentence: None,
                 blanks: None,
-                word_bank: Some(vec![crate::domain::types::WordBankToken {
-                    id: "prompt".into(),
-                    text: "prompt".into(),
-                }]),
+                word_bank: Some(vec![
+                    crate::domain::types::WordBankToken {id:"prompt".into(),text:"prompt".into()},
+                    crate::domain::types::WordBankToken {id:"wrong".into(),text:"wrong".into()},
+                ]),
                 mapping: None,
                 reuse_policy: Some(crate::domain::types::TokenReusePolicy::SingleUse),
                 explanation: None,
@@ -4574,15 +4728,16 @@ mod tests {
         assert_eq!(pub_blanks[0].as_str(), Some("b1"));
         assert!(ref_item.public_payload.get("mapping").is_none());
 
+        let token = |item:&SessionItemView, label:&str| item.public_payload["word_bank"].as_array().unwrap().iter().find(|v|v["text"]==label).unwrap()["id"].clone();
         // H-04: wrong game attempt moves to 'feedback', and skip_session_item succeeds on 'feedback' game rounds
         let (wrong_g, _) = lrn
-            .submit_game_action("rrga4-wrong", Some(&gen), &gsess.id, &ref_item.id, &json!({ "assignments": { "b1": "wrong" } }))
+            .submit_game_action("rrga4-wrong", Some(&gen), &gsess.id, &ref_item.id, &json!({ "assignments": { "b1": token(ref_item,"wrong") } }))
             .unwrap();
         let wrong_item = wrong_g.items.iter().find(|it| it.id == ref_item.id).unwrap();
         assert_eq!(wrong_item.phase, "feedback");
 
         let (graded_g, _) = lrn
-            .submit_game_action("rrga4", Some(&gen), &gsess.id, &ref_item.id, &json!({ "assignments": { "b1": "prompt" } }))
+            .submit_game_action("rrga4", Some(&gen), &gsess.id, &ref_item.id, &json!({ "assignments": { "b1": token(ref_item,"prompt") } }))
             .unwrap();
         let graded_item = graded_g.items.iter().find(|it| it.id == ref_item.id).unwrap();
         assert_eq!(graded_item.latest_outcome.as_deref(), Some("correct"));
@@ -4595,7 +4750,7 @@ mod tests {
             .unwrap();
         let ref_item2 = gsess2.items.iter().find(|it| it.entity_id == _gt04.id).unwrap();
         let _ = lrn
-            .submit_game_action("rrga4-2-wrong", Some(&gen), &gsess2.id, &ref_item2.id, &json!({ "assignments": { "b1": "wrong" } }))
+            .submit_game_action("rrga4-2-wrong", Some(&gen), &gsess2.id, &ref_item2.id, &json!({ "assignments": { "b1": token(ref_item2,"wrong") } }))
             .unwrap();
         let mut last_snap = lrn
             .skip_session_item("rrga4-2-skip", Some(&gen), &gsess2.id, &ref_item2.id)

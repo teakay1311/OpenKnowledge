@@ -11,6 +11,8 @@
     compact?: boolean;
     busy?: boolean;
     storage?: StorageSnapshot | null;
+    storageState?: 'loading' | 'error' | 'ready';
+    storageError?: string | null;
     initialStorageExpanded?: boolean;
     initialAutoBackupExpanded?: boolean;
     onOpenFinder?: () => void;
@@ -27,6 +29,8 @@
     compact = false,
     busy = false,
     storage = null,
+    storageState,
+    storageError,
     initialStorageExpanded = false,
     initialAutoBackupExpanded = false,
     onOpenFinder,
@@ -49,17 +53,18 @@
   });
 
   const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
-  const totalLabel = $derived(storage ? formatBytesLabel(storage.total_bytes) : '1,74 GB');
-  const sourcesLabel = $derived(storage ? formatBytesLabel(storage.sources_bytes) : '1.024 MB');
-  const modelsLabel = $derived(storage ? formatBytesLabel(storage.models_bytes) : '484 MB');
-  const dbLabel = $derived(storage ? formatBytesLabel(storage.database_bytes) : '200 MB');
+  const storageUnavailable = $derived(storageState !== undefined && (storageState !== 'ready' || !storage));
+  const totalLabel = $derived(storage ? formatBytesLabel(storage.total_bytes, settingsStore.values['appearance.locale']) : '1,74 GB');
+  const sourcesLabel = $derived(storage ? formatBytesLabel(storage.sources_bytes, settingsStore.values['appearance.locale']) : '1.024 MB');
+  const modelsLabel = $derived(storage ? formatBytesLabel(storage.models_bytes, settingsStore.values['appearance.locale']) : '484 MB');
+  const dbLabel = $derived(storage ? formatBytesLabel(storage.database_bytes, settingsStore.values['appearance.locale']) : '200 MB');
   const cacheAndTempBytes = $derived(
     storage ? storage.cache_bytes + (storage.temp_downloads_bytes ?? 0) : 0,
   );
   const safetyBackupsBytes = $derived(storage ? (storage.safety_backups_bytes ?? 0) : 0);
-  const cacheLabel = $derived(storage ? formatBytesLabel(cacheAndTempBytes) : `${cacheMb} MB`);
-  const clearableCacheLabel = $derived(storage ? formatBytesLabel(storage.cache_bytes) : `${cacheMb} MB`);
-  const safetyLabel = $derived(formatBytesLabel(safetyBackupsBytes));
+  const cacheLabel = $derived(storage ? formatBytesLabel(cacheAndTempBytes, settingsStore.values['appearance.locale']) : `${cacheMb} MB`);
+  const clearableCacheLabel = $derived(storage ? formatBytesLabel(storage.cache_bytes, settingsStore.values['appearance.locale']) : `${cacheMb} MB`);
+  const safetyLabel = $derived(formatBytesLabel(safetyBackupsBytes, settingsStore.values['appearance.locale']));
   const cacheEmpty = $derived(storage ? storage.cache_bytes === 0 : cacheMb === 0);
 
   const segPercents = $derived.by(() => {
@@ -96,6 +101,13 @@
   <section class="data-group">
     <h2 class="data-group__title">{isEn ? 'Storage' : 'Lưu trữ'}</h2>
     <div class="k-card data-card">
+      {#if storageUnavailable}
+        <p class="t-body-sm t-text-muted data-row" role="status">
+          {storageState === 'loading'
+            ? (isEn ? 'Loading storage…' : 'Đang tải dung lượng…')
+            : storageError || (isEn ? 'Unable to load storage.' : 'Không thể tải dung lượng.')}
+        </p>
+      {:else}
       <div class="storage-summary">
         <button
           type="button"
@@ -146,14 +158,15 @@
         {/if}
       </div>
 
+      {/if}
       <div class="data-row data-row--bordered">
         <span>{isEn ? 'Data folder' : 'Thư mục dữ liệu'}</span>
         <Button variant="secondary" size="sm" onclick={onOpenFinder}>{isEn ? 'Open Finder' : 'Mở Finder'}</Button>
       </div>
 
       <div class="data-row data-row--bordered">
-        <span>{isEn ? 'Cache' : 'Bộ nhớ đệm'} · {clearableCacheLabel}</span>
-        <Button variant="secondary" size="sm" disabled={busy || cacheEmpty} onclick={cleanCache}>
+        <span>{isEn ? 'Cache' : 'Bộ nhớ đệm'}{storageUnavailable ? '' : ` · ${clearableCacheLabel}`}</span>
+        <Button variant="secondary" size="sm" disabled={busy || cacheEmpty || storageUnavailable} onclick={cleanCache}>
           {isEn ? 'Clean up' : 'Dọn dẹp'}
         </Button>
       </div>

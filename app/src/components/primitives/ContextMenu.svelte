@@ -90,6 +90,11 @@
         onClose();
       }
     };
+    const handleUnfocusedEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && menuEl && !menuEl.closest('[inert]') &&
+          event.target instanceof Node && !menuEl.contains(event.target)) handleKeydown(event);
+    };
+    window.addEventListener('keydown', handleUnfocusedEscape);
     const raf = requestAnimationFrame(() => {
       window.addEventListener('click', handleOutside);
     });
@@ -100,6 +105,7 @@
     }
     return () => {
       cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', handleUnfocusedEscape);
       window.removeEventListener('click', handleOutside);
       const active = document.activeElement;
       if (

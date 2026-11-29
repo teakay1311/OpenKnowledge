@@ -560,17 +560,9 @@ pub fn validate_restore_archive(archive_path: &Path) -> Result<RestorePreflightR
         }
         // Verify every active referenced source blob exists inside archive (skip for safety backup)
         if manifest.kind != "safety" {
-            let mut st = check_conn
-                .prepare(
-                    "SELECT sb.sha256 FROM source_blobs sb
-                     WHERE sb.state = 'ready'
-                       AND EXISTS (
-                         SELECT 1 FROM document_versions dv
-                         JOIN topic_documents td ON td.source_version_id = dv.id AND td.detached_at IS NULL
-                         JOIN topics t ON t.id = td.topic_id AND t.deleted_at IS NULL
-                         WHERE dv.blob_sha256 = sb.sha256
-                       )",
-                )
+            let query = format!("SELECT sb.sha256 FROM source_blobs sb WHERE sb.state='ready' AND {}",
+                crate::infra::db::SOURCE_BLOB_IN_USE_PREDICATE);
+            let mut st = check_conn.prepare(&query)
                 .map_err(|_| DomainError::new("RESTORE_INVALID", "snapshot missing source_blobs/document_versions tables", false))?;
             let referenced: Vec<String> = st
                 .query_map([], |r| r.get(0))
@@ -614,7 +606,7 @@ pub fn execute_atomic_restore(
     archive_path: &Path,
 ) -> Result<(String, String), DomainError> {
     boot.enter_maintenance()?;
-    let res = execute_atomic_restore_in_maintenance(boot, archive_path);
+    let res = boot.try_acquire_model_guard().and_then(|_guard| execute_atomic_restore_in_maintenance(boot, archive_path));
     boot.leave_maintenance();
     res
 }
@@ -737,8 +729,25 @@ pub fn execute_atomic_restore_in_maintenance(
             let _ = fs::remove_dir_all(&staged_models_dir);
         }
 
+        // Hash outside SQLite and outside the root-swap writer lock. The caller
+        // holds the maintenance and model leases across verification and publication.
+        let verified = MODEL_CATALOG.iter().map(|entry|
+            crate::infra::ai::downloader::VerifiedModel::open(&boot.data_dir,entry)
+        ).collect::<Result<Vec<_>,_>>()?;
         let new_meta = boot.swap_data_root(&new_root_name, &new_gen, |conn| {
-            reconcile_interrupted_runtime_state(conn, Utc::now().timestamp_millis())
+            let now=Utc::now().timestamp_millis();
+            reconcile_interrupted_runtime_state(conn, now)?;
+            let tx=conn.transaction().map_err(|e|DomainError::new("RESTORE_INVALID",e.to_string(),false))?;
+            for (entry,file) in MODEL_CATALOG.iter().zip(&verified) {
+                if let Some(file)=file {
+                    crate::infra::ai::manifest::record_verified_model(&tx,entry,file,None,now)?;
+                } else {
+                    // A snapshot can describe an installation on a different machine.
+                    tx.execute("DELETE FROM model_installations WHERE model_id=?1",[entry.id])
+                        .map_err(|e|DomainError::new("RESTORE_INVALID",e.to_string(),false))?;
+                }
+            }
+            tx.commit().map_err(|e|DomainError::new("RESTORE_INVALID",e.to_string(),false))
         })?;
         swapped = true;
         // Refresh cached settings after DB and BlobStore have both switched.

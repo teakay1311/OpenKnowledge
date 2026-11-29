@@ -97,6 +97,10 @@ impl SettingsService {
     }
 
     pub fn get_versioned_settings(&self, generation: Option<&str>) -> Result<SettingsSnapshot, DomainError> {
+        Ok(self.settings_versioned_snapshot(generation)?.1)
+    }
+
+    pub fn settings_versioned_snapshot(&self,generation: Option<&str>) -> Result<(DbMeta,SettingsSnapshot),DomainError> {
         let (meta, values) = self.boot.db.with_read(generation, |conn, _| {
             let mut stmt = conn
                 .prepare("SELECT key, value_json FROM settings")
@@ -115,7 +119,8 @@ impl SettingsService {
             }
             Ok(out)
         })?;
-        Ok(SettingsSnapshot { values, data_revision: meta.data_revision })
+        let snapshot=SettingsSnapshot { values, data_revision: meta.data_revision };
+        Ok((meta,snapshot))
     }
 
     pub fn update_settings(
@@ -343,7 +348,7 @@ impl SettingsService {
         let mut skipped_bytes = 0u64;
         let mut failed_count = 0usize;
 
-        if self.boot.cache_dir.is_dir() {
+        if fs::symlink_metadata(&self.boot.cache_dir).is_ok_and(|m| m.is_dir()) {
             clear_dir_recursive(
                 &self.boot.cache_dir,
                 &mut removed_bytes_logical,
@@ -351,6 +356,8 @@ impl SettingsService {
                 &mut failed_count,
             );
         }
+        let lease = self.boot.try_acquire_model_guard().ok();
+        clear_quarantined_models(&self.boot.data_dir, lease.is_some(), &mut removed_bytes_logical, &mut skipped_bytes, &mut failed_count);
         Ok(CacheClearResult {
             removed_bytes_logical,
             skipped_bytes,
@@ -719,23 +726,24 @@ impl SettingsService {
     }
 
     pub fn get_model_catalog(&self, generation: Option<&str>) -> Result<Vec<ModelRowSnapshot>, DomainError> {
-        let settings = self.get_settings_snapshot(generation)?;
-        let selected_id = settings.get("ai.selected_model_id").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let rt_state = self.ai_runtime.runtime_state();
+        Ok(self.get_model_catalog_versioned(generation)?.1)
+    }
 
-        let (_, rows) = self.boot.db.with_read(generation, |conn, _| {
+    pub fn get_model_catalog_versioned(&self, generation: Option<&str>) -> Result<(DbMeta,Vec<ModelRowSnapshot>), DomainError> {
+        let rt_state = self.ai_runtime.runtime_state();
+        self.boot.db.with_read(generation, |conn, _| {
+            let selected_id: Option<String> = conn.query_row("SELECT json_extract(value_json,'$') FROM settings WHERE key='ai.selected_model_id'",
+                [], |r| r.get(0)).optional().map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?.flatten();
             let mut out = Vec::new();
             for entry in &MODEL_CATALOG {
                 let rec: Option<(String, String, String, String, i64, Option<String>)> = conn
                     .query_row(
                         "SELECT transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, last_error
-                         FROM model_installations WHERE model_id = ?1",
-                        [entry.id],
+                         FROM model_installations WHERE model_id = ?1 AND manifest_revision=?2 AND expected_sha256=?3 AND expected_bytes=?4",
+                        params![entry.id,entry.revision,entry.sha256,entry.expected_bytes as i64],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                     )
-                    .optional()
-                    .ok()
-                    .flatten();
+                    .optional().map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
 
                 let model_file = self.boot.data_dir.join("models").join(entry.id).join(entry.filename);
                 let file_present = model_file.is_file();
@@ -777,8 +785,7 @@ impl SettingsService {
                 });
             }
             Ok(out)
-        })?;
-        Ok(rows)
+        })
     }
 
     pub fn test_installed_model(&self, model_id: &str) -> Result<ModelTestResult, DomainError> {
@@ -787,8 +794,9 @@ impl SettingsService {
         let generation=self.boot.db.current_meta()?.generation_id;
         let entry = find_model_manifest(model_id)
             .ok_or_else(|| DomainError::invalid_input("model_id", "unknown model"))?;
-        let model_file = crate::infra::ai::downloader::verify_installed_model(&self.boot.data_dir,entry)?;
-        let res = self.ai_runtime.run_technical_test(&model_file, entry.context_size)?;
+        let model_file = crate::infra::ai::downloader::VerifiedModel::open(&self.boot.data_dir,entry)?
+            .ok_or_else(||DomainError::new("MODEL_INCOMPATIBLE","Model file is missing",false))?;
+        let res = self.ai_runtime.run_technical_test(&model_file.path(), entry.context_size)?;
         self.boot.require_ready_for_mutation()?;
         self.boot.db.with_write(
             "",
@@ -797,14 +805,8 @@ impl SettingsService {
             &json!({ "model_id": entry.id }),
             |ctx| {
                 let now = WriteContext::now_ms();
-                let changed = ctx.tx
-                    .execute(
-                        "UPDATE model_installations SET integrity_state='valid',compatibility_state=?5,updated_at=?6
-                         WHERE model_id=?1 AND manifest_revision=?2 AND expected_sha256=?3 AND expected_bytes=?4 AND installation_state='present'",
-                        params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, if res.passed { "compatible" } else { "incompatible" }, now],
-                    )
-                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                if changed != 1 { return Err(DomainError::new("INVALID_STATE","Model installation changed during verification",true)); }
+                crate::infra::ai::manifest::record_verified_model(&ctx.tx,entry,&model_file,
+                    Some(if res.passed { "compatible" } else { "incompatible" }),now)?;
                 Ok(())
             },
         )?;
@@ -910,9 +912,13 @@ impl SettingsService {
     }
 
     pub fn get_delete_knowledge_impact(&self, generation: Option<&str>) -> Result<DeleteAllImpact, DomainError> {
-        let settings = self.get_settings_snapshot(generation)?;
-        let locale = settings.get("appearance.locale").and_then(|v| v.as_str()).unwrap_or("vi");
-        let (_, imp) = self.boot.db.with_read(generation, |conn, meta| {
+        Ok(self.get_delete_knowledge_impact_versioned(generation)?.1)
+    }
+
+    pub fn get_delete_knowledge_impact_versioned(&self,generation:Option<&str>) -> Result<(DbMeta,DeleteAllImpact),DomainError> {
+        self.boot.db.with_read(generation, |conn, meta| {
+            let locale: Option<String> = conn.query_row("SELECT json_extract(value_json,'$') FROM settings WHERE key='appearance.locale'",
+                [], |r| r.get(0)).optional().map_err(|e| DomainError::new("READ_FAILED",e.to_string(),true))?;
             Ok(DeleteAllImpact {
                 generation_id: meta.generation_id.clone(),
                 topics: conn.query_row("SELECT COUNT(*) FROM topics WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap_or(0),
@@ -920,10 +926,9 @@ impl SettingsService {
                 lessons: conn.query_row("SELECT COUNT(*) FROM entities WHERE kind = 'lesson' AND deleted_at IS NULL", [], |r| r.get(0)).unwrap_or(0),
                 flashcards: conn.query_row("SELECT COUNT(*) FROM entities WHERE kind = 'flashcard' AND deleted_at IS NULL", [], |r| r.get(0)).unwrap_or(0),
                 questions: conn.query_row("SELECT COUNT(*) FROM entities WHERE kind = 'question' AND deleted_at IS NULL", [], |r| r.get(0)).unwrap_or(0),
-                required_confirmation: if locale == "en" { "DELETE".into() } else { "XÓA".into() },
+                required_confirmation: if locale.as_deref() == Some("en") { "DELETE".into() } else { "XÓA".into() },
             })
-        })?;
-        Ok(imp)
+        })
     }
 
     /// Delete ALL knowledge cleanly (POP-43, Spec F §15):
@@ -1096,6 +1101,35 @@ fn dir_logical_bytes(dir: &Path, seen_inodes: &mut HashSet<(u64, u64)>) -> u64 {
         }
     }
     sum
+}
+
+// Work relative to opened directory descriptors so a replaced parent cannot
+// redirect the unlink to a source, installed model, or external directory.
+fn clear_quarantined_models(data: &Path, idle: bool, removed: &mut u64, skipped: &mut u64, failed: &mut usize) {
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, CWD};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let result = (|| -> rustix::io::Result<()> {
+        let root = openat(CWD, data, flags, Mode::empty())?;
+        let downloads = openat(&root, "downloads", flags, Mode::empty())?;
+        let quarantine = openat(&downloads, "quarantine", flags, Mode::empty())?;
+        for item in Dir::read_from(&quarantine)? {
+            let item = match item { Ok(item) => item, Err(_) => { *failed += 1; continue; } };
+            let name = item.file_name();
+            if !name.to_bytes().ends_with(b".quarantined") { continue; }
+            let Ok(stat) = statat(&quarantine, name, AtFlags::SYMLINK_NOFOLLOW) else { *failed += 1; continue; };
+            let size = stat.st_size.max(0) as u64;
+            if !idle || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                *skipped += size;
+            } else if unlinkat(&quarantine, name, AtFlags::empty()).is_ok() {
+                *removed += size;
+            } else {
+                *failed += 1;
+                *skipped += size;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err_and(|e| e != rustix::io::Errno::NOENT) { *failed += 1; }
 }
 
 fn clear_dir_recursive(dir: &Path, removed: &mut u64, skipped: &mut u64, failed: &mut usize) {
@@ -1322,10 +1356,10 @@ mod tests {
         assert!(!stale_cache.exists(), "delete_all_knowledge must wipe cache_dir");
 
         // M-02: save_shortcut single-tx + idempotent replay
-        let (s1, _) = set_svc.save_shortcut("r-sc-1", Some(&gen2), "app.search", "⌘ ⇧ F").unwrap();
-        let (s2, _) = set_svc.save_shortcut("r-sc-1", Some(&gen2), "app.search", "⌘ ⇧ F").unwrap();
-        assert_eq!(s1.values["shortcuts.overrides"]["app.search"], json!("⌘ ⇧ F"));
-        assert_eq!(s2.values["shortcuts.overrides"]["app.search"], json!("⌘ ⇧ F"));
+        let (s1, _) = set_svc.save_shortcut("r-sc-1", Some(&gen2), "nav.search", "⌘ ⇧ F").unwrap();
+        let (s2, _) = set_svc.save_shortcut("r-sc-1", Some(&gen2), "nav.search", "⌘ ⇧ F").unwrap();
+        assert_eq!(s1.values["shortcuts.overrides"]["nav.search"], json!("⌘ ⇧ F"));
+        assert_eq!(s2.values["shortcuts.overrides"]["nav.search"], json!("⌘ ⇧ F"));
 
         // H-02: backup with non-content-addressed source path or non-catalog model is rejected
         let now_ms = WriteContext::now_ms();

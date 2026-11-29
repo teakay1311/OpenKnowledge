@@ -101,3 +101,58 @@ pub fn is_allowed_download_url(url: &reqwest::Url) -> bool {
     }
     cfg!(test) && scheme == "http" && (host == "127.0.0.1" || host == "localhost")
 }
+
+/// Invalidate cached verification only when the pinned artifact changes. Call
+/// inside the same transaction as the transfer/installation update.
+pub(crate) fn sync_model_manifest(
+    conn: &rusqlite::Connection, entry: &ModelManifestEntry, now: i64,
+) -> Result<(), crate::domain::types::DomainError> {
+    conn.execute(
+        "INSERT INTO model_installations (model_id,manifest_revision,expected_sha256,expected_bytes,updated_at)
+         VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(model_id) DO UPDATE SET manifest_revision=excluded.manifest_revision,
+           expected_sha256=excluded.expected_sha256, expected_bytes=excluded.expected_bytes,
+           transfer_state='absent', integrity_state='unchecked', installation_state='absent',
+           compatibility_state='unknown', durable_bytes=0, etag=NULL, last_error=NULL, updated_at=excluded.updated_at
+         WHERE manifest_revision!=excluded.manifest_revision OR expected_sha256!=excluded.expected_sha256
+            OR expected_bytes!=excluded.expected_bytes",
+        rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, now],
+    ).map_err(|e| crate::domain::types::DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+    Ok(())
+}
+
+pub(crate) enum DownloadState<'a> {
+    Downloading,
+    Complete,
+    Failed { transfer: &'a str, integrity: Option<&'a str>, compatibility: Option<&'a str>, durable: u64, error: &'a str },
+}
+
+pub(crate) fn record_download(conn:&rusqlite::Connection,entry:&ModelManifestEntry,state:DownloadState<'_>,now:i64)
+    -> Result<(),crate::domain::types::DomainError> {
+    sync_model_manifest(conn,entry,now)?;
+    let (transfer,integrity,installation,compatibility,durable,error)=match state {
+        DownloadState::Downloading => ("downloading",None,None,None,None,None),
+        DownloadState::Complete => ("complete",Some("valid"),Some("present"),Some("compatible"),Some(entry.expected_bytes),None),
+        DownloadState::Failed { transfer,integrity,compatibility,durable,error } => (transfer,integrity,None,compatibility,Some(durable),Some(error)),
+    };
+    conn.execute("UPDATE model_installations SET transfer_state=?2,integrity_state=COALESCE(?3,integrity_state),
+        installation_state=COALESCE(?4,installation_state),compatibility_state=COALESCE(?5,compatibility_state),
+        durable_bytes=COALESCE(?6,durable_bytes),last_error=?7,updated_at=?8 WHERE model_id=?1",
+        rusqlite::params![entry.id,transfer,integrity,installation,compatibility,durable,error,now])
+        .map_err(|e| crate::domain::types::DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+    Ok(())
+}
+
+pub(crate) fn record_verified_model(
+    conn: &rusqlite::Connection, entry: &ModelManifestEntry, verified: &super::downloader::VerifiedModel,
+    compatibility: Option<&str>, now: i64,
+) -> Result<(), crate::domain::types::DomainError> {
+    verified.check_current()?;
+    sync_model_manifest(conn,entry,now)?;
+    conn.execute("UPDATE model_installations SET transfer_state='complete',installation_state='present',
+        integrity_state='valid',compatibility_state=COALESCE(?2,compatibility_state),
+        durable_bytes=expected_bytes,last_error=NULL,updated_at=?3 WHERE model_id=?1",
+        rusqlite::params![entry.id,compatibility,now])
+        .map_err(|e| crate::domain::types::DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
+    Ok(())
+}

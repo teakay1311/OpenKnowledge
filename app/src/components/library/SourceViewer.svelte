@@ -13,6 +13,7 @@
 
   interface Props {
     sourceVersionId?: string | null;
+    refreshKey?: number;
     filename?: string;
     page?: number;
     totalPages?: number;
@@ -20,23 +21,28 @@
     onOpenExternal?: () => void;
     onOpenLibrary?: () => void;
     onClose: () => void;
-    onContentShown?: (sourceId: string) => void;
+    onContentReady?: (sourceId: string) => Promise<boolean>;
+    closeDisabled?: boolean;
   }
 
   let {
     sourceVersionId = null,
     filename = '',
+    refreshKey = 0,
     page = 1,
     totalPages = 1,
     missing = false,
     onOpenExternal,
     onOpenLibrary,
     onClose,
-    onContentShown,
+    onContentReady,
+    closeDisabled = false,
   }: Props = $props();
 
   let currentPage = $state(1);
   let zoom = $state(100);
+  let renderZoom = $state(100);
+  let contentApproved = $state(false);
   let findInput = $state<HTMLInputElement | undefined>();
   onMount(() => {
     const openFind = async () => { showFind = true; await tick(); findInput?.focus(); findInput?.select(); };
@@ -60,6 +66,8 @@
     if (srcChanged) {
       rendered = null;
       zoom = 100;
+      renderZoom = 100;
+      contentApproved = false;
       findText = '';
       debouncedFind = '';
       password = null;
@@ -80,6 +88,11 @@
     return () => clearTimeout(timer);
   });
 
+  function changeZoom(next: number) {
+    zoom = next;
+    if (rendered?.format === 'pdf') renderZoom = next;
+  }
+
   let renderSequence = 0;
   async function loadPage(sourceId: string, requestedPage: number, requestedZoom: number, secret: string | null) {
     const sequence = ++renderSequence;
@@ -87,13 +100,26 @@
     try {
       const res = await ipcCommands.renderSourcePage(sourceId, requestedPage, requestedZoom, secret);
       if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
-      pdfLock = null; rendered = res;
+      pdfLock = null;
+      if (!res.is_missing && (res.image_data_url || res.text_content?.trim()) && onContentReady && !contentApproved) {
+        if (res.image_data_url) {
+          const img = new Image();
+          img.src = res.image_data_url;
+          await img.decode();
+        }
+        if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
+        const approved = await onContentReady(sourceId);
+        if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
+        if (!approved) {
+          rendered = null;
+          renderError = t('Không thể đọc tài liệu nguồn.');
+          return;
+        }
+        contentApproved = true;
+      }
+      rendered = res;
       const maxPage = Math.max(1, res.total_pages || 1);
       currentPage = Math.min(Math.max(1,currentPage),maxPage);
-      if (!res.is_missing && (res.image_data_url || res.text_content?.trim())) {
-        await tick();
-        if (sequence === renderSequence && sourceVersionId === sourceId) onContentShown?.(sourceId);
-      }
     } catch (error) {
       if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
       rendered = null;
@@ -109,14 +135,15 @@
   $effect(() => {
     const sourceId = sourceVersionId;
     if (!sourceId || !isTauriRuntime()) { rendered = null; return; }
-    void loadPage(sourceId,currentPage,zoom,untrack(() => password));
+    void refreshKey;
+    void loadPage(sourceId,currentPage,renderZoom,untrack(() => password));
     return () => { renderSequence++; };
   });
   async function handlePassword(action: string, payload?: Record<string, unknown>) {
     if (action === 'skip') { renderSequence++; password = null; onClose(); }
     else if (action === 'unlock' && sourceVersionId && typeof payload?.password === 'string' && payload.password.length > 0) {
       password = payload.password;
-      await loadPage(sourceVersionId,currentPage,zoom,password);
+      await loadPage(sourceVersionId,currentPage,renderZoom,password);
     }
   }
 
@@ -124,7 +151,16 @@
   const effectiveFilename = $derived(rendered?.filename || filename);
   const effectiveTotalPages = $derived(rendered?.total_pages || totalPages);
 
-  type TextMatchSegment = { text: string; hit: boolean };
+  let activeFindIndex = $state(0);
+  let viewerEl: HTMLElement | undefined = $state();
+  $effect(() => { void findQuery; void currentPage; void sourceVersionId; void textMatchInfo.count; activeFindIndex = 0; });
+  async function moveFind(delta: number) {
+    if (!textMatchInfo.count) return;
+    activeFindIndex = (activeFindIndex + delta + textMatchInfo.count) % textMatchInfo.count;
+    await tick();
+    viewerEl?.querySelector(`[data-find-index="${activeFindIndex}"]`)?.scrollIntoView?.({ block: 'nearest' });
+  }
+  type TextMatchSegment = { text: string; hit: boolean; index?: number };
   const findQuery = $derived(debouncedFind.trim());
   const textMatchInfo = $derived.by(() => {
     const raw = rendered?.text_content ?? '';
@@ -145,7 +181,7 @@
       if (idx > cursor) {
         segments.push({ text: raw.slice(cursor, idx), hit: false });
       }
-      segments.push({ text: raw.slice(idx, idx + findQuery.length), hit: true });
+      segments.push({ text: raw.slice(idx, idx + findQuery.length), hit: true, index: count });
       count += 1;
       cursor = idx + findQuery.length;
     }
@@ -153,10 +189,10 @@
   });
 </script>
 
-<aside class="sv" aria-label={t("Xem tài liệu nguồn")} data-ui-id="UI-009" data-state={effectiveMissing ? 'missing-source' : 'default'}>
+<aside bind:this={viewerEl} class="sv" aria-label={t("Xem tài liệu nguồn")} data-ui-id="UI-009" data-state={effectiveMissing ? 'missing-source' : 'default'}>
   <div class="sv__head">
     <span class="sv__title">{effectiveFilename}</span>
-    <IconButton icon="x" ariaLabel={t("Đóng xem nguồn")} actionId="UI-009.close" onclick={onClose} />
+    <IconButton icon="x" ariaLabel={t("Đóng xem nguồn")} actionId="UI-009.close" disabled={closeDisabled} onclick={onClose} />
   </div>
 
   {#if effectiveMissing}
@@ -205,7 +241,7 @@
             type="button"
             class="sv__tool-btn"
             aria-label={t("Thu nhỏ")}
-            onclick={() => (zoom = Math.max(50, zoom - 10))}
+            onclick={() => changeZoom(Math.max(50, zoom - 10))}
           >
             −
           </button>
@@ -214,12 +250,12 @@
             type="button"
             class="sv__tool-btn"
             aria-label={t("Phóng to")}
-            onclick={() => (zoom = Math.min(200, zoom + 10))}
+            onclick={() => changeZoom(Math.min(200, zoom + 10))}
           >
             +
           </button>
         </div>
-        {#if onOpenExternal}
+        {#if onOpenExternal && (!onContentReady || contentApproved)}
           <button type="button" class="sv__accent-link" data-action-id="UI-009.open-external" onclick={onOpenExternal}>
             {t("Mở ngoài")}
           </button>
@@ -227,7 +263,7 @@
       </div>
 
       <div class="sv__tool-row">
-        <button type="button" class="sv__accent-link" onclick={() => (zoom = 100)}>{t("Vừa chiều rộng")}</button>
+        <button type="button" class="sv__accent-link" onclick={() => changeZoom(100)}>{t("Vừa chiều rộng")}</button>
         <button type="button" class="sv__accent-link" onclick={() => (showFind = !showFind)}>{t("Tìm trong nguồn")}</button>
       </div>
 
@@ -239,9 +275,17 @@
             bind:this={findInput}
             placeholder={t("Tìm văn bản trong nguồn (⌘F)…")}
             bind:value={findText}
+            onkeydown={(event) => {
+              if (event.isComposing) return;
+              if (event.key === 'Enter') { event.preventDefault(); void moveFind(event.shiftKey ? -1 : 1); }
+              else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); findText = ''; showFind = false; }
+            }}
           />
           {#if findQuery}
-            <span class="t-caption t-text-muted">{textMatchInfo.count} {t("kết quả")}</span>
+            <span class="t-caption t-text-muted" role="status">{textMatchInfo.count ? activeFindIndex + 1 : 0}/{textMatchInfo.count} {t("kết quả")}</span>
+            <button type="button" aria-label={t("Kết quả trước")} disabled={!textMatchInfo.count} onclick={() => void moveFind(-1)}>↑</button>
+            <button type="button" aria-label={t("Kết quả tiếp theo")} disabled={!textMatchInfo.count} onclick={() => void moveFind(1)}>↓</button>
+            <button type="button" aria-label={t("Xóa từ khóa")} onclick={() => { findText = ''; findInput?.focus(); }}>×</button>
           {/if}
         </div>
       {/if}
@@ -258,9 +302,24 @@
             class="sv__pdf-img"
             style:width={`${zoom}%`}
           />
+          {#if findQuery}
+            {#if rendered.text_content?.trim()}
+              <div class="sv__find-snippets" aria-label={t("Kết quả tìm kiếm trong trang")}>
+                {#each textMatchInfo.segments as segment, index}
+                  {#if segment.hit}
+                    <p data-find-index={segment.index} aria-current={activeFindIndex === segment.index ? 'true' : undefined}>
+                      …{textMatchInfo.segments[index - 1]?.text.slice(-60) ?? ''}<mark>{segment.text}</mark>{textMatchInfo.segments[index + 1]?.text.slice(0, 60) ?? ''}…
+                    </p>
+                  {/if}
+                {/each}
+              </div>
+            {:else}
+              <p role="status">{t("Trang ảnh không có văn bản trích xuất để tìm kiếm.")}</p>
+            {/if}
+          {/if}
         {:else if rendered?.text_content !== undefined && rendered?.text_content !== null}
           {#if rendered.text_content.trim().length > 0}
-            <pre class="sv__doc-pre" style:font-size={`${Math.round((14 * zoom) / 100)}px`}>{#each textMatchInfo.segments as seg}{#if seg.hit}<mark class="sv__mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}</pre>
+            <pre class="sv__doc-pre" style:font-size={`${Math.round((14 * zoom) / 100)}px`}>{#each textMatchInfo.segments as seg}{#if seg.hit}<mark class="sv__mark" data-find-index={seg.index} aria-current={activeFindIndex === seg.index ? 'true' : undefined}>{seg.text}</mark>{:else}{seg.text}{/if}{/each}</pre>
           {:else}
             <div class="sv__empty">
               <Icon name="file-text" size={24} />
@@ -296,6 +355,8 @@
 {/if}
 
 <style>
+  .sv__find-snippets { margin-top: 12px; text-align: left; }
+  [aria-current="true"] { outline: 2px solid var(--accent, #a6533a); outline-offset: 2px; }
   .sv {
     width: 100%;
     height: 100%;

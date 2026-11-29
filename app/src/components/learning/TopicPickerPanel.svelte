@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import type { TopicItem } from '../../lib/types/domain';
   import ModalDialog from '../primitives/ModalDialog.svelte';
   import Icon from '../primitives/Icon.svelte';
@@ -27,26 +31,26 @@
     const chCount = topic.chapters.length;
     const doneCh = topic.chapters.filter((c) => c.summaryCompleted).length;
     if (topic.completedLessons === 0) {
-      return `${chCount} chương · Chưa học`;
+      return t(`${chCount} chương · Chưa học`);
     }
-    return `${doneCh}/${chCount} chương đã đọc xong`;
+    return t(`${doneCh}/${chCount} chương đã đọc xong`);
   }
 </script>
 
 {#if open}
-  <ModalDialog title="Chọn chủ đề học tập" width={560} {inlinePreview} onClose={() => onClose?.()}>
+  <ModalDialog title={t("Chọn chủ đề học tập")} width={560} {inlinePreview} onClose={() => onClose?.()}>
     <div class="topic-picker" data-testid="topic-picker-panel">
       <div class="topic-picker__search">
         <Icon name="search" size={16} class="topic-picker__icon" />
         <input
           type="text"
           bind:value={query}
-          placeholder="Tìm chủ đề…"
-          aria-label="Tìm chủ đề học tập"
+          placeholder={t("Tìm chủ đề…")}
+          aria-label={t("Tìm chủ đề học tập")}
         />
       </div>
 
-      <div class="topic-picker__list" role="listbox" aria-label="Danh sách chủ đề">
+      <div class="topic-picker__list" role="listbox" aria-label={t("Danh sách chủ đề")}>
         {#each filtered as topic}
           {@const selected = topic.id === selectedTopicId}
           <button
@@ -69,7 +73,7 @@
             <span class="t-caption t-text-muted">· {topicSummary(topic)}</span>
           </button>
         {:else}
-          <p class="t-body-sm t-text-muted topic-picker__empty">Không tìm thấy chủ đề phù hợp.</p>
+          <p class="t-body-sm t-text-muted topic-picker__empty">{t("Không tìm thấy chủ đề phù hợp.")}</p>
         {/each}
       </div>
     </div>

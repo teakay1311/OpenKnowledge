@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { translateUi, normalizeSearchText } from '../../lib/i18n';
   import { settingsStore } from '../../lib/stores/settings.svelte';
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
@@ -14,6 +15,8 @@
   interface Props {
     tab: ContentTabKey;
     topic: TopicItem;
+    selectedEntityId?: string | null;
+    selectedEntityLabel?: string;
     advanced?: boolean;
     onStartStudy: () => void;
     onStartPractice?: (kind: 'slide' | 'flashcard' | 'qa' | 'game', gameType?: GameTemplateId) => void;
@@ -22,7 +25,23 @@
     onAddSlide?: (lessonId?: string) => void;
   }
 
-  let { tab, topic, advanced = false, onStartStudy, onStartPractice, onOpenPopup, onEditSlide, onAddSlide }: Props = $props();
+  let { tab, topic, selectedEntityId = null, selectedEntityLabel = '', advanced = false, onStartStudy, onStartPractice, onOpenPopup, onEditSlide, onAddSlide }: Props = $props();
+
+  let contentEl: HTMLElement | undefined = $state();
+  let lastSearchSelection = '';
+  $effect(() => {
+    const key=`${topic.id}:${selectedEntityId ?? ''}:${tab}`;
+    if(key===lastSearchSelection)return;
+    lastSearchSelection=key;
+    if(!selectedEntityId)return;
+    chapterFilter='all';typeFilter='all';search='';previewCardId=null;
+    const target=selectedEntityId;
+    void tick().then(()=> {
+      if(target!==selectedEntityId)return;
+      const element=Array.from(contentEl?.querySelectorAll<HTMLElement>('[data-search-entity-id]') ?? []).find(el=>el.dataset.searchEntityId===target);
+      element?.focus({preventScroll:true});element?.scrollIntoView?.({block:'nearest'});
+    });
+  });
 
   let selectedSlideIdx = $state(0);
   let chapterFilter = $state('all');
@@ -130,10 +149,10 @@
       const c3 = games.filter((g) => g.templateId === 'G-T03').length;
       const c4 = games.filter((g) => g.templateId === 'G-T04').length;
       return [
-        { id: 'G-T01' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T01'), entityId: games.find((g) => g.templateId === 'G-T01')?.entityId ?? null, name: t("Ghép cặp"), count: c1 > 0 ? `${c1} bộ khả dụng` : t("Chưa có bộ ghép cặp"), status: c1 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c1 > 0 },
-        { id: 'G-T02' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T02'), entityId: games.find((g) => g.templateId === 'G-T02')?.entityId ?? null, name: t("Sắp xếp quy trình"), count: c2 > 0 ? `${c2} bộ trình tự` : t("Chưa có bộ sắp xếp"), status: c2 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c2 > 0 },
-        { id: 'G-T03' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T03'), entityId: games.find((g) => g.templateId === 'G-T03')?.entityId ?? null, name: t("Tìm đáp án"), count: c3 > 0 ? `${c3} câu hỏi` : t("Chưa có câu tìm đáp án"), status: c3 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c3 > 0 },
-        { id: 'G-T04' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T04'), entityId: games.find((g) => g.templateId === 'G-T04')?.entityId ?? null, name: t("Hoàn thiện kiến thức"), count: c4 > 0 ? `${c4} câu hoàn thiện` : t("Chưa đủ dữ liệu điền từ"), status: c4 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c4 > 0 },
+        { id: 'G-T01' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T01'), entityId: games.find((g) => g.templateId === 'G-T01')?.entityId ?? null, name: t("Ghép cặp"), count: c1 > 0 ? t(`${c1} bộ khả dụng`) : t("Chưa có bộ ghép cặp"), status: c1 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c1 > 0 },
+        { id: 'G-T02' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T02'), entityId: games.find((g) => g.templateId === 'G-T02')?.entityId ?? null, name: t("Sắp xếp quy trình"), count: c2 > 0 ? t(`${c2} bộ trình tự`) : t("Chưa có bộ sắp xếp"), status: c2 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c2 > 0 },
+        { id: 'G-T03' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T03'), entityId: games.find((g) => g.templateId === 'G-T03')?.entityId ?? null, name: t("Tìm đáp án"), count: c3 > 0 ? t(`${c3} câu hỏi`) : t("Chưa có câu tìm đáp án"), status: c3 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c3 > 0 },
+        { id: 'G-T04' as GameTemplateId, matches: games.filter((g) => g.templateId === 'G-T04'), entityId: games.find((g) => g.templateId === 'G-T04')?.entityId ?? null, name: t("Hoàn thiện kiến thức"), count: c4 > 0 ? t(`${c4} câu hoàn thiện`) : t("Chưa đủ dữ liệu điền từ"), status: c4 > 0 ? t("Khả dụng") : t("Thiếu dữ liệu"), playable: c4 > 0 },
       ];
     }
     return [
@@ -146,7 +165,7 @@
 </script>
 
 {#if tab === 'slides'}
-  <section class="ct-wrap" data-ui-id="UI-011" data-state={advanced ? 'advanced' : 'default'}>
+  <section bind:this={contentEl} class="ct-wrap" data-ui-id="UI-011" data-state={advanced ? 'advanced' : 'default'}>
     <div class="ct-bar">
       <div class="ct-bar__left">
         <Select bind:value={chapterFilter} options={chapterOptions} compact />
@@ -195,7 +214,7 @@
     {/if}
   </section>
 {:else if tab === 'flashcards'}
-  <section class="ct-wrap" data-ui-id="UI-012" data-state={advanced ? 'advanced' : 'default'}>
+  <section bind:this={contentEl} class="ct-wrap" data-ui-id="UI-012" data-state={advanced ? 'advanced' : 'default'}>
     <div class="ct-bar">
       <div class="ct-bar__left">
         <Input type="search" leadingIcon="search" placeholder={t("Tìm Flashcard…")} bind:value={search} />
@@ -227,7 +246,7 @@
     <div class="ct-list">
       {#each filteredFlashcards as fc (fc.id)}
         {@const unlocked = isChapterUnlocked(fc.chapterId, fc.lessonTitle)}
-        <div class="ct-row">
+        <div class="ct-row" tabindex="-1" data-search-entity-id={fc.id} class:ct-row--selected={selectedEntityId === fc.id}>
           <div class="ct-row__main">
             <span class="ct-row__title">{fc.frontPrompt}</span>
             <span class="t-caption">
@@ -260,11 +279,13 @@
             </span>
           </div>
         {/if}
+      {:else}
+        <p class="ct-empty t-body-sm t-text-muted">{t('Chưa có Flashcard')}</p>
       {/each}
     </div>
   </section>
 {:else if tab === 'qa'}
-  <section class="ct-wrap" data-ui-id="UI-013" data-state={advanced ? 'advanced' : 'default'}>
+  <section bind:this={contentEl} class="ct-wrap" data-ui-id="UI-013" data-state={advanced ? 'advanced' : 'default'}>
     <div class="ct-bar">
       <div class="ct-bar__left">
         <Input type="search" leadingIcon="search" placeholder={t("Tìm câu hỏi Q&A…")} bind:value={search} />
@@ -297,7 +318,7 @@
     <div class="ct-list">
       {#each filteredQuestions as q (q.id)}
         {@const unlocked = isChapterUnlocked(q.chapterId, q.lessonTitle)}
-        <div class="ct-row">
+        <div class="ct-row" tabindex="-1" data-search-entity-id={q.id} class:ct-row--selected={selectedEntityId === q.id}>
           <div class="ct-row__main">
             <span class="ct-row__title">{q.question}</span>
             <span class="t-caption">
@@ -314,11 +335,13 @@
             {/if}
           </div>
         </div>
+      {:else}
+        <p class="ct-empty t-body-sm t-text-muted">{t('Chưa có câu hỏi')}</p>
       {/each}
     </div>
   </section>
 {:else}
-  <section class="ct-wrap" data-ui-id="UI-014" data-state={advanced ? 'advanced' : 'default'}>
+  <section bind:this={contentEl} class="ct-wrap" data-ui-id="UI-014" data-state={advanced ? 'advanced' : 'default'}>
     <div class="ct-bar">
       <div class="ct-bar__left">
         <Select bind:value={chapterFilter} options={chapterOptions} compact />
@@ -336,9 +359,11 @@
 
     <div class="ct-list">
       {#each gameRows as g (g.id)}
-        <div class="ct-row">
+        {@const selected = Boolean(selectedEntityId && g.matches.some(round => round.entityId === selectedEntityId))}
+        <div class="ct-row" tabindex="-1" data-search-entity-id={selected ? selectedEntityId : g.entityId} class:ct-row--selected={selected}>
           <div class="ct-row__main">
             <span class="ct-row__title">{g.name}</span>
+            {#if selected}<span class="t-caption">{selectedEntityLabel}</span>{/if}
             <span class="t-caption">{g.count}</span>
           </div>
           <div class="ct-row__actions">
@@ -391,6 +416,7 @@
 {/if}
 
 <style>
+  .ct-row--selected { outline: 2px solid var(--accent, #a6533a); outline-offset: 2px; }
   .ct-wrap {
     display: flex;
     flex-direction: column;

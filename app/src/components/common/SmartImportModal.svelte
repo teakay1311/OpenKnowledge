@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import ModalDialog from '../primitives/ModalDialog.svelte';
   import Button from '../primitives/Button.svelte';
   import Select from '../primitives/Select.svelte';
@@ -53,6 +54,7 @@
   let submitting = $state(false);
   let initializedDefaults = false;
   $effect(() => { onBusyChange?.(submitting); });
+  onDestroy(() => onBusyChange?.(false));
 
   $effect(() => {
     files = [...initialFiles];

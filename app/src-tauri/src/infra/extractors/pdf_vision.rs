@@ -17,6 +17,8 @@ extern "C" {
         cancel_flag: *const c_int,
     ) -> *mut c_char;
 
+    fn kb_pdf_page_text(path: *const c_char, password: *const c_char, page: c_uint, status: *mut c_int) -> *mut c_char;
+
     fn kb_pdf_render_page_png(
         path_utf8: *const c_char,
         password_utf8: *const c_char,
@@ -272,6 +274,36 @@ pub fn extract_pdf_cancellable(
             blocks,
             warnings,
         })
+    }
+}
+
+/// Read only this page's native text layer. Scanned pages may have no text.
+pub fn extract_pdf_page_text(path: &Path, password: Option<&str>, page: u32) -> Result<String, DomainError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, password, page);
+        Err(DomainError::new("RESOURCE_UNAVAILABLE", "PDF page text requires macOS", false))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| DomainError::invalid_input("path", "NUL byte in path"))?;
+        let password = password.map(CString::new).transpose()
+            .map_err(|_| DomainError::invalid_input("password", "NUL byte in password"))?;
+        let mut status = 3;
+        let ptr = unsafe { kb_pdf_page_text(path.as_ptr(), password.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()), page, &mut status) };
+        if ptr.is_null() {
+            return Err(match status {
+                1 => DomainError::new("PDF_PASSWORD_REQUIRED", "PDF requires a password", false),
+                2 => DomainError::new("PDF_PASSWORD_INVALID", "Incorrect PDF password", true),
+                _ => DomainError::new("SOURCE_RENDER_FAILED", "failed to read PDF page text", true),
+            });
+        }
+        #[derive(Deserialize)]
+        struct PageText { text: String }
+        let parsed = unsafe { serde_json::from_slice::<PageText>(CStr::from_ptr(ptr).to_bytes()) };
+        unsafe { kb_free_c_string(ptr); }
+        parsed.map(|page| page.text).map_err(|e| DomainError::new("SOURCE_RENDER_FAILED", e.to_string(), true))
     }
 }
 

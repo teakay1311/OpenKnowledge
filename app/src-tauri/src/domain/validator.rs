@@ -505,7 +505,9 @@ pub fn validate_template_payload(payload: &TemplatePayload) -> ValidationReport 
             ..
         } => {
             if question_ref.as_deref().map(non_empty).unwrap_or(false) {
-                // Valid linked mode (target revision verified in graph check)
+                if question.is_some() || options.is_some() || correct_id.is_some() {
+                    rep.push("INVALID_ANSWER", "question_ref", "A linked G-T03 cannot also define an inline question, options or correct answer.");
+                }
             } else {
                 let q = question.as_deref().unwrap_or("");
                 let opts = options.as_deref().unwrap_or(&[]);

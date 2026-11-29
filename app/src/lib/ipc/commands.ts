@@ -47,6 +47,7 @@ export interface SourceDocProjection {
 }
 
 export interface EntityNodeProjection {
+  system_title?: SearchHitProjection['system_title'];
   practice_eligible?: boolean | null;
   id: string;
   parent_id?: string | null;
@@ -100,7 +101,14 @@ export interface SearchHitProjection {
   group_kind: string;
   title: string;
   subtitle: string;
+  entity_kind?: string | null;
+  template_id?: string | null;
+  breadcrumb?: string[];
+  snippet?: { text: string; matches: [number, number][] } | null;
+  system_title?: { prefix_key: string; suffix: string } | null;
 }
+export interface SearchCursor { query_key: string; generation_id: string; data_revision: number; offset: number }
+export interface SearchPageProjection { items: SearchHitProjection[]; next_cursor: SearchCursor | null }
 
 export interface SourcePageRender {
   source_version_id: string;
@@ -255,6 +263,7 @@ export interface SessionItemView {
   first_outcome?: string | null;
   latest_outcome?: string | null;
   public_payload: Record<string, unknown>;
+  submitted_answer?: Record<string, unknown> | null;
   quote?: IntervalQuote | null;
 }
 
@@ -269,6 +278,7 @@ export interface SessionResultSummary {
   accuracy_percent?: number | null;
   completed_full: boolean;
   can_undo_last: boolean;
+  flashcard_counts?: {graded_unique: number; good_easy: number; again_hard: number; practiced_unique: number} | null;
 }
 
 export interface SessionSnapshot {
@@ -397,14 +407,25 @@ export interface DeleteAllImpact {
 // Projection -> Frontend UI Domain Mappers (Strict 19-template schema)
 // =========================================================================
 
-export function formatBytesLabel(bytes: number): string {
+export function formatSystemTitle(title: string, label: SearchHitProjection['system_title'], locale: string): string {
+  if (locale !== 'en' || !label || typeof label.suffix !== 'string') return title;
+  const prefixes: Record<string,[string,string]> = {
+    cloze:['Điền khuyết: ','Cloze: '],fill:['Điền từ: ','Fill in: '],matching:['Ghép cặp: ','Matching: '],
+    mcq:['Trắc nghiệm: ','Multiple choice: '],find:['Tìm đáp án: ','Find the answer: '],complete:['Hoàn thiện: ','Complete: '],
+    ordering:['Sắp xếp: ','Ordering: '],boolean:['Đúng / Sai: ','True / False: '],
+  };
+  const prefix=prefixes[label.prefix_key];
+  return prefix && title===prefix[0]+label.suffix ? prefix[1]+label.suffix : title;
+}
+
+export function formatBytesLabel(bytes: number, locale = 'vi'): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+    return `${new Intl.NumberFormat(locale === 'en' ? 'en-US' : 'vi-VN', {minimumFractionDigits:1,maximumFractionDigits:1,useGrouping:false}).format(bytes / (1024 * 1024))} MB`;
   }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} GB`;
+  return `${new Intl.NumberFormat(locale === 'en' ? 'en-US' : 'vi-VN', {minimumFractionDigits:2,maximumFractionDigits:2,useGrouping:false}).format(bytes / (1024 * 1024 * 1024))} GB`;
 }
 
 function formatRelativeTime(tsMs: number | null | undefined, locale: Locale): string {
@@ -799,7 +820,7 @@ function resolveLibraryCompletion(entity: EntityNodeProjection, entities: Entity
 }
 
 export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Locale = 'vi'): TopicItem {
-  const entities = proj.entities ?? [];
+  const entities = (proj.entities ?? []).map(node => ({ ...node, title: formatSystemTitle(node.title,node.system_title,locale) }));
   const chapterNodes = entities
     .filter((e) => e.kind === 'chapter')
     .sort((a, b) => a.sort_order - b.sort_order);
@@ -815,7 +836,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
   const fcCountByChapter = new Map<string, number>();
   const qaCountByChapter = new Map<string, number>();
   const gameCountByChapter = new Map<string, number>();
-  const games: Array<GameRoundData & { entityId?: string; chapterId?: string; practiceEligible?: boolean }> = [];
+  const games: Array<GameRoundData & { entityId?: string; chapterId?: string; lessonId?: string; practiceEligible?: boolean }> = [];
 
   for (const e of entities) {
     if (e.kind === 'lesson' && e.parent_id) {
@@ -853,6 +874,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
       flashcards.push({
         id: e.id,
         chapterId: chId,
+        lessonId: e.parent_id && lessonTitleById.has(e.parent_id) ? e.parent_id : undefined,
         lessonTitle: (e.parent_id && lessonTitleById.get(e.parent_id)) || e.title || 'Flashcard',
         templateId: tpl,
         frontPrompt,
@@ -873,6 +895,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
       questions.push({
         id: e.id,
         chapterId: chId,
+        lessonId: e.parent_id && lessonTitleById.has(e.parent_id) ? e.parent_id : undefined,
         lessonTitle: (e.parent_id && lessonTitleById.get(e.parent_id)) || e.title || 'Q&A',
         templateId: tpl,
         practiceEligible: e.practice_eligible === true,
@@ -944,6 +967,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
         ),
         entityId: e.id,
         chapterId: chId,
+        lessonId: e.parent_id && lessonTitleById.has(e.parent_id) ? e.parent_id : undefined,
         practiceEligible: e.practice_eligible === true,
       });
     }
@@ -1001,6 +1025,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
       title: ch.title,
       lessons,
       summaryEntityId: summaryNode?.id,
+      summaryRevisionId: summaryNode?.current_revision_id ?? undefined,
       summaryCompleted,
       summarySlide,
       practiceUnlocked,
@@ -1019,7 +1044,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
     format: (['pdf', 'docx', 'markdown', 'text', 'json'].includes(s.format)
       ? s.format
       : 'text') as SourceDocument['format'],
-    sizeLabel: formatBytesLabel(s.byte_length),
+    sizeLabel: formatBytesLabel(s.byte_length, locale),
     pageCount: s.page_count ?? undefined,
     status: s.is_missing ? 'missing' : 'ready',
   }));
@@ -1151,6 +1176,8 @@ export const ipcCommands = {
   getDashboardSnapshot: () => invokeUnwrap<DashboardSnapshot>('get_dashboard_snapshot'),
   getSearchResults: (query: string, limit = 20) =>
     invokeUnwrap<SearchHitProjection[]>('get_search_results', { query, limit }),
+  getSearchPage: (query: string, limit = 20, cursor: SearchCursor | null = null) =>
+    invokeUnwrap<SearchPageProjection>('get_search_page', { query, limit, cursor }),
   recordTopicAccess: (topicId: string, context: string) =>
     invokeUnwrap<boolean>('record_topic_access', { topicId, context }),
 
@@ -1222,12 +1249,14 @@ export const ipcCommands = {
     invokeUnwrap<ImpactProjection>('get_delete_topics_impact', { topicIds }),
   deleteTopics: (topicIds: string[], impactToken?: string | null) =>
     invokeUnwrap<string[]>('delete_topics', { topicIds, impactToken: impactToken ?? null }),
-  loadContentDraft: (entityId: string) =>
-    invokeUnwrap<Record<string, unknown> | null>('load_content_draft', { entityId }),
-  saveContentDraft: (entityId: string, payload: Record<string, unknown>) =>
-    invokeUnwrap<string>('save_content_draft', { entityId, payload }),
-  publishContentRevision: (entityId: string, title: string, payload: Record<string, unknown>) =>
-    invokeUnwrap<EntityNodeProjection>('publish_content_revision', { entityId, title, payload }),
+  loadContentDraft: (entityId: string, expectedRevisionId?: string) =>
+    invokeUnwrap<Record<string, unknown> | null>('load_content_draft', {
+      entityId, ...(expectedRevisionId ? { expectedRevisionId } : {}),
+    }),
+  saveContentDraft: (entityId: string, payload: Record<string, unknown>, expectedRevisionId?: string | null) =>
+    invokeUnwrap<string>('save_content_draft', { entityId, payload, ...(expectedRevisionId ? {expectedRevisionId} : {}) }),
+  publishContentRevision: (entityId: string, title: string, payload: Record<string, unknown>, expectedRevisionId?: string | null) =>
+    invokeUnwrap<EntityNodeProjection>('publish_content_revision', { entityId, title, payload, ...(expectedRevisionId ? {expectedRevisionId} : {}) }),
   createPracticeEntity: (
     topicId: string,
     parentId: string | null,
@@ -1271,6 +1300,8 @@ export const ipcCommands = {
     maxCount?: number | null;
     resumeSessionId?: string | null;
     resumeOnly?: boolean;
+    forceNew?: boolean;
+    retrySourceSessionId?: string | null;
   }, context?: {requestId:string;generation:string}) =>
     invokeUnwrap<SessionSnapshot>('start_or_resume_session', {
       scopeKind: params.scopeKind,
@@ -1282,6 +1313,8 @@ export const ipcCommands = {
       maxCount: params.maxCount ?? null,
       resumeSessionId: params.resumeSessionId ?? null,
       ...(params.resumeOnly ? {resumeOnly:true} : {}),
+      ...(params.forceNew ? {forceNew:true} : {}),
+      ...(params.retrySourceSessionId ? {retrySourceSessionId:params.retrySourceSessionId} : {}),
       ...context,
     }),
   revealFlashcard: (

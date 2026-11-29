@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import Button from '../primitives/Button.svelte';
   import type { FlashcardItem } from '../../lib/types/domain';
 
@@ -25,9 +29,9 @@
   }: Props = $props();
 
   const frontBadge = $derived.by(() => {
-    if (card.templateId === 'F-T02') return 'MẶT TRƯỚC · THUẬT NGỮ';
-    if (card.templateId === 'F-T03') return 'MẶT TRƯỚC · ĐIỀN KHUYẾT';
-    return 'MẶT TRƯỚC · CÂU HỎI';
+    if (card.templateId === 'F-T02') return t('MẶT TRƯỚC · THUẬT NGỮ');
+    if (card.templateId === 'F-T03') return t('MẶT TRƯỚC · ĐIỀN KHUYẾT');
+    return t('MẶT TRƯỚC · CÂU HỎI');
   });
 
   const ratings: {
@@ -36,12 +40,12 @@
     shortcut: string;
     tone: 'error' | 'warning' | 'success' | 'info';
     actionId: string;
-  }[] = [
-    { key: 'again', label: 'Quên', shortcut: '1', tone: 'error', actionId: 'FC-03' },
-    { key: 'hard', label: 'Khó', shortcut: '2', tone: 'warning', actionId: 'FC-04' },
-    { key: 'good', label: 'Tốt', shortcut: '3', tone: 'success', actionId: 'FC-05' },
-    { key: 'easy', label: 'Dễ', shortcut: '4', tone: 'info', actionId: 'FC-06' },
-  ];
+  }[] = $derived([
+    { key: 'again', label: t('Quên'), shortcut: '1', tone: 'error', actionId: 'FC-03' },
+    { key: 'hard', label: t('Khó'), shortcut: '2', tone: 'warning', actionId: 'FC-04' },
+    { key: 'good', label: t('Tốt'), shortcut: '3', tone: 'success', actionId: 'FC-05' },
+    { key: 'easy', label: t('Dễ'), shortcut: '4', tone: 'info', actionId: 'FC-06' },
+  ]);
 </script>
 
 <div class="fc-wrap learning-canvas" data-template-id={card.templateId}>
@@ -49,7 +53,7 @@
     type="button"
     class="fc-card"
     disabled={busy}
-    aria-label={flipped ? 'Xem câu hỏi mặt trước' : 'Hiện đáp án mặt sau'}
+    aria-label={flipped ? t('Xem câu hỏi mặt trước') : t('Hiện đáp án mặt sau')}
     data-action-id={flipped ? 'FC-02' : 'FC-01'}
     onclick={onFlip}
   >
@@ -57,9 +61,9 @@
       <!-- §8.8 & §11.2: Strictly render ONLY visible face in DOM/ARIA tree -->
       <span class="fc-face-label">{frontBadge}</span>
       <p class="r-flashcard fc-prompt">{card.frontPrompt}</p>
-      <span class="fc-hint">Nhấn để lật</span>
+      <span class="fc-hint">{t("Nhấn để lật")}</span>
     {:else}
-      <span class="fc-face-label fc-face-label--back">MẶT SAU · ĐÁP ÁN</span>
+      <span class="fc-face-label fc-face-label--back">{t("MẶT SAU · ĐÁP ÁN")}</span>
       <p class="r-flashcard fc-answer">{card.backAnswer}</p>
       {#if card.fullSentence}
         <p class="r-answer fc-extra">{card.fullSentence}</p>
@@ -71,14 +75,14 @@
         <p class="r-answer fc-extra">{card.explanation}</p>
       {/if}
       {#if card.source}
-        <span class="r-source">Nguồn: {card.source.filename} · {card.source.locationLabel}</span>
+        <span class="r-source">{t("Nguồn:")} {card.source.filename} · {card.source.locationLabel}</span>
       {/if}
     {/if}
   </button>
 
   {#if !flipped}
     <Button variant="primary" size="learning" fullWidth disabled={busy} actionId="FC-01" onclick={onFlip}>
-      Hiện đáp án
+      {t("Hiện đáp án")}
     </Button>
   {:else if !previewOnly}
     <div
@@ -105,7 +109,7 @@
     </div>
   {:else}
     <Button variant="secondary" fullWidth actionId="FC-02" onclick={onFlip}>
-      Xem mặt trước (Chế độ xem trước — không ghi FSRS)
+      {t("Xem mặt trước (Chế độ xem trước — không ghi FSRS)")}
     </Button>
   {/if}
 </div>

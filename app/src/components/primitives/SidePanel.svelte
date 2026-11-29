@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import { onMount, type Snippet } from 'svelte';
   import IconButton from './IconButton.svelte';
 
@@ -43,7 +47,7 @@
     </div>
     <IconButton
       icon="x"
-      ariaLabel="Đóng"
+      ariaLabel={t("Đóng")}
       actionId={uiId ? `${uiId}.close` : undefined}
       onclick={onClose}
     />

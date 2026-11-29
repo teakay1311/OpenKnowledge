@@ -11,6 +11,7 @@ import {
   type SessionSnapshot,
 } from '../ipc/commands';
 import type { FolderItem, TopicItem } from '../types/domain';
+import { IpcCallError } from '../ipc/client';
 
 export type LibrarySubTab = 'content' | 'slides' | 'flashcards' | 'qa' | 'games';
 export type LearningSessionMode =
@@ -103,7 +104,14 @@ function createAppStore() {
   let detailClock = 0;
 
 
-  async function hydrateAll(): Promise<void> {
+  let hydrationTask: Promise<void> | null = null;
+  function hydrateAll(): Promise<void> {
+    const task = hydrateSnapshot();
+    hydrationTask = task;
+    void task.finally(() => { if (hydrationTask === task) hydrationTask = null; }).catch(() => {});
+    return task;
+  }
+  async function hydrateSnapshot(): Promise<void> {
     if (!isTauriRuntime()) return;
     const seq = ++hydrateSeq;
     const startedDetailClock = detailClock;
@@ -162,7 +170,9 @@ function createAppStore() {
     void tasksStore.hydrateFromBackend(false);
   }
 
-  async function refreshTopicDetail(topicId: string): Promise<TopicItem | null> {
+  async function refreshTopicDetail(topicId: string, throwOnError = false, isCurrent: () => boolean = () => true): Promise<TopicItem | null> {
+    if (!isCurrent()) return null;
+    const generation = generationSeq;
     if (!isTauriRuntime()) return topics.find((t) => t.id === topicId) ?? null;
     const seq = hydrateSeq;
     const request = (detailSeq.get(topicId) ?? 0) + 1;
@@ -170,7 +180,7 @@ function createAppStore() {
     try {
       const proj = await ipcCommands.getTopicDetail(topicId);
       // Discard stale response if a newer hydration/reset happened while in flight (M-36)
-      if (seq !== hydrateSeq || detailSeq.get(topicId) !== request) return null;
+      if (!isCurrent() || generation !== generationSeq || seq !== hydrateSeq || detailSeq.get(topicId) !== request) return null;
       const mapped = mapTopicProjectionToTopicItem(proj,settingsStore.values['appearance.locale']);
       detailApplied.set(topicId,++detailClock);
       const idx = topics.findIndex((t) => t.id === topicId);
@@ -182,9 +192,33 @@ function createAppStore() {
         topics = [mapped, ...topics];
       }
       return mapped;
-    } catch {
+    } catch (error) {
+      if (throwOnError) throw error;
       return null;
     }
+  }
+
+  async function refreshTopicDetailForNavigation(topicId: string, isCurrent: () => boolean): Promise<TopicItem | null> {
+    const generation = generationSeq;
+    let expired = false;
+    const current = () => !expired && generation === generationSeq && isCurrent();
+    const failed = () => new IpcCallError({code:'READ_FAILED',message_key:'READ_FAILED',retryable:true});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(failed()), 10_000); });
+    const load = async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (!current()) return null;
+        const hydration = hydrationTask;
+        if (hydration) await hydration;
+        if (!current()) return null;
+        const topic = await refreshTopicDetail(topicId, true, current);
+        if (!current()) return null;
+        if (topic) return topic;
+      }
+      throw failed();
+    };
+    try { return await Promise.race([load(), deadline]); }
+    finally { expired = true; clearTimeout(timer); }
   }
 
   function resetAfterGenerationChange() {
@@ -242,13 +276,13 @@ function createAppStore() {
     manualSidebarOpen = layout.sidebarMode !== 'expanded';
   }
 
-  function openTopicDetail(topicId: string) {
+  function openTopicDetail(topicId: string, loadDetail = true) {
     selectedTopicId = topicId;
     libraryEditorLessonId = null;
     activeTab = 'library';
     if (isTauriRuntime()) {
       void ipcCommands.recordTopicAccess(topicId, 'library').catch(() => {});
-      void refreshTopicDetail(topicId);
+      if (loadDetail) void refreshTopicDetail(topicId);
     }
   }
 
@@ -368,6 +402,7 @@ function createAppStore() {
     set fallbackSettingsGroup(v: 'general' | 'ai' | 'data') { fallbackSettingsGroup = v; },
     hydrateAll,
     refreshTopicDetail,
+    refreshTopicDetailForNavigation,
     resetAfterGenerationChange,
     setViewport,
     setTab,

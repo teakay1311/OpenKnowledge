@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import type { Snippet } from 'svelte';
   import type { TopicItem } from '../../lib/types/domain';
   import Icon from '../primitives/Icon.svelte';
@@ -44,7 +48,7 @@
     practiceUnlocked,
     allLessonsDone,
     summaryDone,
-    saveStatusLabel = 'Đã lưu tiến độ',
+    saveStatusLabel = t('Đã lưu tiến độ'),
     onBack,
     onToggleFocus,
     onToggleOutline,
@@ -81,12 +85,12 @@
   );
 
   const moreItems: MenuOption[] = $derived([
-    { id: 'source', label: 'Xem nguồn tham chiếu', onSelect: () => onMenuAction?.('source') },
-    ...(canManagePractice ? [{ id: 'options', label: 'Tùy chọn luyện tập…', onSelect: () => onMenuAction?.('options') }] : []),
-    { id: 'report', label: 'Đánh dấu nội dung cần kiểm tra…', onSelect: () => onMenuAction?.('report') },
+    { id: 'source', label: t('Xem nguồn tham chiếu'), onSelect: () => onMenuAction?.('source') },
+    ...(canManagePractice ? [{ id: 'options', label: t('Tùy chọn luyện tập…'), onSelect: () => onMenuAction?.('options') }] : []),
+    { id: 'report', label: t('Đánh dấu nội dung cần kiểm tra…'), onSelect: () => onMenuAction?.('report') },
     ...(canManagePractice ? [
-      { id: 'restart', label: 'Bắt đầu lại phiên…', separatorBefore: true, onSelect: () => onMenuAction?.('restart') },
-      { id: 'finish', label: 'Kết thúc phiên…', onSelect: () => onMenuAction?.('finish') },
+      { id: 'restart', label: t('Bắt đầu lại phiên…'), separatorBefore: true, onSelect: () => onMenuAction?.('restart') },
+      { id: 'finish', label: t('Kết thúc phiên…'), onSelect: () => onMenuAction?.('finish') },
     ] : []),
   ]);
 
@@ -104,7 +108,7 @@
     <div class="session-shell__left">
       <Button variant="ghost" size="sm" onclick={onBack}>
         <Icon name="arrow-left" size={14} />
-        Học tập
+        {t("Học tập")}
       </Button>
       <span class="session-shell__sep">/</span>
       <span class="session-shell__crumb">{breadcrumb}</span>
@@ -112,12 +116,12 @@
 
     <div class="session-shell__right">
       <Button variant={focusMode ? 'secondary' : 'ghost'} size="sm" onclick={onToggleFocus}>
-        {focusMode ? 'Thoát tập trung' : 'Tập trung'}
+        {focusMode ? t('Thoát tập trung') : t('Tập trung')}
       </Button>
       {#if !focusMode}
         <IconButton
           icon="panel-left"
-          ariaLabel="Bật/tắt mục lục"
+          ariaLabel={t("Bật/tắt mục lục")}
           size={16}
           active={outlineOpen}
           onclick={onToggleOutline}
@@ -126,7 +130,7 @@
       <div class="session-shell__menu-wrap">
         <IconButton
           icon="more-horizontal"
-          ariaLabel="Tùy chọn phiên học"
+          ariaLabel={t("Tùy chọn phiên học")}
           ariaHaspopup="menu"
           ariaExpanded={menuOpen}
           size={16}
@@ -153,11 +157,11 @@
 
   <div class="session-shell__body">
     {#if showOutline}
-      <aside class="session-shell__toc" aria-label="Mục lục kiến thức">
+      <aside class="session-shell__toc" aria-label={t("Mục lục kiến thức")}>
         <div class="session-shell__toc-head">
           <div class="session-shell__toc-topic">{topic.title}</div>
-          <div class="t-caption t-text-muted">Mục lục kiến thức</div>
-          <div class="t-caption t-text-muted t-tabular">{completedLessonsCount}/{totalLessonsCount} bài hoàn thành</div>
+          <div class="t-caption t-text-muted">{t("Mục lục kiến thức")}</div>
+          <div class="t-caption t-text-muted t-tabular">{completedLessonsCount}/{totalLessonsCount} {t("bài hoàn thành")}</div>
         </div>
 
         <nav class="session-shell__toc-tree">
@@ -203,7 +207,7 @@
                     <span class="toc-item__mark" class:toc-item__mark--done={chSummaryDone}>
                       {chSummaryDone ? '✓' : '○'}
                     </span>
-                    <span class="toc-item__label">Tổng kết chương</span>
+                    <span class="toc-item__label">{t("Tổng kết chương")}</span>
                   </button>
 
                   <div class="toc-ch__divider"></div>
@@ -218,7 +222,7 @@
                     <span class="toc-item__mark">{unlocked ? '›' : ''}</span>
                     <span class="toc-item__label">Flashcard</span>
                     {#if !unlocked}
-                      <span class="toc-item__lock">Khóa</span>
+                      <span class="toc-item__lock">{t("Khóa")}</span>
                     {/if}
                   </button>
 
@@ -232,7 +236,7 @@
                     <span class="toc-item__mark">{unlocked ? '›' : ''}</span>
                     <span class="toc-item__label">Q&amp;A</span>
                     {#if !unlocked}
-                      <span class="toc-item__lock">Khóa</span>
+                      <span class="toc-item__lock">{t("Khóa")}</span>
                     {/if}
                   </button>
 
@@ -246,7 +250,7 @@
                     <span class="toc-item__mark">{unlocked ? '›' : ''}</span>
                     <span class="toc-item__label">Mini Game</span>
                     {#if !unlocked}
-                      <span class="toc-item__lock">Khóa</span>
+                      <span class="toc-item__lock">{t("Khóa")}</span>
                     {/if}
                   </button>
                 </div>

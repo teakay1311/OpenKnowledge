@@ -1492,13 +1492,17 @@ fn wave5_restore_resynchronizes_ai_runtime_intent() {
  let d=tempdir().unwrap();let b=boot(d.path());let rt=Arc::new(LocalAiRuntime::new());let svc=SettingsService::new(b.clone(),rt.clone());let backup=d.path().join("backup.zip");svc.start_backup(&backup,"manual",false).unwrap();svc.update_settings("w5-ai-on",None,&std::collections::BTreeMap::from([("ai.enabled".to_string(),json!(true))])).unwrap();assert_eq!(rt.intent(),AiIntent::On);svc.restore_backup_transition(&backup).unwrap();assert_eq!(rt.intent(),AiIntent::Off);
 }
 
+fn bank_id(item: &knowledge_desktop_lib::app_services::learning_service::SessionItemView, text:&str, occurrence:usize) -> serde_json::Value {
+    item.public_payload["word_bank"].as_array().unwrap().iter().filter(|v|v["text"]==text).nth(occurrence).unwrap()["id"].clone()
+}
+
 #[test]
 fn wave5_cloze_custom_bank_reveal_maps_only_real_token_ids() {
  let d=tempdir().unwrap();let b=boot(d.path());let lib=LibraryService::new(b.clone());let l=LearningService::new(b.clone());let(t,_)=lib.create_topic("w5-cloze-topic",None,"Cloze","",None).unwrap();
  let q:TemplatePayload=serde_json::from_value(json!({"template_id":"Q-T04","text":"Dùng {{blank:b1}}.","blanks":[{"id":"b1","accepted_answers":["Prompt","prompt"]}]})).unwrap();let(q,_)=lib.create_practice_entity("w5-cloze-q",None,&t.id,None,"Cloze Q",&q).unwrap();
  let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"word_bank":[{"id":"custom-prompt","text":"prompt"}],"reuse_policy":"single_use"})).unwrap();lib.create_practice_entity("w5-cloze-game",None,&t.id,None,"Cloze game",&g).unwrap();
  let(s,_)=l.start_or_resume_session("w5-cloze-start",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let(out,_)=l.submit_game_action("w5-cloze-reveal",None,&s.id,&s.items[0].id,&json!({"reveal_answer":true})).unwrap();
- assert_eq!(out.items[0].public_payload["mapping"]["b1"],"custom-prompt");assert_eq!(out.items[0].latest_outcome.as_deref(),Some("assisted"));
+ assert_eq!(out.items[0].public_payload["mapping"]["b1"],bank_id(&s.items[0],"prompt",0));assert_eq!(out.items[0].latest_outcome.as_deref(),Some("assisted"));
 }
 
 #[test]
@@ -1509,7 +1513,7 @@ fn wave5_cloze_single_use_finds_complete_assignment_and_rejects_impossible_bank(
  let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"word_bank":if impossible {json!([{"id":"a","text":"A"}])}else{json!([{"id":"a","text":"A"},{"id":"b","text":"B"}])},"reuse_policy":if reusable {"reusable"}else{"single_use"}})).unwrap();let created=lib.create_practice_entity("w5-bank-g",None,&t.id,None,"Game",&g);
  if impossible {assert_eq!(created.unwrap_err().code,"CONTENT_INVALID");let count:i64=b.db.lock_writer().unwrap().query_row("SELECT COUNT(*) FROM learning_sessions",[],|r|r.get(0)).unwrap();assert_eq!(count,0);assert_eq!(lib.get_topic_detail_with_mode(None,&t.id,true).unwrap().entities.len(),1);continue;}created.unwrap();
  let started=l.start_or_resume_session("w5-bank-start",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None);
- let(s,_)=started.unwrap();let(out,_)=l.submit_game_action("w5-bank-answer",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":"b","b2":"a"}})).unwrap();assert_eq!(out.status,"completed_full");assert_eq!(out.items[0].public_payload["mapping"]["b2"],"a");if !reusable {assert_eq!(out.items[0].public_payload["mapping"]["b1"],"b");}
+ let(s,_)=started.unwrap();let(out,_)=l.submit_game_action("w5-bank-answer",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":bank_id(&s.items[0],"B",0),"b2":bank_id(&s.items[0],"A",0)}})).unwrap();assert_eq!(out.status,"completed_full");assert_eq!(out.items[0].public_payload["mapping"]["b2"],bank_id(&s.items[0],"A",0));if !reusable {assert_eq!(out.items[0].public_payload["mapping"]["b1"],bank_id(&s.items[0],"B",0));}
  }
 }
 
@@ -1584,7 +1588,9 @@ fn wave6_completion_grades_equal_visible_tokens_without_relaxing_reuse() {
  (false,json!({"b1":"t3","b2":"t1"}),false)] {
  let d=tempdir().unwrap();let b=boot(d.path());let lib=LibraryService::new(b.clone());let learn=LearningService::new(b.clone());let(t,_)=lib.create_topic("w6-g-t",None,"Complete","",None).unwrap();
  let p:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","sentence":"{{blank:b1}} and {{blank:b2}}","blanks":["b1","b2"],"word_bank":[{"id":"t1","text":"Prompt"},{"id":"t2","text":"Prompt"},{"id":"t3","text":"prompt"}],"mapping":{"b1":"t1","b2":"t2"},"reuse_policy":if reusable{"reusable"}else{"single_use"}})).unwrap();lib.create_practice_entity("w6-g-e",None,&t.id,None,"Complete",&p).unwrap();
- let(s,_)=learn.start_or_resume_session("w6-g-s",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let(out,_)=learn.submit_game_action("w6-g-answer",None,&s.id,&s.items[0].id,&json!({"assignments":assignments})).unwrap();assert_eq!(out.items[0].latest_outcome.as_deref(),Some(if expected{"correct"}else{"wrong"}),"reuse={reusable}");
+ let(s,_)=learn.start_or_resume_session("w6-g-s",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let mut public=assignments.clone();
+ for v in public.as_object_mut().unwrap().values_mut() { *v=match v.as_str().unwrap() {"t1"=>bank_id(&s.items[0],"Prompt",0),"t2"=>bank_id(&s.items[0],"Prompt",1),"t3"=>bank_id(&s.items[0],"prompt",0),_=>v.clone()}; }
+ let result=learn.submit_game_action("w6-g-answer",None,&s.id,&s.items[0].id,&json!({"assignments":public})); if assignments["b1"]=="Prompt" {assert_eq!(result.unwrap_err().code,"INVALID_INPUT");continue;} let(out,_)=result.unwrap();assert_eq!(out.items[0].latest_outcome.as_deref(),Some(if expected{"correct"}else{"wrong"}),"reuse={reusable}");
  }
 }
 #[test]
@@ -1592,8 +1598,8 @@ fn wave6_linked_cloze_rejects_answer_text_that_is_not_a_bank_token_id() {
  let d=tempdir().unwrap();let b=boot(d.path());let lib=LibraryService::new(b.clone());let learn=LearningService::new(b.clone());let(t,_)=lib.create_topic("w6-glt",None,"Linked","",None).unwrap();
  let q:TemplatePayload=serde_json::from_value(json!({"template_id":"Q-T04","text":"{{blank:b1}}","blanks":[{"id":"b1","accepted_answers":["Prompt"]}]})).unwrap();let(q,_)=lib.create_practice_entity("w6-glq",None,&t.id,None,"Question",&q).unwrap();
  let p:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"word_bank":[{"id":"t1","text":"Prompt"}]})).unwrap();lib.create_practice_entity("w6-glg",None,&t.id,None,"Game",&p).unwrap();let(s,_)=learn.start_or_resume_session("w6-gls",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();
- let(out,_)=learn.submit_game_action("w6-glfake",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":"Prompt"}})).unwrap();assert_eq!(out.items[0].latest_outcome.as_deref(),Some("wrong"));
- let(out,_)=learn.submit_game_action("w6-glreal",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":"t1"}})).unwrap();assert_eq!(out.status,"completed_full");
+ let err=learn.submit_game_action("w6-glfake",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":"Prompt"}})).unwrap_err();assert_eq!(err.code,"INVALID_INPUT");
+ let(out,_)=learn.submit_game_action("w6-glreal",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":bank_id(&s.items[0],"Prompt",0)}})).unwrap();assert_eq!(out.status,"completed_full");
 }
 #[test]
 fn wave6_shortcuts_require_a_main_key_and_cannot_bypass_reserved_names() {
@@ -1623,7 +1629,7 @@ fn wave6_review_linked_reusable_completion_preserves_effective_policy() {
  let p:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","sentence":"{{blank:b1}} {{blank:b2}}","blanks":["b1","b2"],"word_bank":[{"id":"one","text":"Same"}],"mapping":{"b1":"one","b2":"one"},"reuse_policy":"reusable"})).unwrap();let(src,_)=lib.create_practice_entity("w6-link-policy-src",None,&t.id,None,"Source",&p).unwrap();
  let linked:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":src.id})).unwrap();let(target,_)=lib.create_practice_entity("w6-link-policy-target",None,&t.id,None,"Linked",&linked).unwrap();let(s,_)=learn.start_or_resume_session("w6-link-policy-session",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();
  let item=s.items.iter().find(|i|i.entity_id==target.id).unwrap();assert_eq!(item.public_payload.get("reuse_policy").and_then(|v|v.as_str()),Some("reusable"));
- for (index,item) in s.items.iter().enumerate() { let(out,_)=learn.submit_game_action(&format!("w6-link-policy-answer-{index}"),None,&s.id,&item.id,&json!({"assignments":{"b1":"one","b2":"one"}})).unwrap();assert_eq!(out.items[index].latest_outcome.as_deref(),Some("correct"));if index+1==s.items.len(){assert_eq!(out.status,"completed_full");} }
+ for (index,item) in s.items.iter().enumerate() { let(out,_)=learn.submit_game_action(&format!("w6-link-policy-answer-{index}"),None,&s.id,&item.id,&json!({"assignments":{"b1":bank_id(item,"Same",0),"b2":bank_id(item,"Same",0)}})).unwrap();assert_eq!(out.items[index].latest_outcome.as_deref(),Some("correct"));if index+1==s.items.len(){assert_eq!(out.status,"completed_full");} }
 }
 
 #[test]
@@ -1637,7 +1643,7 @@ fn wave6_review_undo_replays_a_pre_upgrade_tuple_receipt_without_mutation() {
 fn rv6_linked_mapping_without_bank_must_grade_the_projected_token() {
  let d=tempdir().unwrap();let b=boot(d.path());let lib=LibraryService::new(b.clone());let l=LearningService::new(b.clone());let(t,_)=lib.create_topic("rv6-map-topic",None,"Linked mapping","",None).unwrap();
  let q:TemplatePayload=serde_json::from_value(json!({"template_id":"Q-T04","text":"{{blank:b1}}","blanks":[{"id":"b1","accepted_answers":["Prompt"]}]})).unwrap();let(q,_)=lib.create_practice_entity("rv6-map-q",None,&t.id,None,"Question",&q).unwrap();
- let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"mapping":{"b1":"tok-b1"}})).unwrap();let(g,_)=lib.create_practice_entity("rv6-map-g",None,&t.id,None,"Linked game",&g).unwrap();let(s,_)=l.start_or_resume_session("rv6-map-start",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let item=s.items.iter().find(|i|i.entity_id==g.id).unwrap();println!("PROJECTED={}",item.public_payload);let(out,_)=l.submit_game_action("rv6-map-answer",None,&s.id,&item.id,&json!({"assignments":{"b1":"tok-b1"}})).unwrap();println!("ACTUAL_OUTCOME={:?} STATUS={}",out.items[0].latest_outcome,out.status);assert_eq!(out.items[0].latest_outcome.as_deref(),Some("correct"));
+ let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"mapping":{"b1":"tok-b1"}})).unwrap();let(g,_)=lib.create_practice_entity("rv6-map-g",None,&t.id,None,"Linked game",&g).unwrap();let(s,_)=l.start_or_resume_session("rv6-map-start",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let item=s.items.iter().find(|i|i.entity_id==g.id).unwrap();println!("PROJECTED={}",item.public_payload);let(out,_)=l.submit_game_action("rv6-map-answer",None,&s.id,&item.id,&json!({"assignments":{"b1":bank_id(item,"Prompt",0)}})).unwrap();println!("ACTUAL_OUTCOME={:?} STATUS={}",out.items[0].latest_outcome,out.status);assert_eq!(out.items[0].latest_outcome.as_deref(),Some("correct"));
 }
 
 
@@ -1661,9 +1667,9 @@ fn rv6_linked_owner_reusable_policy_is_used_by_the_grader() {
     let(source,_)=lib.create_practice_entity("rv6-owner-source",None,&t.id,None,"Source",&p).unwrap();
     let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":source.id,"reuse_policy":"reusable"})).unwrap();let(g,_)=lib.create_practice_entity("rv6-owner-g",None,&t.id,None,"Linked",&g).unwrap();
     let(s,_)=l.start_or_resume_session("rv6-owner-s",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();
-    l.submit_game_action("rv6-owner-a1",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":"t1","b2":"t2"}})).unwrap();
+    l.submit_game_action("rv6-owner-a1",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":bank_id(&s.items[0],"Same",0),"b2":bank_id(&s.items[0],"Same",1)}})).unwrap();
     let item=s.items.iter().find(|i|i.entity_id==g.id).unwrap();assert_eq!(item.public_payload["reuse_policy"],"reusable");
-    let(out,_)=l.submit_game_action("rv6-owner-a2",None,&s.id,&item.id,&json!({"assignments":{"b1":"t1","b2":"t1"}})).unwrap();
+    let(out,_)=l.submit_game_action("rv6-owner-a2",None,&s.id,&item.id,&json!({"assignments":{"b1":bank_id(item,"Same",0),"b2":bank_id(item,"Same",0)}})).unwrap();
     assert_eq!(out.items.iter().find(|i|i.id==item.id).unwrap().latest_outcome.as_deref(),Some("correct"));
 }
 
@@ -1690,7 +1696,7 @@ fn rv6_legacy_invalid_game_does_not_block_a_mixed_queue() {
     rv6_make_legacy_invalid(&b,&ids[1]);
     let(resumed,_)=l.start_or_resume_session("rv6-mixed-r",None,"topic",Some(&t),None,"game","practice",Some("G-T04"),None,Some(&s.id)).unwrap();
     assert_eq!(resumed.items.iter().find(|i|i.entity_id==ids[1]).unwrap().phase,"invalidated");
-    for (n,id) in [ids[0].clone(),ids[2].clone()].iter().enumerate(){let it=s.items.iter().find(|i|&i.entity_id==id).unwrap();let(out,_)=l.submit_game_action(&format!("rv6-mixed-answer-{n}"),None,&s.id,&it.id,&json!({"assignments":{"b1":"t","b2":"t"}})).unwrap();assert_eq!(out.items.iter().find(|i|i.id==it.id).unwrap().latest_outcome.as_deref(),Some("correct"));}
+    for (n,id) in [ids[0].clone(),ids[2].clone()].iter().enumerate(){let it=s.items.iter().find(|i|&i.entity_id==id).unwrap();let(out,_)=l.submit_game_action(&format!("rv6-mixed-answer-{n}"),None,&s.id,&it.id,&json!({"assignments":{"b1":bank_id(it,"Same",0),"b2":bank_id(it,"Same",0)}})).unwrap();assert_eq!(out.items.iter().find(|i|i.id==it.id).unwrap().latest_outcome.as_deref(),Some("correct"));}
     let phase:String=b.db.lock_writer().unwrap().query_row("SELECT phase FROM session_items WHERE session_id=?1 AND entity_id=?2",rusqlite::params![s.id,ids[1]],|r|r.get(0)).unwrap();assert_eq!(phase,"front");
     let detail=LibraryService::new(b.clone()).get_topic_detail(None,&t).unwrap();assert_eq!(detail.entities.iter().find(|e|e.id==ids[1]).unwrap().practice_eligible,Some(false));
 }
@@ -1762,7 +1768,7 @@ fn rv6_report_legacy_receipt_keeps_the_original_payload_fingerprint() {
 #[test]
 fn rv6_completed_game_history_survives_a_now_invalid_reference() {
     let d=tempdir().unwrap();let b=boot(d.path());let lib=LibraryService::new(b.clone());let l=LearningService::new(b.clone());let(t,_)=lib.create_topic("rv6-history-t",None,"History","",None).unwrap();
-    let q:TemplatePayload=serde_json::from_value(json!({"template_id":"Q-T04","text":"{{blank:b1}}","blanks":[{"id":"b1","accepted_answers":["Prompt"]}]})).unwrap();let(q,_)=lib.create_practice_entity("rv6-history-q",None,&t.id,None,"Q",&q).unwrap();let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"mapping":{"b1":"tok-b1"}})).unwrap();lib.create_practice_entity("rv6-history-g",None,&t.id,None,"G",&g).unwrap();let(s,_)=l.start_or_resume_session("rv6-history-s",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let(done,_)=l.submit_game_action("rv6-history-a",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":"tok-b1"}})).unwrap();assert_eq!(done.status,"completed_full");
+    let q:TemplatePayload=serde_json::from_value(json!({"template_id":"Q-T04","text":"{{blank:b1}}","blanks":[{"id":"b1","accepted_answers":["Prompt"]}]})).unwrap();let(q,_)=lib.create_practice_entity("rv6-history-q",None,&t.id,None,"Q",&q).unwrap();let g:TemplatePayload=serde_json::from_value(json!({"template_id":"G-T04","cloze_ref":q.id,"mapping":{"b1":"tok-b1"}})).unwrap();lib.create_practice_entity("rv6-history-g",None,&t.id,None,"G",&g).unwrap();let(s,_)=l.start_or_resume_session("rv6-history-s",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,None).unwrap();let(done,_)=l.submit_game_action("rv6-history-a",None,&s.id,&s.items[0].id,&json!({"assignments":{"b1":bank_id(&s.items[0],"Prompt",0)}})).unwrap();assert_eq!(done.status,"completed_full");
     let updated:TemplatePayload=serde_json::from_value(json!({"template_id":"Q-T04","text":"{{blank:b2}}","blanks":[{"id":"b2","accepted_answers":["Other"]}]})).unwrap();lib.publish_content_revision("rv6-history-p",None,&q.id,"Q",&updated).unwrap();let before=b.db.current_meta().unwrap();let(history,_)=l.start_or_resume_session("rv6-history-open",None,"topic",Some(&t.id),None,"game","practice",Some("G-T04"),None,Some(&s.id)).unwrap();assert_eq!(history.items[0].phase,"resolved");assert_eq!(history.items[0].latest_outcome.as_deref(),Some("correct"));assert_eq!(history.result_summary.unwrap().independent_correct,1);assert!(b.db.current_meta().unwrap().data_revision>=before.data_revision);
 }
 
@@ -1869,7 +1875,7 @@ fn rv7_package_roundtrip_preserves_status_links_and_transitive_gate() {
   let source=detail.entities.iter().find(|e|e.title=="Source").unwrap();assert_eq!(source.status,status);
   let output=d.path().join("roundtrip.json");lib.export_knowledge_json(None,&[tid.clone()],&output).unwrap();let after:serde_json::Value=serde_json::from_slice(&fs::read(output).unwrap()).unwrap();assert_eq!(rv7_graph_signature(&after),rv7_graph_signature(&raw));assert_ne!(after["topics"][0]["id"],raw["topics"][0]["id"]);
   let l=LearningService::new(b.clone());let result=l.start_or_resume_session("rv7-package-play",None,"topic",Some(tid),None,"game","practice",Some("G-T04"),None,None);
-  if status=="valid" {let(s,_)=result.unwrap();let mut last=s.clone();for (n,item) in s.items.iter().enumerate(){last=l.submit_game_action(&format!("rv7-package-answer-{n}"),None,&s.id,&item.id,&json!({"assignments":{"b1":if game_source {"t"}else{"tok-b1"}}})).unwrap().0;}assert_eq!(last.status,"completed_full");}
+  if status=="valid" {let(s,_)=result.unwrap();let mut last=s.clone();for (n,item) in s.items.iter().enumerate(){last=l.submit_game_action(&format!("rv7-package-answer-{n}"),None,&s.id,&item.id,&json!({"assignments":{"b1":bank_id(item,"Answer",0)}})).unwrap().0;}assert_eq!(last.status,"completed_full");}
   else {assert_eq!(result.unwrap_err().code,"NO_ELIGIBLE_CONTENT");for entity in detail.entities.iter().filter(|e|e.kind=="game_content"){assert_eq!(entity.practice_eligible,Some(false),"{}",entity.title);}}
  }}
 }

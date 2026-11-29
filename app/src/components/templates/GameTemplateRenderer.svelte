@@ -1,4 +1,9 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
+  import { untrack } from 'svelte';
   import Button from '../primitives/Button.svelte';
   import Icon from '../primitives/Icon.svelte';
   import StatusBadge from '../primitives/StatusBadge.svelte';
@@ -124,14 +129,20 @@
 
   $effect(() => {
     if (data.templateId === 'G-T01' && data.matching) {
-      matchedIds = Object.keys(data.matching.matched);
+      const matched = Object.keys(data.matching.matched);
+      matchedIds = matched;
       missCount = data.matching.missCount;
+      const selected = untrack(() => selectedLeftId);
+      if (!selected || matched.includes(selected)) {
+        selectedLeftId = data.pairs.find((pair) => !matched.includes(pair.id))?.id ?? null;
+      }
     }
   });
 
   async function handleMatchRight(pairId: string) {
     if (!selectedLeftId || submitting) return;
     if (data.templateId === 'G-T01' && data.matching) {
+      if (matchedIds.includes(selectedLeftId)) return;
       if (Object.values(data.matching.matched).includes(pairId)) return;
       submitting = true;
       try {
@@ -298,10 +309,10 @@
 
 <div class="gm-wrap learning-canvas" data-template-id={data.templateId}>
   {#if data.templateId === 'G-T01'}
-    <p class="t-muted">Chọn một thuật ngữ và định nghĩa tương ứng.</p>
+    <p class="t-muted">{t("Chọn một thuật ngữ và định nghĩa tương ứng.")}</p>
     <div class="gm-match-grid" class:gm-match-grid--stack={compact}>
       <div class="gm-col">
-        <div class="gm-col__head">THUẬT NGỮ</div>
+        <div class="gm-col__head">{t("THUẬT NGỮ")}</div>
         {#each data.pairs as pair (pair.id)}
           {@const done = matchedIds.includes(pair.id)}
           <button
@@ -324,7 +335,7 @@
       </div>
 
       <div class="gm-col">
-        <div class="gm-col__head">ĐỊNH NGHĨA</div>
+        <div class="gm-col__head">{t("ĐỊNH NGHĨA")}</div>
         {#each rightPairsOrder as pair (pair.id)}
           {@const done = data.matching ? Object.values(data.matching.matched).includes(pair.id) : matchedIds.includes(pair.id)}
           {@const isWrong = wrongRightId === pair.id}
@@ -347,12 +358,12 @@
 
     <div class="gm-status-row">
       <span class="t-caption">
-        {matchedIds.length}/{data.pairs.length} cặp · Số lần ghép sai: {missCount}
+        {matchedIds.length}/{data.pairs.length} {t("cặp · Số lần ghép sai:")} {missCount}
       </span>
       {#if wrongRightId}
-        <StatusBadge label="Chưa khớp — hãy chọn lại định nghĩa" tone="error" />
+        <StatusBadge label={t("Chưa khớp — hãy chọn lại định nghĩa")} tone="error" />
       {:else if allMatched}
-        <StatusBadge label={`Đã hoàn thành ${matchedIds.length}/${data.pairs.length} cặp`} tone="success" icon="check" />
+        <StatusBadge label={t(`Đã hoàn thành ${matchedIds.length}/${data.pairs.length} cặp`)} tone="success" icon="check" />
       {/if}
     </div>
 
@@ -376,10 +387,10 @@
           }
         }}
       >
-        Hiện đáp án
+        {t("Hiện đáp án")}
       </Button>
       <Button variant="primary" disabled={!allMatched} actionId="GM-04" onclick={onNextRound}>
-        Vòng tiếp theo
+        {t("Vòng tiếp theo")}
       </Button>
     </div>
   {:else if data.templateId === 'G-T02'}
@@ -398,7 +409,7 @@
             <button
               type="button"
               class="gm-arrow-btn"
-              aria-label="Di chuyển lên"
+              aria-label={t("Di chuyển lên")}
               disabled={submitting || idx === 0 || orderChecked === 'correct'}
               data-action-id="GO-02"
               onclick={() => moveStep(idx, -1)}
@@ -408,7 +419,7 @@
             <button
               type="button"
               class="gm-arrow-btn"
-              aria-label="Di chuyển xuống"
+              aria-label={t("Di chuyển xuống")}
               disabled={submitting || idx === orderSteps.length - 1 || orderChecked === 'correct'}
               data-action-id="GO-03"
               onclick={() => moveStep(idx, 1)}
@@ -421,9 +432,9 @@
     </div>
 
     {#if orderChecked === 'correct'}
-      <StatusBadge label="Thứ tự chính xác" tone="success" icon="check-circle" />
+      <StatusBadge label={t("Thứ tự chính xác")} tone="success" icon="check-circle" />
     {:else if orderChecked === 'wrong'}
-      <StatusBadge label="Thứ tự chưa đúng — thử sắp xếp lại" tone="error" icon="alert-circle" />
+      <StatusBadge label={t("Thứ tự chưa đúng — thử sắp xếp lại")} tone="error" icon="alert-circle" />
     {/if}
 
     <div class="gm-controls">
@@ -437,7 +448,7 @@
             orderChecked = 'idle';
           }}
         >
-          Đặt lại
+          {t("Đặt lại")}
         </Button>
         <Button
           variant="secondary"
@@ -463,13 +474,13 @@
             }
           }}
         >
-          Hiện đáp án
+          {t("Hiện đáp án")}
         </Button>
       </div>
       {#if orderChecked === 'correct'}
-        <Button variant="primary" actionId="GO-08" onclick={onNextRound}>Vòng tiếp theo</Button>
+        <Button variant="primary" actionId="GO-08" onclick={onNextRound}>{t("Vòng tiếp theo")}</Button>
       {:else}
-        <Button variant="primary" disabled={submitting} actionId="GO-05" onclick={() => void checkOrder()}>Kiểm tra</Button>
+        <Button variant="primary" disabled={submitting} actionId="GO-05" onclick={() => void checkOrder()}>{t("Kiểm tra")}</Button>
       {/if}
     </div>
   {:else if data.templateId === 'G-T03'}
@@ -495,7 +506,7 @@
     {#if findSelectedId !== null}
       <div class="gm-find-fb">
         <StatusBadge
-          label={findResolved ? 'Chính xác' : 'Chưa đúng — hãy chọn đáp án khác'}
+          label={findResolved ? t('Chính xác') : t('Chưa đúng — hãy chọn đáp án khác')}
           tone={findResolved ? 'success' : 'error'}
         />
         {#if findResolved && data.explanation}
@@ -504,9 +515,9 @@
       </div>
     {/if}
     <div class="gm-controls">
-      <Button variant="secondary" disabled={findResolved || submitting} actionId="GF-02" onclick={onSkip ?? onNextRound}>Bỏ qua</Button>
+      <Button variant="secondary" disabled={findResolved || submitting} actionId="GF-02" onclick={onSkip ?? onNextRound}>{t("Bỏ qua")}</Button>
       <Button variant="primary" disabled={!findResolved} actionId="GF-05" onclick={onNextRound}>
-        Câu tiếp theo
+        {t("Câu tiếp theo")}
       </Button>
     </div>
   {:else if data.templateId === 'G-T04'}
@@ -549,12 +560,12 @@
 
     {#if completeChecked === 'correct'}
       <StatusBadge
-        label={data.explanation?.trim() ? `Chính xác — ${data.explanation}` : 'Chính xác'}
+        label={data.explanation?.trim() ? t(`Chính xác — ${data.explanation}`) : t('Chính xác')}
         tone="success"
         icon="check-circle"
       />
     {:else if completeChecked === 'wrong'}
-      <StatusBadge label="Chưa đúng — hãy chọn từ khác" tone="error" icon="alert-circle" />
+      <StatusBadge label={t("Chưa đúng — hãy chọn từ khác")} tone="error" icon="alert-circle" />
     {/if}
 
     <div class="gm-controls">
@@ -583,7 +594,7 @@
             completeChecked = 'idle';
           }}
         >
-          Xóa lựa chọn
+          {t("Xóa lựa chọn")}
         </Button>
         <Button
           variant="secondary"
@@ -619,14 +630,14 @@
             }
           }}
         >
-          Hiện đáp án
+          {t("Hiện đáp án")}
         </Button>
       </div>
       {#if completeChecked === 'correct'}
-        <Button variant="primary" actionId="GC-08" onclick={onNextRound}>Vòng tiếp theo</Button>
+        <Button variant="primary" actionId="GC-08" onclick={onNextRound}>{t("Vòng tiếp theo")}</Button>
       {:else}
         <Button variant="primary" disabled={!allBlanksAssigned || submitting} actionId="GC-05" onclick={() => void checkComplete()}>
-          Kiểm tra
+          {t("Kiểm tra")}
         </Button>
       {/if}
     </div>
@@ -635,10 +646,10 @@
   {#if onPause || onFinish}
     <div class="gm-foot">
       {#if onPause}
-        <button type="button" class="gm-foot-link" data-action-id="GAME.pause" onclick={onPause}>Tạm dừng</button>
+        <button type="button" class="gm-foot-link" data-action-id="GAME.pause" onclick={onPause}>{t("Tạm dừng")}</button>
       {/if}
       {#if onFinish}
-        <button type="button" class="gm-foot-link" data-action-id="GAME.finish" onclick={onFinish}>Kết thúc</button>
+        <button type="button" class="gm-foot-link" data-action-id="GAME.finish" onclick={onFinish}>{t("Kết thúc")}</button>
       {/if}
     </div>
   {/if}

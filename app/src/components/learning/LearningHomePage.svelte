@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import type { TopicItem } from '../../lib/types/domain';
   import Icon from '../primitives/Icon.svelte';
   import Button from '../primitives/Button.svelte';
@@ -43,15 +46,15 @@
 
   function chapterStatusLabel(ch: TopicItem['chapters'][number]): string {
     const done = ch.lessons.filter((l) => l.completed).length;
-    if (done === ch.lessons.length && ch.summaryCompleted) return 'Hoàn thành';
-    if (done > 0) return 'Đang học';
-    return 'Chưa học';
+    if (done === ch.lessons.length && ch.summaryCompleted) return t('Hoàn thành');
+    if (done > 0) return t('Đang học');
+    return t('Chưa học');
   }
 
   function chapterMeta(ch: TopicItem['chapters'][number]): string {
     const done = ch.lessons.filter((l) => l.completed).length;
-    if (done > 0) return `${ch.lessons.length} bài học · ${done} bài hoàn thành`;
-    return `${ch.lessons.length} bài học`;
+    if (done > 0) return t(`${ch.lessons.length} bài học · ${done} bài hoàn thành`);
+    return t(`${ch.lessons.length} bài học`);
   }
 </script>
 
@@ -80,39 +83,39 @@
     </Button>
   </div>
 
-  <section class="learn-home__hero-grid" aria-label="Tiếp tục và ôn tập đến hạn">
+  <section class="learn-home__hero-grid" aria-label={t("Tiếp tục và ôn tập đến hạn")}>
     <div class="k-card learn-home__continue-card">
-      <span class="t-eyebrow">TIẾP TỤC HỌC</span>
+      <span class="t-eyebrow">{t("TIẾP TỤC HỌC")}</span>
       <h2 class="learn-home__continue-title">
         {activeChapter ? activeChapter.title : topic.currentChapterLabel}
       </h2>
       <p class="t-body-sm t-text-muted">
         {activeLesson
           ? `${activeLesson.title} · Slide ${activeLesson.slideCount > 0 ? (activeLesson.currentSlideIndex ?? 1) : 0}/${activeLesson.slideCount}`
-          : 'Bắt đầu bài học đầu tiên'}
+          : t('Bắt đầu bài học đầu tiên')}
       </p>
       <div class="learn-home__card-actions">
         <Button variant="primary" onclick={onContinueLearning}>
-          Học tiếp
+          {t("Học tiếp")}
           <Icon name="arrow-right" size={16} />
         </Button>
       </div>
     </div>
 
     <div class="k-card learn-home__due-card">
-      <span class="t-eyebrow">ÔN TẬP ĐẾN HẠN</span>
-      <div class="learn-home__due-num">{dueCount} thẻ</div>
-      <p class="t-body-sm t-text-muted">{dueTopicCount} chủ đề đã học</p>
+      <span class="t-eyebrow">{t("ÔN TẬP ĐẾN HẠN")}</span>
+      <div class="learn-home__due-num">{dueCount} {t("thẻ")}</div>
+      <p class="t-body-sm t-text-muted">{dueTopicCount} {t("chủ đề đã học")}</p>
       <div class="learn-home__card-actions">
-        <Button variant="secondary" onclick={onStartDueReview}>Ôn tập ngay</Button>
+        <Button variant="secondary" onclick={onStartDueReview}>{t("Ôn tập ngay")}</Button>
       </div>
     </div>
   </section>
 
-  <section class="learn-home__roadmap" aria-label="Lộ trình học tập">
+  <section class="learn-home__roadmap" aria-label={t("Lộ trình học tập")}>
     <div class="learn-home__roadmap-head">
-      <h2 class="t-section-title">Lộ trình học tập</h2>
-      <span class="t-caption t-text-muted t-tabular">{doneLessons} / {totalLessons} bài hoàn thành</span>
+      <h2 class="t-section-title">{t("Lộ trình học tập")}</h2>
+      <span class="t-caption t-text-muted t-tabular">{doneLessons} / {totalLessons} {t("bài hoàn thành")}</span>
     </div>
 
     <div class="k-card learn-home__chapter-list">
@@ -131,8 +134,8 @@
           </span>
           <span
             class="learn-home__chapter-status"
-            class:learn-home__chapter-status--active={status === 'Đang học'}
-            class:learn-home__chapter-status--done={status === 'Hoàn thành'}
+            class:learn-home__chapter-status--active={status === t('Đang học')}
+            class:learn-home__chapter-status--done={status === t('Hoàn thành')}
           >
             {status}
             <Icon name="chevron-right" size={16} />
@@ -142,7 +145,7 @@
     </div>
 
     <button type="button" class="k-card learn-home__total-row" onclick={onOpenTotalReview}>
-      <span class="learn-home__total-label">Tổng ôn kiến thức đã học</span>
+      <span class="learn-home__total-label">{t("Tổng ôn kiến thức đã học")}</span>
       <Icon name="chevron-right" size={16} />
     </button>
   </section>

@@ -1,38 +1,10 @@
-<script lang="ts" module>
-  const openBackdrops: HTMLElement[] = [];
-  const inertElements = new Set<HTMLElement>();
-
-  function syncBackgroundInert() {
-    if (typeof document === 'undefined') return;
-    for (const el of inertElements) {
-      el.inert = false;
-    }
-    inertElements.clear();
-
-    const activeBackdrop = openBackdrops[openBackdrops.length - 1];
-    if (!activeBackdrop) return;
-
-    let current: HTMLElement | null = activeBackdrop;
-    while (current && current !== document.body) {
-      const parent: HTMLElement | null = current.parentElement;
-      if (!parent) break;
-      for (const sibling of parent.children) {
-        if (
-          sibling instanceof HTMLElement &&
-          sibling !== current &&
-          !sibling.classList.contains('k-toast-host')
-        ) {
-          sibling.inert = true;
-          inertElements.add(sibling);
-        }
-      }
-      current = parent;
-    }
-  }
-</script>
-
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import { onMount, type Snippet } from 'svelte';
+  import { isTopModal, registerModal } from '../../lib/ui/modal-stack';
   import IconButton from './IconButton.svelte';
 
   interface Props {
@@ -87,17 +59,14 @@
   onMount(() => {
     if (inlinePreview) return;
     const onWindowEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || openBackdrops[openBackdrops.length - 1] !== backdropEl) return;
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || !isTopModal(backdropEl)) return;
       event.preventDefault(); event.stopImmediatePropagation();
       if (!closeDisabled) onClose();
     };
     window.addEventListener('keydown', onWindowEscape, true);
     const previousFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    if (backdropEl) {
-      openBackdrops.push(backdropEl);
-      syncBackgroundInert();
-    }
+    const releaseModal = backdropEl ? registerModal(backdropEl) : () => {};
     const firstInput = dialogEl?.querySelector<HTMLElement>(
       'input:not([disabled]), textarea:not([disabled])',
     );
@@ -108,12 +77,8 @@
     }
     return () => {
       window.removeEventListener('keydown', onWindowEscape, true);
-      if (backdropEl) {
-        const idx = openBackdrops.lastIndexOf(backdropEl);
-        if (idx >= 0) openBackdrops.splice(idx, 1);
-        syncBackgroundInert();
-      }
-      if (previousFocused?.isConnected) {
+      releaseModal();
+      if (previousFocused?.isConnected && !previousFocused.closest('[inert]')) {
         previousFocused.focus();
       }
     };
@@ -135,7 +100,7 @@
       <h2 class="k-dialog__title">{title}</h2>
       <IconButton
         icon="x"
-        ariaLabel="Đóng"
+        ariaLabel={t("Đóng")}
         disabled={closeDisabled}
         actionId={popId ? `${popId}.close` : undefined}
         onclick={onClose}
@@ -175,7 +140,7 @@
         <h2 class="k-dialog__title">{title}</h2>
         <IconButton
           icon="x"
-          ariaLabel="Đóng"
+          ariaLabel={t("Đóng")}
           disabled={closeDisabled}
           actionId={popId ? `${popId}.close` : undefined}
           onclick={onClose}

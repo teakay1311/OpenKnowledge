@@ -1,7 +1,10 @@
 use crate::domain::types::{DomainError, SourceLocator};
 use crate::infra::extractors::{BlockKind, DocumentFormat, ExtractedBlock, ExtractedDocument};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
@@ -9,6 +12,61 @@ use unicode_normalization::UnicodeNormalization;
 /// Preserves headings, lists, tables, fenced code blocks as inert text, quotes, and UTF-8 byte ranges.
 /// Never fetches external images/links; raw HTML is ignored/inert.
 const MAX_MARKDOWN_BYTES: u64 = 64 * 1024 * 1024;
+
+const MAX_TABLE_COLUMNS: usize = 1024;
+const MAX_TABLE_CELLS: usize = 65536;
+
+fn table_cost(width: usize, rows: usize, remaining: usize) -> Option<usize> {
+    let cells = width.checked_mul(rows)?;
+    (width <= MAX_TABLE_COLUMNS && cells <= remaining).then_some(cells)
+}
+
+// GFM parsing itself pads sparse rows while building its tree. Inspect paragraph
+// extents with table support disabled before handing the document to that parser.
+fn bounded_table_input(raw: &str) -> (Cow<'_, str>, BTreeMap<usize, Range<usize>>) {
+    let mut rejected = BTreeMap::new();
+    let mut remaining = MAX_TABLE_CELLS;
+    if !raw.contains('|') { return (Cow::Borrowed(raw), rejected); }
+    for (event, range) in Parser::new(raw).into_offset_iter() {
+        if !matches!(event, Event::Start(Tag::Paragraph | Tag::Heading { .. })) { continue; }
+        let mut lines = raw[range.clone()].split_inclusive('\n');
+        let mut start = range.start;
+        let Some(mut head) = lines.next() else { continue; };
+        while let Some(line) = lines.next() {
+            let delimiter = line.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '>').trim_end();
+            if head.contains('|') && delimiter.contains('|') && delimiter.contains('-') {
+                let mut width = 0;
+                let separator = delimiter.strip_prefix('|').unwrap_or(delimiter);
+                let separator = separator.strip_suffix('|').unwrap_or(separator);
+                if separator.split('|').all(|col| {
+                    width += 1;
+                    col.contains('-') && col.bytes().all(|c| matches!(c, b'-' | b':' | b' '))
+                }) {
+                    // For ordinary tables let the GFM parser decide whether the syntax matches.
+                    // The two-line header probe cannot expand a sparse body.
+                    let header_end = start + head.len() + line.len();
+                    let header = &raw[start..header_end];
+                    if Parser::new_ext(header, Options::ENABLE_TABLES).any(|e| matches!(e, Event::Start(Tag::Table(_)))) {
+                        let rows = 1 + lines.count();
+                        if let Some(cost) = table_cost(width, rows, remaining) { remaining -= cost; }
+                        else { rejected.insert(start, start..range.end); }
+                        break;
+                    }
+                }
+            }
+            start += head.len();
+            head = line;
+        }
+    }
+    if rejected.is_empty() { return (Cow::Borrowed(raw), rejected); }
+    let mut bytes = raw.as_bytes().to_vec();
+    for range in rejected.values() {
+        // Preserve byte offsets and line boundaries in the surrounding Markdown.
+        for b in &mut bytes[range.clone()] { if *b != b'\n' && *b != b'\r' { *b = b' '; } }
+        bytes[range.start] = b'x';
+    }
+    (Cow::Owned(String::from_utf8(bytes).expect("masked complete UTF-8 ranges")), rejected)
+}
 
 pub fn extract_markdown(path: &Path, display_name: &str) -> Result<ExtractedDocument, DomainError> {
     let meta = fs::metadata(path)
@@ -26,7 +84,11 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
 
-    let parser = Parser::new_ext(raw, opts).into_offset_iter();
+    let (input, rejected) = bounded_table_input(raw);
+    let parser = Parser::new_ext(&input, opts).into_offset_iter();
+    let mut remaining = MAX_TABLE_CELLS;
+    let mut skipped_table = None;
+    let mut warnings = Vec::new();
     let mut blocks = Vec::new();
     let mut order = 0usize;
 
@@ -52,6 +114,38 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
     let mut code_buf = String::new();
 
     for (ev, range) in parser {
+        if skipped_table.is_some() {
+            if matches!(ev, Event::End(TagEnd::Table)) { skipped_table = None; }
+            continue;
+        }
+        let oversized = match &ev {
+            Event::Start(Tag::Paragraph) => rejected.get(&range.start).cloned(),
+            Event::Start(Tag::Table(cols)) => {
+                let rows = raw[range.clone()].lines().count().saturating_sub(1);
+                if let Some(cost) = table_cost(cols.len(), rows, remaining) {
+                    remaining -= cost;
+                    None
+                } else {
+                    skipped_table = Some(());
+                    Some(range.clone())
+                }
+            }
+            _ => None,
+        };
+        if let Some(source) = oversized {
+            let id = format!("md-b{}", order);
+            let reason = "markdown_table_limit";
+            warnings.push(format!("{id}: {reason}"));
+            blocks.push(ExtractedBlock {
+                id: id.clone(), order, kind: BlockKind::Unknown, level: None, ordered_list: false,
+                raw_text: raw[source.clone()].into(), normalized_text: String::new(), list_items: Vec::new(),
+                table_columns: Vec::new(), table_rows: Vec::new(), confidence: 0.0, ocr_derived: false,
+                locator: SourceLocator::TextBlock { block_id: id, start_byte: source.start, end_byte: source.end },
+                unresolved_reason: Some(reason.into()),
+            });
+            order += 1;
+            continue;
+        }
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
                 cur_kind = Some(BlockKind::Heading);
@@ -238,15 +332,14 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
             }
             Event::End(TagEnd::TableHead) => {
                 in_table_head = false;
-                table_cols = cur_row.clone();
-                cur_row.clear();
+                table_cols = std::mem::take(&mut cur_row);
             }
             Event::Start(Tag::TableRow) => {
                 cur_row.clear();
             }
             Event::End(TagEnd::TableRow) => {
                 if !cur_row.is_empty() {
-                    let mut r = cur_row.clone();
+                    let mut r = std::mem::take(&mut cur_row);
                     if !table_cols.is_empty() {
                         r.resize(table_cols.len(), String::new());
                     }
@@ -283,8 +376,8 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
                         raw_text: joined.clone(),
                         normalized_text: joined,
                         list_items: Vec::new(),
-                        table_columns: table_cols.clone(),
-                        table_rows: table_rows.clone(),
+                        table_columns: std::mem::take(&mut table_cols),
+                        table_rows: std::mem::take(&mut table_rows),
                         locator: SourceLocator::TextBlock {
                             block_id: id,
                             start_byte: cur_start,
@@ -331,6 +424,6 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
         display_name: display_name.to_string(),
         page_count: None,
         blocks,
-        warnings: Vec::new(),
+        warnings,
     })
 }

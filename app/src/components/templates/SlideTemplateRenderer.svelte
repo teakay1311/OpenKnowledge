@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import LearningCanvas from './LearningCanvas.svelte';
   import Icon from '../primitives/Icon.svelte';
   import type { SlidePayload } from '../../lib/types/domain';
@@ -45,7 +49,7 @@
       <p class="r-body st-muted">{@render mdText(payload.intro)}</p>
     {/if}
     <div class="st-warm-box">
-      <div class="st-box-label">MỤC TIÊU BÀI HỌC</div>
+      <div class="st-box-label">{t('MỤC TIÊU BÀI HỌC')}</div>
       <ul class="st-obj-list">
         {#each payload.objectives as obj, idx (idx)}
           <li class="st-obj-item">
@@ -65,7 +69,7 @@
     <p class="r-body">{@render mdText(payload.explanation)}</p>
     {#if payload.example}
       <div class="st-warm-box">
-        <div class="st-box-label">VÍ DỤ</div>
+        <div class="st-box-label">{t('VÍ DỤ')}</div>
         <p class="r-answer">{@render mdText(payload.example)}</p>
       </div>
     {/if}
@@ -88,7 +92,7 @@
     </ol>
     {#if payload.example}
       <div class="st-warm-box">
-        <div class="st-box-label">VÍ DỤ THỰC TẾ</div>
+        <div class="st-box-label">{t('VÍ DỤ THỰC TẾ')}</div>
         <p class="r-answer">{@render mdText(payload.example)}</p>
       </div>
     {/if}
@@ -103,11 +107,11 @@
     </div>
     {#if payload.criteria && payload.criteria.length > 0}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <div class="st-table-wrap" role="region" aria-label="Bảng so sánh" tabindex="0">
+      <div class="st-table-wrap" role="region" aria-label={t("Bảng so sánh")} tabindex="0">
         <table class="st-table">
           <thead>
             <tr>
-              <th>Tiêu chí</th>
+              <th>{t('Tiêu chí')}</th>
               {#each payload.labels as label, idx (idx)}
                 <th>{label}</th>
               {/each}
@@ -178,16 +182,16 @@
     {/if}
   {:else if payload.templateId === 'S-T07'}
     <div class="st-example-block">
-      <div class="st-box-label">TÌNH HUỐNG</div>
+      <div class="st-box-label">{t('TÌNH HUỐNG')}</div>
       <p class="r-body">{@render mdText(payload.situation)}</p>
     </div>
     <div class="st-warm-box">
-      <div class="st-box-label">CÁCH ÁP DỤNG</div>
+      <div class="st-box-label">{t('CÁCH ÁP DỤNG')}</div>
       <p class="r-body">{@render mdText(payload.application)}</p>
     </div>
     {#if payload.result}
       <div class="st-result-box">
-        <div class="st-box-label st-box-label--success">KẾT QUẢ</div>
+        <div class="st-box-label st-box-label--success">{t('KẾT QUẢ')}</div>
         <p class="r-answer">{@render mdText(payload.result)}</p>
       </div>
     {/if}
@@ -215,11 +219,11 @@
   {#if payload.source}
     <div class="st-source-foot">
       <span class="r-source">
-        Nguồn minh họa: {payload.source.filename} · {payload.source.locationLabel}
+        {t('Nguồn minh họa:')} {payload.source.filename} · {payload.source.locationLabel}
       </span>
       {#if onOpenSource}
         <button type="button" class="st-source-link" data-action-id="SLD-11" onclick={onOpenSource}>
-          Xem nguồn
+          {t('Xem nguồn')}
         </button>
       {/if}
     </div>

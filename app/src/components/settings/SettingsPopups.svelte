@@ -2,7 +2,7 @@
   import ModalDialog from '../primitives/ModalDialog.svelte';
   import ConfirmDialog from '../primitives/ConfirmDialog.svelte';
   import Button from '../primitives/Button.svelte';
-  import { formatCapturedShortcut, getShortcutLabel, RESERVED_SHORTCUTS, SHORTCUT_CATALOG } from '../../lib/stores/shortcuts.svelte';
+  import { formatCapturedShortcut, normalizeShortcutArrows, getShortcutLabel, RESERVED_SHORTCUTS, SHORTCUT_CATALOG } from '../../lib/stores/shortcuts.svelte';
   import { settingsStore } from '../../lib/stores/settings.svelte';
 
   export type SettingsPopupSpec =
@@ -56,6 +56,10 @@
   let captureEl = $state<HTMLDivElement | null>(null);
 
   function computeShortcutConflict(keys: string): string {
+    const key = keys.split(' ').at(-1) ?? '';
+    const validKey = (/^.$/u.test(key) && !/\p{Cc}/u.test(key)) ||
+      /^(F[1-9]|F1[0-2]|Tab|Space|Esc|Enter|Return|Backspace|Delete)$/.test(key);
+    if (!validKey) return isEn ? 'Choose a supported shortcut key.' : 'Hãy chọn phím tắt được hỗ trợ.';
     if (RESERVED_SHORTCUTS.has(keys)) {
       return isEn
         ? 'This shortcut is reserved by the system.'
@@ -65,7 +69,7 @@
     const conflict = SHORTCUT_CATALOG.find((entry) => {
       if (shortcutActionId && entry.id === shortcutActionId) return false;
       const bound = overrides[entry.id] ?? entry.defaultKeys;
-      return bound === keys;
+      return normalizeShortcutArrows(bound) === keys;
     });
     if (!conflict) return '';
     const conflictName = getShortcutLabel(conflict, isEn ? 'en' : 'vi');

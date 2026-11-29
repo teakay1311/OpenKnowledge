@@ -15,12 +15,50 @@ function paragraph(markdown: string): string {
 
 export type SlidePayloadRecord = Record<string, unknown>;
 
+// S-T06 uses escaped cells so headers and empty positions survive the text editor.
+function tableCellText(value: unknown): string {
+  return String(value ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+}
+function parseTableRow(line: string): string[] {
+  const rawCells: string[] = [];
+  const row = line.trim();
+  const opened = row.startsWith('|');
+  let start = opened ? 1 : 0;
+  for (let index = start; index < row.length; index++) {
+    if (row[index] === '\\' && index + 1 < row.length) {
+      index++;
+    } else if (row[index] === '|') {
+      rawCells.push(row.slice(start, index));
+      start = index + 1;
+    }
+  }
+  const framed = opened && start === row.length;
+  if (start < row.length || rawCells.length === 0) rawCells.push(row.slice(start));
+  return rawCells.map(raw => {
+    // The table serializer inserts one space on either side of each framed cell.
+    const cell = framed ? raw.replace(/^ /, '').replace(/ $/, '') : raw.trim();
+    return cell.replace(/\\([|\\nr])/g, (_, escaped: string) => {
+      if (escaped === 'n') return '\n';
+      if (escaped === 'r') return '\r';
+      return escaped;
+    });
+  });
+}
+
 export function buildSlidePayload(
   templateId: string,
   title: string,
   markdown: string,
   keywordsNote?: string,
+  original?: SlidePayloadRecord | null,
 ): SlidePayloadRecord {
+  if (templateId === 'S-T06' && original && slideMarkdownOf(original) === markdown) {
+    const kept: SlidePayloadRecord = {...original, title: title.trim() || original.title};
+    if (keywordsNote !== undefined) {
+      if (keywordsNote.trim()) kept.caption = keywordsNote.trim(); else delete kept.caption;
+    }
+    return kept;
+  }
   const lines = bodyLines(markdown);
   const safeTitle = title.trim() || 'Nội dung bài học';
   const content = lines.length > 0 ? lines : [safeTitle];
@@ -96,20 +134,17 @@ export function buildSlidePayload(
       };
     }
     case 'S-T06': {
-      const parsedRows = content.map((text) => {
-        const cells = text.split('|').map((c) => c.trim());
-        return cells.length >= 2 ? cells : [text, ''];
-      });
-      const colCount = Math.max(2, ...parsedRows.map((r) => r.length));
-      const columns = Array.from({ length: colCount }, (_, i) => (i === 0 ? 'Nội dung' : i === 1 ? 'Ghi chú' : `Cột ${i + 1}`));
-      const rows = parsedRows.map((r) => Array.from({ length: colCount }, (_, i) => r[i] ?? ''));
-      return {
-        template_id: 'S-T06',
-        title: safeTitle,
-        columns,
-        rows,
-        ...(noteTrimmed ? { caption: noteTrimmed } : {}),
-      };
+      const tableLines = markdown.split('\n').map((line) => line.trim()).filter(Boolean);
+      const hasHeader = tableLines.length > 1 && /^\|?[\s:|-]+\|?$/.test(tableLines[1]) && tableLines[1].includes('-');
+      const parsed = (hasHeader ? tableLines.filter((_, i) => i !== 1) : content).map(parseTableRow);
+      const headers = hasHeader ? parsed.shift()! : null;
+      const colCount = headers?.length ?? Math.max(2, ...parsed.map((r) => r.length));
+      if (!colCount || (headers && parsed.some((row) => row.length !== colCount))) {
+        throw new ContentValidationError('Bảng phải có số ô bằng số cột.');
+      }
+      const columns = headers ?? Array.from({ length: colCount }, (_, i) => i === 0 ? 'Nội dung' : i === 1 ? 'Ghi chú' : `Cột ${i + 1}`);
+      const rows = parsed.map((row) => Array.from({ length: colCount }, (_, i) => row[i] ?? ''));
+      return { template_id: 'S-T06', title: safeTitle, columns, rows, ...(noteTrimmed ? { caption: noteTrimmed } : {}) };
     }
     case 'S-T07':
       return {
@@ -119,13 +154,23 @@ export function buildSlidePayload(
         application: content[1] ?? content[0],
         result: noteTrimmed ?? content[2] ?? null,
       };
-    case 'S-T08':
+    case 'S-T08': {
+      const points = Array.isArray(original?.key_points) ? original.key_points as Array<Record<string, unknown>> : [];
+      const used = new Set<number>();
+      const keyPoints = content.map((text, index) => {
+        const existing = points.findIndex((point, i) => !used.has(i) && point.text === text);
+        if (existing >= 0) { used.add(existing); return {...points[existing]}; }
+        const ids = new Set(points.map((point) => point.id));
+        let id = `kp-${index + 1}`; while (ids.has(id)) id += '-new';
+        return {id, text};
+      });
       return {
         template_id: 'S-T08',
         title: safeTitle,
-        key_points: content.map((text, index) => ({ id: `kp-${index + 1}`, text })),
+        key_points: keyPoints,
         application_note: noteTrimmed ?? paragraph(markdown),
       };
+    }
     default:
       return {
         template_id: 'S-T03',
@@ -397,12 +442,29 @@ export function parseGameCompletionInput(raw: string): { sentence: string; words
   return null;
 }
 
+export const GAME_PAIR_INPUT_ERROR = 'Mỗi dòng cần đúng hai phần không rỗng, ngăn cách bằng |; cần ít nhất hai dòng.';
+
+export function parseGamePairRows(raw: string): { left: string; right: string }[] | null {
+  const rows = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (rows.length < 2) return null;
+  const pairs: { left: string; right: string }[] = [];
+  for (const row of rows) {
+    const parts = row.split('|').map(part => part.trim());
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    pairs.push({ left: parts[0], right: parts[1] });
+  }
+  return pairs;
+}
+
 export function buildGamePayload(templateId: string, rawInput: string): SlidePayloadRecord {
-  const pairs = rawInput
-    .split('\n')
-    .map((line) => line.split('|').map((part) => part.trim()).filter((part) => part.length > 0))
-    .filter((parts) => parts.length >= 2)
-    .map((parts) => ({ left: parts[0], right: parts[1] }));
+  const pairs = templateId === 'G-T01' || templateId === 'G-T02'
+    ? parseGamePairRows(rawInput)
+    : rawInput
+        .split('\n')
+        .map((line) => line.split('|').map((part) => part.trim()).filter(Boolean))
+        .filter((parts) => parts.length >= 2)
+        .map((parts) => ({ left: parts[0], right: parts[1] }));
+  if (!pairs) throw new ContentValidationError(GAME_PAIR_INPUT_ERROR);
   const fallback = [
     { left: 'Prompt', right: 'Chỉ dẫn cho AI' },
     { left: 'Context', right: 'Thông tin ngữ cảnh' },
@@ -459,6 +521,12 @@ export function buildGamePayload(templateId: string, rawInput: string): SlidePay
 export function slideMarkdownOf(payload: SlidePayload | SlidePayloadRecord | null | undefined): string {
   if (!payload) return '';
   const p = payload as SlidePayloadRecord;
+  if (Array.isArray(p.columns) && Array.isArray(p.rows)) {
+    const columns = Array.isArray(p.columns) ? p.columns : [];
+    const rows = Array.isArray(p.rows) ? p.rows : [];
+    return [columns, columns.map(() => '---'), ...rows]
+      .map((row) => `| ${(Array.isArray(row) ? row : []).map(tableCellText).join(' | ')} |`).join('\n');
+  }
   const collect = (value: unknown): string | null => {
     if (typeof value === 'string' && value.trim()) return value;
     if (Array.isArray(value)) {

@@ -111,6 +111,11 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+export function normalizeShortcutArrows(keys: string): string {
+  const arrows: Record<string, string> = { arrowleft: '←', arrowright: '→', arrowup: '↑', arrowdown: '↓' };
+  return keys.replace(/\bArrow(?:Left|Right|Up|Down)\b/gi, key => arrows[key.toLowerCase()]);
+}
+
 export function formatCapturedShortcut(e: KeyboardEvent): string | null {
   if (e.isComposing) return null;
   if (['Meta', 'Control', 'Alt', 'Shift'].includes(e.key)) return null;
@@ -123,14 +128,10 @@ export function formatCapturedShortcut(e: KeyboardEvent): string | null {
   let key = e.key;
   if (key === ' ') key = 'Space';
   else if (key === '-') key = '−';
-  else if (key === 'ArrowLeft') key = '←';
-  else if (key === 'ArrowRight') key = '→';
-  else if (key === 'ArrowUp') key = '↑';
-  else if (key === 'ArrowDown') key = '↓';
   else if (key === 'Escape') key = 'Esc';
   else if (key.length === 1) key = key.toUpperCase();
 
-  parts.push(key);
+  parts.push(normalizeShortcutArrows(key));
   return parts.join(' ');
 }
 
@@ -141,7 +142,7 @@ export function matchesShortcut(
 ): boolean {
   const entry = SHORTCUT_CATALOG.find((s) => s.id === id);
   if (!entry) return false;
-  const bound = overrides[id] ?? entry.defaultKeys;
+  const bound = normalizeShortcutArrows(overrides[id] ?? entry.defaultKeys);
   const captured = formatCapturedShortcut(e);
   if (!captured) return false;
   if (captured === bound) return true;

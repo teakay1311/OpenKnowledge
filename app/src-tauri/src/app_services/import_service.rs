@@ -77,6 +77,7 @@ pub struct ImportService {
     /// Ephemeral RAM-only PDF passwords keyed by job_id; cleared immediately after 1 attempt (Spec B §7.1)
     ephemeral_passwords: Mutex<HashMap<Id, String>>,
     worker_lock: Mutex<()>,
+    active_job: Mutex<Option<(Id, Id)>>,
 }
 
 impl ImportService {
@@ -94,6 +95,7 @@ impl ImportService {
             active_cancel_flags: Mutex::new(HashMap::new()),
             ephemeral_passwords: Mutex::new(HashMap::new()),
             worker_lock: Mutex::new(()),
+            active_job: Mutex::new(None),
         }
     }
 
@@ -458,6 +460,9 @@ impl ImportService {
             .lock()
             .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "import worker lock poisoned", true))?;
         let started_gen = self.boot.db.with_read(None, |_, _| Ok(())).map(|(m, _)| m.generation_id).ok();
+        *self.active_job.lock().map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "active job lock poisoned", true))? =
+            started_gen.as_ref().map(|generation| (job_id.to_string(), generation.clone()));
+        let result = (|| {
         match self.process_job_inner(job_id, started_gen.as_deref()) {
             Ok(res) => Ok(res),
             Err(err) => {
@@ -488,6 +493,16 @@ impl ImportService {
                 Err(err)
             }
         }
+
+        })();
+        if let Ok(mut active) = self.active_job.lock() { *active = None; }
+        if self.boot.db.with_read(started_gen.as_deref(), |conn, _| {
+            Ok(matches!(read_task_job_view(conn, job_id)?.state.as_str(), "completed" | "partial" | "cancelled" | "skipped"))
+        }).is_ok_and(|(_, terminal)| terminal) {
+            self.cleanup_job_checkpoints_with_gen(job_id, started_gen.as_deref());
+            let _ = self.boot.db.gc_pending_source_blobs(&self.boot.blobs);
+        }
+        result
     }
 
     fn process_job_inner(
@@ -602,14 +617,17 @@ impl ImportService {
             }
         }
 
-        let blob_path = {
-            let blobs = self
-                .boot
-                .blobs
-                .read()
-                .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
-            blobs.resolve_blob_path(&blob_sha)?
-        };
+        let (_, pinned) = self.boot.db.with_read(gen_ref, |conn, _| {
+            if matches!(read_task_job_view(conn, job_id)?.state.as_str(), "cancelled" | "skipped") {
+                return Err(DomainError::new("JOB_CANCELLED", "Import was cancelled.", false));
+            }
+            self.boot.blobs.read()
+                .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?
+                .pin_source(&blob_sha)?
+                .ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "Source blob missing on disk."))
+        })?;
+        let blob_path = pinned.path().to_path_buf();
+        #[cfg(test)] tests::import_read_checkpoint();
 
         // Transition to extracting (propagates JOB_CANCELLED)
         self.transition_job_state_with_gen(job_id, gen_ref, "extracting", "extracting", None, None)?;
@@ -1286,7 +1304,11 @@ impl ImportService {
     }
 
     pub fn get_task_snapshot(&self, generation: Option<&str>) -> Result<Vec<TaskJobView>, DomainError> {
-        let (_, list) = self.boot.db.with_read(generation, |conn, _| {
+        Ok(self.get_task_snapshot_versioned(generation)?.1)
+    }
+
+    pub fn get_task_snapshot_versioned(&self, generation: Option<&str>) -> Result<(crate::infra::db::DbMeta,Vec<TaskJobView>),DomainError> {
+        self.boot.db.with_read(generation, |conn, _| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id FROM import_jobs WHERE hidden_receipt = 0 ORDER BY created_at DESC LIMIT 50",
@@ -1302,8 +1324,7 @@ impl ImportService {
                 out.push(read_task_job_view(conn, &id)?);
             }
             Ok(out)
-        })?;
-        Ok(list)
+        })
     }
 
     pub fn hide_terminal_receipt(&self, job_id: &str) -> Result<(), DomainError> {
@@ -1380,6 +1401,7 @@ impl ImportService {
             row.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "no active source document to reprocess"))
         })?;
 
+        #[cfg(test)] antigravity_reprocess::after_metadata();
         let (sv_id, sha_opt, filename, fmt_str) = src_info;
         let sha = sha_opt.ok_or_else(|| DomainError::not_found("SOURCE_NOT_FOUND", "source file missing"))?;
         let pinned = self
@@ -1699,6 +1721,7 @@ impl ImportService {
         );
         match write_res {
             Ok((meta, (view, should_run), events)) => {
+                let should_run = should_run && pinned_sha.is_some(); // Only a newly committed retry pins the source.
                 if should_run {cancelled.remove(&format!("{}:{job_id}",meta.generation_id));}
                 Ok((view, events, should_run))
             },
@@ -1768,6 +1791,8 @@ impl ImportService {
     }
 
     fn cleanup_job_checkpoints_with_gen(&self, job_id: &str, expected_gen: Option<&str>) {
+        if self.active_job.lock().map(|active| active.as_ref().is_some_and(|(id, generation)|
+            id == job_id && expected_gen.is_none_or(|expected| expected == generation))).unwrap_or(true) { return; }
         if self.boot.db.with_write(
             "",
             expected_gen,
@@ -2561,6 +2586,27 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     thread_local! {static REPROCESS_COMMIT_HOOK:std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {std::cell::RefCell::new(None)};}
+    thread_local! {static IMPORT_READ_HOOK:std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {std::cell::RefCell::new(None)};}
+    pub(super) fn import_read_checkpoint() { let hook=IMPORT_READ_HOOK.with(|h|h.borrow_mut().take()); if let Some(hook)=hook { hook(); } }
+    #[test]
+    fn postrelease_cancel_does_not_unlink_a_worker_source() {
+        let d=tempdir().unwrap();
+        let boot=Arc::new(AppBootstrap::start(&d.path().join("data"),&d.path().join("cache")).unwrap());
+        let svc=Arc::new(ImportService::new(boot.clone()));
+        let path=d.path().join("doc.md"); fs::write(&path,"# Chapter\n## Lesson\nOriginal source.\n").unwrap();
+        let handles=svc.register_native_paths(&[path]);
+        let(batch,_)=svc.start_import("pin-import",None,&StartImportPayload{handle_ids:vec![handles[0].handle_id.clone()],target_mode:"separate".into(),target_folder_id:None,target_topic_id:None,group_title:None}).unwrap();
+        let job=batch.job_ids[0].clone();
+        let sha:String=boot.db.lock_writer().unwrap().query_row("SELECT staged_blob_sha256 FROM import_jobs WHERE id=?1",[&job],|r|r.get(0)).unwrap();
+        let blob=boot.db.active_root_dir().unwrap().join("sources").join(&sha);
+        let hook_svc=svc.clone(); let hook_job=job.clone(); let hook_blob=blob.clone();
+        IMPORT_READ_HOOK.with(|h|*h.borrow_mut()=Some(Box::new(move|| {
+            hook_svc.cancel_job(&hook_job).unwrap();
+            assert!(hook_blob.exists(),"cancel unlinked a source still in use by the worker");
+        })));
+        let(view,_)=svc.process_job(&job).unwrap();assert_eq!(view.state,"cancelled");assert!(view.published_topic_ids.is_empty());
+        assert!(!blob.exists(),"worker exit must finish deferred GC");
+    }
     pub(super) fn reprocess_commit_checkpoint(){let hook=REPROCESS_COMMIT_HOOK.with(|h|h.borrow_mut().take());if let Some(hook)=hook{hook();}}
     #[test]
     fn wave6_topic_deleted_after_extraction_cannot_publish_proposals() {
@@ -2984,3 +3030,7 @@ mod tests {
         assert!(props.len() >= 2, "expected proposals for both lessons");
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/antigravity_reprocess.rs"]
+mod antigravity_reprocess;

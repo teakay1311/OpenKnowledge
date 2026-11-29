@@ -481,3 +481,6 @@ CREATE INDEX IF NOT EXISTS idx_practice_attempts_entity_committed ON practice_at
 CREATE INDEX IF NOT EXISTS idx_session_items_entity ON session_items(entity_id);
 CREATE INDEX IF NOT EXISTS idx_document_versions_blob ON document_versions(blob_sha256);
 CREATE INDEX IF NOT EXISTS idx_review_events_session_committed ON review_events(session_id, committed_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_topic_documents_source ON topic_documents(source_version_id, detached_at);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_staged_blob ON import_jobs(staged_blob_sha256);

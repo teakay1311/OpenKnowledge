@@ -25,12 +25,14 @@
     scenario?: AiPanelScenario;
     compact?: boolean;
     models?: readonly ModelRowSnapshot[];
+    catalogState?: 'loading' | 'error' | 'ready';
+    catalogError?: string | null;
     aiEnabled?: boolean;
     activeDownload?: ModelDownloadProgress | null;
     freeDiskLabel?: string;
     onStartDownload?: (modelId: 'qwen3-0.6b' | 'qwen3-1.7b') => void;
     onPauseDownload?: () => void;
-    onToggleAi?: (enabled: boolean) => void;
+    onToggleAi?: (enabled: boolean) => boolean | void | Promise<boolean | void>;
     onSelectModel?: (modelId: 'qwen3-0.6b' | 'qwen3-1.7b') => void;
     onCancelDownload?: (modelId?: 'qwen3-0.6b' | 'qwen3-1.7b', modelName?: string) => void;
     onDisableWhileWorking?: () => void;
@@ -44,6 +46,8 @@
     scenario = 'default',
     compact = false,
     models = [],
+    catalogState,
+    catalogError,
     aiEnabled: aiEnabledProp,
     activeDownload = null,
     freeDiskLabel,
@@ -66,6 +70,7 @@
   let confirmModelId = $state<'qwen3-0.6b' | 'qwen3-1.7b' | null>(null);
   let expandedModelId = $state<string | null>(null);
   let testingModelId = $state<string | null>(null);
+  let savingAi = $state(false);
 
   async function runTestModel(mid: 'qwen3-0.6b' | 'qwen3-1.7b') {
     if (!onTestModel || testingModelId) return;
@@ -91,15 +96,17 @@
 
   const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
 
+  const catalogUnavailable = $derived(catalogState !== undefined && (catalogState !== 'ready' || models.length === 0));
   const activeModelLabel = $derived.by(() => {
     const selected = models.find((m) => m.is_selected && m.installation_state === 'present');
     if (selected) return selected.name;
+    if (catalogUnavailable) return '—';
     if (
-      localScenario === 'ready' ||
+      catalogState === undefined && (localScenario === 'ready' ||
       localScenario === 'working' ||
       localScenario === 'detail' ||
       localScenario === 'both' ||
-      localScenario === 'installed-off'
+      localScenario === 'installed-off')
     ) {
       return 'Qwen3 0.6B';
     }
@@ -113,7 +120,7 @@
   );
   const downloadBytesLabel = $derived(
     activeDownload && activeDownload.expectedBytes > 0
-      ? `${formatBytesLabel(activeDownload.downloadedBytes)} / ${formatBytesLabel(activeDownload.expectedBytes)}`
+      ? `${formatBytesLabel(activeDownload.downloadedBytes, settingsStore.values['appearance.locale'])} / ${formatBytesLabel(activeDownload.expectedBytes, settingsStore.values['appearance.locale'])}`
       : '0,62 / 1,28 GB',
   );
 
@@ -136,7 +143,8 @@
     );
   }
 
-  function handleToggleAi(next: boolean) {
+  async function handleToggleAi(next: boolean) {
+    if (savingAi) return;
     const anyWorking =
       models.some((m) => isModelRuntimeBusy(m.runtime_state)) ||
       localScenario === 'working';
@@ -144,10 +152,17 @@
       onDisableWhileWorking?.();
       return;
     }
-    aiEnabled = next;
-    onToggleAi?.(next);
-    if (models.length === 0 && model06Installed) {
-      localScenario = next ? 'ready' : 'installed-off';
+    savingAi = true;
+    try {
+      if (await onToggleAi?.(next) === false) return;
+      aiEnabled = aiEnabledProp ?? next;
+      if (models.length === 0 && model06Installed) {
+        localScenario = aiEnabled ? 'ready' : 'installed-off';
+      }
+    } catch {
+      // Keep the persisted value; the settings owner reports the save failure.
+    } finally {
+      savingAi = false;
     }
   }
 
@@ -177,6 +192,7 @@
         <Toggle
           ariaLabel={isEn ? 'Auto-analyze with AI' : 'Tự động phân tích bằng AI'}
           checked={aiEnabled}
+          disabled={savingAi}
           onchange={handleToggleAi}
         />
       </div>
@@ -190,15 +206,20 @@
   <section class="ai-group">
     <h2 class="ai-group__title">{isEn ? 'Model management' : 'Quản lý model'}</h2>
     <div class="k-card ai-card">
-      {#if models.length > 0}
+      {#if catalogUnavailable}
+        <p class="model-block t-body-sm t-text-muted" role="status">
+          {catalogState === 'loading' ? (isEn ? 'Loading models…' : 'Đang tải danh mục model…')
+            : catalogState === 'error' ? catalogError || (isEn ? 'Unable to load models.' : 'Không thể tải danh mục model.')
+            : (isEn ? 'No models available.' : 'Không có model khả dụng.')}
+        </p>
+      {:else if models.length > 0}
         {#each models as m, idx (m.id)}
           {@const mid = asKnownModelId(m.id)}
           {@const isActiveDl = activeDownload?.modelId === m.id}
-          {@const isDownloading = isActiveDl && activeDownload?.phase === 'downloading'}
-          {@const isVerifying =
-            (isActiveDl && activeDownload?.phase === 'verifying') || m.transfer_state === 'verifying'}
-          {@const isPaused =
-            (isActiveDl && activeDownload?.phase === 'paused') || m.transfer_state === 'paused'}
+          {@const transferState = isActiveDl ? activeDownload?.phase : m.transfer_state}
+          {@const isDownloading = transferState === 'downloading'}
+          {@const isVerifying = transferState === 'verifying'}
+          {@const isPaused = transferState === 'paused'}
           {@const isIncompatible = m.compatibility_state === 'incompatible'}
           {@const isError = !isIncompatible && (m.transfer_state === 'network_error' || m.transfer_state === 'failed')}
           {@const isInstalled = m.installation_state === 'present'}
@@ -213,8 +234,8 @@
                 : 0}
           {@const mBytes =
             isActiveDl && activeDownload && activeDownload.expectedBytes > 0
-              ? `${formatBytesLabel(activeDownload.downloadedBytes)} / ${formatBytesLabel(activeDownload.expectedBytes)}`
-              : `${formatBytesLabel(m.durable_bytes)} / ${formatBytesLabel(m.expected_bytes)}`}
+              ? `${formatBytesLabel(activeDownload.downloadedBytes, settingsStore.values['appearance.locale'])} / ${formatBytesLabel(activeDownload.expectedBytes, settingsStore.values['appearance.locale'])}`
+              : `${formatBytesLabel(m.durable_bytes, settingsStore.values['appearance.locale'])} / ${formatBytesLabel(m.expected_bytes, settingsStore.values['appearance.locale'])}`}
           <div class="model-block" class:model-block--bordered={idx > 0}>
             <div class="model-row">
               <div class="model-info">

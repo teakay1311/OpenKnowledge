@@ -536,13 +536,14 @@ fn audit_remediation_redaction_credit_gt04_detach_and_maintenance() {
         )
         .unwrap();
     let g4_item = g4_sess.items.iter().find(|i| i.entity_id == gt04_ent.id).unwrap();
+    let bank=&g4_item.public_payload["word_bank"];
     let (after_wrong_g4, _) = learning
         .submit_game_action_checked(
             "g4-wrong",
             None,
             &g4_sess.id,
             &g4_item.id,
-            &serde_json::json!({ "assignments": { "b1": "WRONG", "b2": "WRONG" } }),
+            &serde_json::json!({ "assignments": { "b1": bank[0]["id"], "b2": bank[0]["id"] } }),
             g4_sess.lease_id.as_deref(),
             Some(g4_sess.session_version),
         )
@@ -562,7 +563,7 @@ fn audit_remediation_redaction_credit_gt04_detach_and_maintenance() {
             None,
             &g4_sess.id,
             &g4_item.id,
-            &serde_json::json!({ "assignments": { "b1": "tok-b2", "b2": "tok-b1" } }),
+            &serde_json::json!({ "assignments": { "b1": bank[1]["id"], "b2": bank[0]["id"] } }),
             after_wrong_g4.lease_id.as_deref(),
             Some(after_wrong_g4.session_version),
         )
@@ -640,11 +641,10 @@ fn audit_remediation_redaction_credit_gt04_detach_and_maintenance() {
                 if item.phase == "resolved" { continue; }
                 let action = if gt == "G-T03" {
                     let ent = unlocked_detail.entities.iter().find(|e| e.id == item.entity_id).unwrap();
-                    let cid = ent.payload["correct_id"].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-                        let qref = ent.payload["question_ref"].as_str().unwrap();
-                        unlocked_detail.entities.iter().find(|e| e.id == qref).unwrap().payload["correct_id"].as_str().unwrap().to_string()
-                    });
-                    serde_json::json!({ "option_id": cid })
+                    let q = ent.payload["question_ref"].as_str().and_then(|id|unlocked_detail.entities.iter().find(|e|e.id==id)).unwrap_or(ent);
+                    let text = &q.payload["options"].as_array().unwrap().iter().find(|v|v["id"]==q.payload["correct_id"]).unwrap()["text"];
+                    let chosen = item.public_payload["options"].as_array().unwrap().iter().find(|v|&v["text"]==text).unwrap();
+                    serde_json::json!({ "option_id": chosen["id"] })
                 } else {
                     serde_json::json!({ "reveal_answer": true })
                 };

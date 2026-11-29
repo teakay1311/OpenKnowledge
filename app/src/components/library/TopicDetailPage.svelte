@@ -13,6 +13,8 @@
 
   interface Props {
     topic: TopicItem;
+    selectedEntityId?: string | null;
+    selectedEntityLabel?: string;
     activeSubTab?: LibrarySubTab;
     advancedMode?: boolean;
     onBack: () => void;
@@ -33,6 +35,7 @@
 
   let {
     topic,
+    selectedEntityId = null, selectedEntityLabel = '',
     activeSubTab = 'content',
     advancedMode = false,
     onBack,
@@ -53,6 +56,7 @@
 
   let expandedChapters = $state<Record<string, boolean>>({});
   let lastTopicId = '';
+  let autoExpanded = false;
   let topicMenuOpen = $state(false);
   let openSourceMenuId = $state<string | null>(null);
 
@@ -61,7 +65,12 @@
     const firstChId = topic.chapters[0]?.id;
     if (tid !== lastTopicId) {
       lastTopicId = tid;
-      expandedChapters = firstChId ? { [firstChId]: true } : {};
+      expandedChapters = {};
+      autoExpanded = false;
+    }
+    if (!autoExpanded && firstChId) {
+      expandedChapters = { [firstChId]: true };
+      autoExpanded = true;
     }
   });
 
@@ -339,6 +348,8 @@
     <TopicContentTabs
       tab={activeSubTab}
       {topic}
+      {selectedEntityId}
+      {selectedEntityLabel}
       advanced={advancedMode}
       {onStartStudy}
       {onStartPractice}

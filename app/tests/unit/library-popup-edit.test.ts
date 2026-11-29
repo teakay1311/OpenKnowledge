@@ -234,3 +234,30 @@ it('renders explanation field in POP-14 and blocks empty required submits in POP
   await fireEvent.input(screen.getByLabelText('Mặt trước (Câu hỏi)'), { target: { value: '   ' } });
   expect(apply).toBeDisabled();
 });
+
+describe('REG-P10 matching and ordering use the same row validation as the saved payload', () => {
+  for (const spec of ['POP-16', 'POP-16-order'] as const) {
+    it(`blocks malformed rows and accepts corrected rows in ${spec}`, async () => {
+      const onConfirm = vi.fn();
+      render(LibraryPopups, { spec, folders: [], onConfirm, onClose: vi.fn() });
+      const input = screen.getByRole('textbox');
+      const save = screen.getByRole('button', { name: /^Lưu$/ });
+      for (const raw of ['A | X | thừa\nB | Y', 'A X\nB | Y', 'A |\nB | Y', 'A | X']) {
+        await fireEvent.input(input, { target: { value: raw } });
+        expect((save as HTMLButtonElement).disabled).toBe(true);
+        expect(screen.getByRole('status').textContent).toContain('hai');
+        if (!(save as HTMLButtonElement).disabled) await fireEvent.click(save);
+      }
+      expect(onConfirm).not.toHaveBeenCalled();
+      const raw = 'A | X\nB | Y';
+      await fireEvent.input(input, { target: { value: raw } });
+      expect((save as HTMLButtonElement).disabled).toBe(false);
+      await fireEvent.click(save);
+      expect(onConfirm).toHaveBeenCalledOnce();
+      expect(onConfirm).toHaveBeenCalledWith({
+        templateId: spec === 'POP-16-order' ? 'G-T02' : 'G-T01',
+        raw,
+      });
+    });
+  }
+});

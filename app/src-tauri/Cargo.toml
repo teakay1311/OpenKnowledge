@@ -1,6 +1,6 @@
 [package]
 name = "knowledge-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Knowledge — macOS offline-first personal learning application"
 authors = ["Nguyễn Thành Kiên (teakay1311)"]
 license = "MIT"

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { bootstrapApp, getDatabaseGenerationId, invokeIpc, setDatabaseGenerationId } from '../../src/lib/ipc/client';
+import { bootstrapApp, getDatabaseGenerationId, invokeIpc, setDatabaseGenerationId, onDatabaseGenerationChange } from '../../src/lib/ipc/client';
 import { DomainEventDispatcher } from '../../src/lib/ipc/events';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -24,15 +24,38 @@ function response(from: string, to: string) {
 describe('IPC generation transitions', () => {
   beforeEach(() => { setDatabaseGenerationId('A'); invoke.mockReset(); });
 
+  it('keeps a reconciliation created re-entrantly by a generation listener', async () => {
+    let finish!: (value: unknown) => void;
+    let started!: () => void;
+    const secondStarted = new Promise<void>(resolve => { started = resolve; });
+    invoke.mockResolvedValueOnce({ status: 'ok', database_generation_id: 'B', data: { database_generation_id: 'B', data_revision: 1, data_dir: '/qa' } })
+      .mockImplementationOnce(() => { started(); return new Promise(resolve => { finish = resolve; }); });
+    let second: ReturnType<typeof bootstrapApp> | undefined;
+    const off = onDatabaseGenerationChange(() => { second = bootstrapApp(); });
+    try {
+      await bootstrapApp(); await secondStarted;
+      expect(bootstrapApp()).toBe(second);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      finish({ status: 'ok', database_generation_id: 'B', data: { database_generation_id: 'B', data_revision: 1, data_dir: '/qa' } });
+      await second;
+    } finally { off(); }
+  });
+
   it.each([false, true])('notifies each window once with event-first=%s', async (eventFirst) => {
     const resetMain = vi.fn();
     const resetSettings = vi.fn();
     const main = new DomainEventDispatcher({ onGenerationReset: resetMain });
     const settings = new DomainEventDispatcher({ onGenerationReset: resetSettings });
     try {
+      let release!: (value: unknown) => void;
+      let entered!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      invoke.mockImplementationOnce(() => { entered(); return new Promise(resolve => { release = resolve; }); });
+      const pending = invokeIpc('restore_backup');
+      await started;
       if (eventFirst) settings.ingest(resetEvent('A', 'B'));
-      invoke.mockResolvedValueOnce(response('A', 'B'));
-      expect((await invokeIpc('restore_backup')).status).toBe('ok');
+      release(response('A', 'B'));
+      expect((await pending).status).toBe('ok');
       main.ingest(resetEvent('A', 'B'));
       settings.ingest(resetEvent('A', 'B', 'duplicate'));
       expect(getDatabaseGenerationId()).toBe('B');
@@ -58,6 +81,19 @@ describe('IPC generation transitions', () => {
       expect(await pending).toMatchObject({ status: 'error', error: { code: 'STALE_GENERATION' } });
       expect(getDatabaseGenerationId()).toBe('B');
     } finally { dispatcher.dispose(); }
+  });
+
+  it('releases newly registered handles when their response belongs to a retired generation', async () => {
+    let finish!: (value: unknown) => void;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    invoke.mockImplementationOnce(() => { started(); return new Promise(resolve => { finish = resolve; }); })
+      .mockResolvedValueOnce({ status: 'ok', database_generation_id: 'B', data: true });
+    const pending = invokeIpc('register_import_paths', { paths: ['/qa/doc.md'] });
+    await ready; setDatabaseGenerationId('B');
+    finish({ status: 'ok', database_generation_id: 'A', data: [{ handle_id: 'retired-handle' }] });
+    expect(await pending).toMatchObject({ status: 'error', error: { code: 'STALE_GENERATION' } });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('release_import_handles', expect.objectContaining({ handleIds: ['retired-handle'] })));
   });
 
   it('reconciles an out-of-order chain from the live bootstrap and ignores an obsolete reset', async () => {
@@ -94,6 +130,14 @@ it('refreshes issue state once for duplicate events and rejects retired-generati
 
 import { dataStore } from '../../src/lib/stores/data.svelte';
 import { ipcCommands } from '../../src/lib/ipc/commands';
+it('postrelease: delete impact failure is reported and retires the old confirmation',async()=>{
+ setDatabaseGenerationId('A');invoke.mockReset();dataStore.resetAfterGenerationChange();
+ invoke.mockResolvedValueOnce({status:'ok',database_generation_id:'A',data_revision:1,data:{generation_id:'A',topics:1}});
+ expect(await dataStore.refreshDeleteImpact()).toMatchObject({topics:1});
+ invoke.mockResolvedValueOnce({status:'error',database_generation_id:'A',error:{code:'READ_FAILED',message_key:'Cannot inspect data',retryable:true}});
+ await expect(dataStore.refreshDeleteImpact()).rejects.toMatchObject({code:'READ_FAILED'});
+ expect(dataStore.deleteImpact).toBeNull();
+});
 it('wave5: delete never replaces the confirmation generation with a newer generation',async()=>{
  setDatabaseGenerationId('B');invoke.mockReset();invoke.mockResolvedValueOnce({status:'error',database_generation_id:'B',error:{code:'STALE_GENERATION',message_key:'Old confirmation',retryable:true}});
  await expect(ipcCommands.deleteAllKnowledge('XÓA','A')).rejects.toMatchObject({code:'STALE_GENERATION'});
@@ -164,4 +208,16 @@ it('rv7: strict recovery preserves its request while legacy start payload omits 
  const strict={...legacy,resumeOnly:true};const context={requestId:'rv7-refresh',generation:'A'};
  await ipcCommands.startOrResumeSession(strict,context);await ipcCommands.startOrResumeSession(strict,context);
  expect(invoke.mock.calls[1][1]).toMatchObject({resumeOnly:true,requestId:'rv7-refresh',generation:'A',resumeSessionId:'session'});expect(invoke.mock.calls[2][1]).toEqual(invoke.mock.calls[1][1]);
+});
+
+it('REG-B15 transition receipt cannot claim an unrelated generation change',async()=>{
+ setDatabaseGenerationId('A');invoke.mockReset();
+ invoke.mockResolvedValueOnce({status:'ok',database_generation_id:'B',previous_generation:'foreign',data_revision:1,data:'B'});
+ const result=await invokeIpc('delete_all_knowledge');
+ expect(result.status).toBe('error');expect(getDatabaseGenerationId()).toBe('A');
+});
+it('REG-B15 rejects a foreign receipt even when its destination is already current',async()=>{
+ setDatabaseGenerationId('A');invoke.mockReset();let release!:(v:unknown)=>void;let started!:()=>void;const entered=new Promise<void>(r=>{started=r;});
+ invoke.mockImplementationOnce(()=>{started();return new Promise(r=>{release=r;});});const task=invokeIpc('delete_all_knowledge');await entered;setDatabaseGenerationId('B');release({status:'ok',database_generation_id:'B',previous_generation:'foreign',data_revision:1,data:'B'});
+ expect((await task).status).toBe('error');expect(getDatabaseGenerationId()).toBe('B');
 });

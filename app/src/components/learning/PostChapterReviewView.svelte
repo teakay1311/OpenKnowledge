@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import Button from '../primitives/Button.svelte';
   import Icon from '../primitives/Icon.svelte';
 
@@ -37,8 +41,8 @@
       <Icon name="check" size={18} />
     </div>
     <div>
-      <h1 class="t-page-title">Đã học xong nội dung chương {chapterOrder}</h1>
-      <p class="t-body-sm t-text-muted">Các hình thức ôn luyện đã được mở khóa.</p>
+      <h1 class="t-page-title">{t("Đã học xong nội dung chương")} {chapterOrder}</h1>
+      <p class="t-body-sm t-text-muted">{t("Các hình thức ôn luyện đã được mở khóa.")}</p>
     </div>
   </header>
 
@@ -46,35 +50,35 @@
     <div class="post-ch__row">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Flashcard</div>
-        <div class="t-caption t-text-muted">{flashcardCount} thẻ ghi nhớ · {flashcardAction === 'resume' ? 'Đang ôn' : flashcardAction === 'extra' ? 'Đã có lịch' : flashcardAction === 'unavailable' ? 'Chưa khả dụng' : 'Chưa luyện'}</div>
+        <div class="t-caption t-text-muted">{flashcardCount} {t("thẻ ghi nhớ ·")} {flashcardAction === 'resume' ? t('Đang ôn') : flashcardAction === 'extra' ? t('Đã có lịch') : flashcardAction === 'unavailable' ? t('Chưa khả dụng') : t('Chưa luyện')}</div>
       </div>
-      <Button variant="primary" size="sm" disabled={flashcardCount <= 0 || flashcardAction === 'unavailable'} onclick={onStartFlashcard}>{flashcardAction === 'resume' ? 'Tiếp tục' : flashcardAction === 'extra' ? 'Ôn lại' : 'Bắt đầu'}</Button>
+      <Button variant="primary" size="sm" disabled={flashcardCount <= 0 || flashcardAction === 'unavailable'} onclick={onStartFlashcard}>{flashcardAction === 'resume' ? t('Tiếp tục') : flashcardAction === 'extra' ? t('Ôn lại') : t('Bắt đầu')}</Button>
     </div>
 
     <div class="post-ch__row post-ch__row--bordered">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Q&amp;A</div>
-        <div class="t-caption t-text-muted">{qaCount} câu hỏi · {qaCount > 0 ? 'Sẵn sàng luyện' : 'Chưa có câu hỏi'}</div>
+        <div class="t-caption t-text-muted">{qaCount} {t("câu hỏi ·")} {qaCount > 0 ? t('Sẵn sàng luyện') : t('Chưa có câu hỏi')}</div>
       </div>
-      <Button variant="secondary" size="sm" disabled={qaCount <= 0} onclick={onStartQa}>Bắt đầu</Button>
+      <Button variant="secondary" size="sm" disabled={qaCount <= 0} onclick={onStartQa}>{t("Bắt đầu")}</Button>
     </div>
 
     <div class="post-ch__row post-ch__row--bordered">
       <div class="post-ch__row-info">
         <div class="post-ch__row-title">Mini Game</div>
-        <div class="t-caption t-text-muted">{gameTypeCount} loại game phù hợp · {gameTypeCount > 0 ? 'Sẵn sàng luyện' : 'Chưa có game'}</div>
+        <div class="t-caption t-text-muted">{gameTypeCount} {t("loại game phù hợp ·")} {gameTypeCount > 0 ? t('Sẵn sàng luyện') : t('Chưa có game')}</div>
       </div>
-      <Button variant="secondary" size="sm" disabled={gameTypeCount <= 0} onclick={onStartGame}>Chọn game</Button>
+      <Button variant="secondary" size="sm" disabled={gameTypeCount <= 0} onclick={onStartGame}>{t("Chọn game")}</Button>
     </div>
   </div>
 
   <footer class="post-ch__footer">
     <div class="post-ch__footer-left">
-      <Button variant="ghost" onclick={onReplayContent}>Học lại nội dung</Button>
-      <Button variant="ghost" onclick={onViewResults}>Xem kết quả</Button>
+      <Button variant="ghost" onclick={onReplayContent}>{t("Học lại nội dung")}</Button>
+      <Button variant="ghost" onclick={onViewResults}>{t("Xem kết quả")}</Button>
     </div>
     <Button variant="primary" onclick={onNextChapter}>
-      Sang chương tiếp theo
+      {t("Sang chương tiếp theo")}
       <Icon name="arrow-right" size={16} />
     </Button>
   </footer>

@@ -163,7 +163,7 @@ fn wave2_h04_h05_h08_m07_m08_l04_l05_session_and_graph() {
             None,
             &snap.id,
             &item_id,
-            &json!({ "assignments": { "b1": "t1" } }),
+            &json!({ "assignments": { "b1": snap.items[0].public_payload["word_bank"][0]["id"] } }),
             snap.lease_id.as_deref(),
             Some(snap.session_version),
         )

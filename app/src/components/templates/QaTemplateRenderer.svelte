@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import Button from '../primitives/Button.svelte';
   import Icon from '../primitives/Icon.svelte';
   import Textarea from '../primitives/Textarea.svelte';
@@ -30,6 +34,7 @@
     onCheck?: () => void | Promise<void>;
     onSelfRate?: (level: 'correct' | 'partial' | 'wrong') => void | Promise<void>;
     onPrev?: () => void;
+    canGoPrev?: boolean;
     onSkip?: () => void;
     onNext?: () => void;
     onOpenSource?: () => void;
@@ -50,16 +55,17 @@
     onCheck,
     onSelfRate,
     onPrev,
+    canGoPrev = true,
     onSkip,
     onNext,
     onOpenSource,
   }: Props = $props();
 
   const typeLabel = $derived.by(() => {
-    if (item.templateId === 'Q-T01') return 'TRẮC NGHIỆM · CHỌN MỘT ĐÁP ÁN';
-    if (item.templateId === 'Q-T02') return 'ĐÚNG / SAI';
-    if (item.templateId === 'Q-T03') return 'TỰ LUẬN · TỰ ĐỐI CHIẾU';
-    return 'ĐIỀN TỪ';
+    if (item.templateId === 'Q-T01') return t('TRẮC NGHIỆM · CHỌN MỘT ĐÁP ÁN');
+    if (item.templateId === 'Q-T02') return t('ĐÚNG / SAI');
+    if (item.templateId === 'Q-T03') return t('TỰ LUẬN · TỰ ĐỐI CHIẾU');
+    return t('ĐIỀN TỪ');
   });
 
   const isLockedAfterSubmit = $derived(
@@ -79,7 +85,7 @@
   }
 
   async function handleSelfRateClick(level: 'correct' | 'partial' | 'wrong') {
-    if (submitting) return;
+    if (submitting || selfRating) return;
     submitting = true;
     try {
       await onSelfRate?.(level);
@@ -91,7 +97,7 @@
   const displayHeading = $derived(
     item.templateId === 'Q-T04' &&
       (!item.question || item.question === item.clozeSentence || /\{\{blank:[^}]+\}\}/.test(item.question))
-      ? 'Điền từ thích hợp vào ô trống'
+      ? t('Điền từ thích hợp vào ô trống')
       : item.question,
   );
 
@@ -113,7 +119,7 @@
     for (let i = 0; i < chunks.length; i += 1) {
       const match = chunks[i].match(/^\{\{blank:([^}]+)\}\}$/);
       if (match) {
-        const blankId = item.clozeBlanks?.[blankOrder]?.id ?? match[1];
+        const blankId = match[1].trim();
         blankOrder += 1;
         segments.push({ key: `blank-${blankId}-${i}`, blankId, order: blankOrder });
       } else {
@@ -134,9 +140,9 @@
   <div class="qa-meta-row">
     <span class="r-eyebrow">{typeLabel}</span>
     {#if phase === 'skipped'}
-      <StatusBadge label="Đã bỏ qua · Có thể quay lại" tone="warning" icon="alert-triangle" />
+      <StatusBadge label={t("Đã bỏ qua · Có thể quay lại")} tone="warning" icon="alert-triangle" />
     {:else if phase === 'assisted'}
-      <StatusBadge label="Đã xem nguồn trợ giúp (không tính đúng độc lập)" tone="info" icon="info" />
+      <StatusBadge label={t("Đã xem nguồn trợ giúp (không tính đúng độc lập)")} tone="info" icon="info" />
     {/if}
   </div>
 
@@ -168,7 +174,7 @@
     </div>
   {:else if item.templateId === 'Q-T02'}
     <div class="qa-tf-grid" role="radiogroup" aria-label={item.question}>
-      {#each [{ val: true, label: 'Đúng' }, { val: false, label: 'Sai' }] as choice (choice.label)}
+      {#each [{ val: true, label: settingsStore.values['appearance.locale'] === 'en' ? 'True' : 'Đúng' }, { val: false, label: settingsStore.values['appearance.locale'] === 'en' ? 'False' : 'Sai' }] as choice (choice.label)}
         {@const isSel = selectedBoolean === choice.val}
         {@const isCorr = isLockedAfterSubmit && item.correctBoolean === choice.val}
         {@const isWr = isLockedAfterSubmit && isSel && item.correctBoolean !== choice.val}
@@ -191,8 +197,8 @@
     </div>
   {:else if item.templateId === 'Q-T03'}
     <Textarea
-      label="Câu trả lời của bạn"
-      placeholder="Nhập phần trình bày của bạn…"
+      label={t("Câu trả lời của bạn")}
+      placeholder={t("Nhập phần trình bày của bạn…")}
       value={freeText}
       rows={5}
       disabled={isLockedAfterSubmit}
@@ -212,8 +218,8 @@
       </p>
       {#each clozeSegments.filter((segment) => segment.blankId) as segment (segment.key)}
         <Input
-          label={`Ô trống ${segment.order}`}
-          placeholder="Nhập đáp án (giữ nguyên dấu tiếng Việt)…"
+          label={t(`Ô trống ${segment.order}`)}
+          placeholder={t("Nhập đáp án (giữ nguyên dấu tiếng Việt)…")}
           value={clozeAnswers[segment.blankId ?? ''] ?? ''}
           disabled={isLockedAfterSubmit}
           actionId="QA-03"
@@ -225,7 +231,7 @@
 
   {#if phase === 'empty-answer'}
     <p class="qa-inline-warn" role="alert">
-      Hãy chọn hoặc nhập câu trả lời trước khi kiểm tra đáp án.
+      {t("Hãy chọn hoặc nhập câu trả lời trước khi kiểm tra đáp án.")}
     </p>
   {/if}
 
@@ -239,22 +245,22 @@
       <div class="qa-feedback__head">
         {#if phase === 'after-correct'}
           <Icon name="check-circle" size={18} />
-          <span>Chính xác</span>
+          <span>{t("Chính xác")}</span>
         {:else if phase === 'after-wrong'}
           <Icon name="alert-circle" size={18} />
-          <span>Chưa chính xác</span>
+          <span>{t("Chưa chính xác")}</span>
         {:else}
           <Icon name="info" size={18} />
-          <span>Đối chiếu đáp án tham khảo (tự đánh giá riêng, không chấm AI)</span>
+          <span>{t("Đối chiếu đáp án tham khảo (tự đánh giá riêng, không chấm AI)")}</span>
         {/if}
       </div>
 
       {#if item.referenceAnswer}
-        <p class="r-answer"><strong>Đáp án tham khảo:</strong> {item.referenceAnswer}</p>
+        <p class="r-answer"><strong>{t("Đáp án tham khảo:")}</strong> {item.referenceAnswer}</p>
       {/if}
       {#if item.templateId === 'Q-T04' && item.clozeBlanks && item.clozeBlanks.some((b) => b.accepted.length > 0)}
         <p class="r-answer">
-          <strong>Đáp án đúng:</strong>
+          <strong>{t("Đáp án đúng:")}</strong>
           {item.clozeBlanks
             .map((b, idx) =>
               item.clozeBlanks!.length > 1 ? `[${idx + 1}] ${b.accepted.join(' / ')}` : b.accepted.join(' / '),
@@ -273,42 +279,42 @@
         <p class="r-answer">{item.explanation}</p>
       {/if}
       {#if item.source}
-        <span class="r-source">Nguồn: {item.source.filename} · {item.source.locationLabel}</span>
+        <span class="r-source">{t("Nguồn:")} {item.source.filename} · {item.source.locationLabel}</span>
       {/if}
 
       {#if item.templateId === 'Q-T03'}
         <div class="qa-self-row">
-          <span class="t-caption">Tự đánh giá của bạn:</span>
+          <span class="t-caption">{t("Tự đánh giá của bạn:")}</span>
           <div class="qa-self-btns">
             <Button
               variant="secondary"
               size="sm"
-              disabled={submitting}
+              disabled={submitting || selfRating !== null}
               visualState={selfRating === 'correct' ? 'success' : 'default'}
               actionId="QA-06"
               onclick={() => void handleSelfRateClick('correct')}
             >
-              Đúng
+              {t("Đúng")}
             </Button>
             <Button
               variant="secondary"
               size="sm"
-              disabled={submitting}
+              disabled={submitting || selfRating !== null}
               visualState={selfRating === 'partial' ? 'selected' : 'default'}
               actionId="QA-06"
               onclick={() => void handleSelfRateClick('partial')}
             >
-              Một phần
+              {t("Một phần")}
             </Button>
             <Button
               variant="secondary"
               size="sm"
-              disabled={submitting}
+              disabled={submitting || selfRating !== null}
               visualState={selfRating === 'wrong' ? 'error' : 'default'}
               actionId="QA-06"
               onclick={() => void handleSelfRateClick('wrong')}
             >
-              Chưa đúng
+              {t("Chưa đúng")}
             </Button>
           </div>
         </div>
@@ -319,10 +325,10 @@
   <div class="qa-actions">
     <div class="qa-actions__left">
       {#if onPrev}
-        <Button variant="secondary" disabled={submitting} actionId="QA-08" onclick={onPrev}>Câu trước</Button>
+        <Button variant="secondary" disabled={submitting || !canGoPrev} actionId="QA-08" onclick={onPrev}>{t("Câu trước")}</Button>
       {/if}
       {#if isLockedAfterSubmit && onOpenSource}
-        <Button variant="secondary" disabled={submitting} actionId="QA-11" onclick={onOpenSource}>Xem nguồn</Button>
+        <Button variant="secondary" disabled={submitting} actionId="QA-11" onclick={onOpenSource}>{t("Xem nguồn")}</Button>
       {:else if !isLockedAfterSubmit && onSkip}
         <Button
           variant="secondary"
@@ -337,7 +343,7 @@
               submitting = false;
             }
           }}
-        >Bỏ qua</Button>
+        >{t("Bỏ qua")}</Button>
       {/if}
     </div>
 
@@ -349,7 +355,7 @@
           actionId={item.templateId === 'Q-T03' ? 'QA-05' : 'QA-04'}
           onclick={() => void handleCheckClick()}
         >
-          {item.templateId === 'Q-T03' ? 'Đối chiếu đáp án' : 'Kiểm tra đáp án'}
+          {item.templateId === 'Q-T03' ? t('Đối chiếu đáp án') : t('Kiểm tra đáp án')}
         </Button>
       {:else}
         <Button
@@ -365,7 +371,7 @@
               submitting = false;
             }
           }}
-        >Câu tiếp theo</Button>
+        >{t("Câu tiếp theo")}</Button>
       {/if}
     </div>
   </div>

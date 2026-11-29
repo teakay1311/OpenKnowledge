@@ -430,7 +430,12 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
         let distinct_pairs: Vec<_> = term_pairs
             .into_iter()
             .filter(|(l, r, _, _, _)| {
-                seen_l.insert(l.trim().to_lowercase()) && seen_r.insert(r.trim().to_lowercase())
+                let left = l.trim().to_lowercase();
+                let right = r.trim().to_lowercase();
+                if seen_l.contains(&left) || seen_r.contains(&right) { return false; }
+                seen_l.insert(left);
+                seen_r.insert(right);
+                true
             })
             .collect();
 

@@ -174,6 +174,7 @@ export interface ChapterItem {
   title: string;
   lessons: LessonItem[];
   summaryEntityId?: string;
+  summaryRevisionId?: string;
   summaryCompleted: boolean;
   summarySlide: SlidePayloadSummary;
   practiceUnlocked: boolean;
@@ -194,6 +195,7 @@ export interface FlashcardItem {
   practiceEligible?: boolean;
   id: string;
   chapterId: ChapterId;
+  lessonId?: string;
   lessonTitle: string;
   templateId: FlashcardTemplateId;
   frontPrompt: string;
@@ -214,6 +216,7 @@ export interface QaItem {
   practiceEligible?: boolean;
   id: string;
   chapterId: ChapterId;
+  lessonId?: string;
   lessonTitle: string;
   templateId: QaTemplateId;
   question: string;
@@ -297,7 +300,7 @@ export interface TopicItem {
   chapters: ChapterItem[];
   flashcards: FlashcardItem[];
   questions: QaItem[];
-  games?: Array<GameRoundData & { entityId?: string; chapterId?: string; practiceEligible?: boolean }>;
+  games?: Array<GameRoundData & { entityId?: string; chapterId?: string; lessonId?: string; practiceEligible?: boolean }>;
   issues: ReviewIssueItem[];
 }
 

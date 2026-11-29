@@ -34,23 +34,59 @@ pub struct DownloadProgress {
 }
 
 pub fn verify_installed_model(data_dir: &Path, entry: &ModelManifestEntry) -> Result<PathBuf, DomainError> {
-    let root=data_dir.join("models"); let dir=root.join(entry.id); let path=dir.join(entry.filename);
-    for folder in [&root,&dir] {
-        if !fs::symlink_metadata(folder).map(|m|m.is_dir()).unwrap_or(false) {
-            return Err(DomainError::new("MODEL_INCOMPATIBLE","Model directory is missing or is a symlink",false));
+    let model = VerifiedModel::open(data_dir, entry)?.ok_or_else(|| DomainError::new("MODEL_INCOMPATIBLE","Model file is missing",false))?;
+    model.check_current()?;
+    Ok(model.path())
+}
+
+pub(crate) struct VerifiedModel {
+    data_dir: PathBuf,
+    relative: PathBuf,
+    identity: fs::Metadata,
+}
+
+impl VerifiedModel {
+    pub(crate) fn open(data_dir: &Path, entry: &ModelManifestEntry) -> Result<Option<Self>, DomainError> {
+        use crate::infra::safe_file::open_regular_beneath;
+        let relative = Path::new("models").join(entry.id).join(entry.filename);
+        let mut file = match open_regular_beneath(data_dir, &relative) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(DomainError::new("MODEL_INCOMPATIBLE", error.to_string(), false)),
+        };
+        let identity = file.metadata().map_err(|e| DomainError::new("MODEL_INCOMPATIBLE", e.to_string(), false))?;
+        if identity.len() != entry.expected_bytes { return Err(DomainError::new("MODEL_HASH_MISMATCH", "Model size differs from catalog",false)); }
+        use std::io::Seek;
+        verify_gguf_reader(&mut file)?;
+        file.rewind().map_err(|e| DomainError::new("MODEL_INCOMPATIBLE",e.to_string(),false))?;
+        verify_sha_reader(&mut file, entry.sha256, None)?;
+        let verified = Self { data_dir:data_dir.into(), relative, identity };
+        verified.check_current()?;
+        Ok(Some(verified))
+    }
+
+    pub(crate) fn path(&self) -> PathBuf { self.data_dir.join(&self.relative) }
+
+    pub(crate) fn check_current(&self) -> Result<(), DomainError> {
+        use std::os::unix::fs::MetadataExt;
+        let current = crate::infra::safe_file::open_regular_beneath(&self.data_dir,&self.relative)
+            .and_then(|f| f.metadata()).map_err(|e| DomainError::new("MODEL_INCOMPATIBLE",e.to_string(),true))?;
+        if (current.dev(),current.ino(),current.len(),current.ctime(),current.ctime_nsec()) !=
+           (self.identity.dev(),self.identity.ino(),self.identity.len(),self.identity.ctime(),self.identity.ctime_nsec()) {
+            return Err(DomainError::new("MODEL_INCOMPATIBLE","Model file changed after verification",true));
         }
+        Ok(())
     }
-    if !fs::symlink_metadata(&path).map(|m|m.is_file()).unwrap_or(false) {
-        return Err(DomainError::new("MODEL_INCOMPATIBLE","Model file is missing or is a symlink",false));
-    }
-    verify_file_sha256(&path,entry.sha256,entry.expected_bytes)?;
-    Ok(path)
 }
 
 /// Verify GGUF magic header (`GGUF` + little-endian version 2 or 3) before loading (Spec F §8.6).
 pub fn verify_gguf_header(path: &Path) -> Result<(), DomainError> {
     let mut f = File::open(path)
         .map_err(|e| DomainError::new("MODEL_INCOMPATIBLE", e.to_string(), false))?;
+    verify_gguf_reader(&mut f)
+}
+
+fn verify_gguf_reader(f: &mut File) -> Result<(), DomainError> {
     let mut hdr = [0u8; 8];
     f.read_exact(&mut hdr)
         .map_err(|_| DomainError::new("MODEL_INCOMPATIBLE", "truncated GGUF header", false))?;
@@ -94,6 +130,10 @@ pub fn verify_file_sha256_cancellable(
     }
     let mut f = File::open(path)
         .map_err(|e| DomainError::new("MODEL_HASH_MISMATCH", e.to_string(), false))?;
+    verify_sha_reader(&mut f, expected_hex, cancel_flag)
+}
+
+fn verify_sha_reader(f: &mut File, expected_hex: &str, cancel_flag: Option<&AtomicBool>) -> Result<(), DomainError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
@@ -557,4 +597,22 @@ mod wave6_resume_tests {
   let error=download_and_verify_model(&models,&downloads,&entry,Some(&url),Arc::new(AtomicBool::new(true)),Arc::new(AtomicBool::new(false)),|_|{}).await.unwrap_err();assert_eq!(error.code,"PAUSED");assert_eq!(std::fs::metadata(&part).unwrap().len(),8);assert_eq!(read_checkpoint_durable_bytes(&downloads,&entry),8);
   let result=download_and_verify_model(&models,&downloads,&entry,Some(&url),Arc::new(AtomicBool::new(false)),Arc::new(AtomicBool::new(false)),|_|{}).await.unwrap();assert_eq!(std::fs::read(result).unwrap(),bytes);server.join().unwrap();
  }
+}
+
+/// Resolve a worker result under the IPC download cleanup lock. Installation
+/// has already committed on success, so a late cancel can only discard a partial.
+pub(crate) fn settle_download(result:Result<PathBuf,DomainError>,cancelled:bool,downloads:&Path,entry:&ModelManifestEntry)
+    -> Result<PathBuf,DomainError> {
+    if result.is_err() && cancelled {
+        for ext in ["part","ckpt.json"] {
+            let path=downloads.join(format!("{}.{}",entry.filename,ext));
+            match fs::remove_file(path) {
+                Ok(()) => (),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(DomainError::new("STORAGE_UNAVAILABLE",e.to_string(),true)),
+            }
+        }
+        return Err(DomainError::new("CANCELLED","model download cancelled",false));
+    }
+    result
 }

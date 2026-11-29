@@ -10,6 +10,8 @@ import {
 
 function createDataStore() {
   let storage = $state<StorageSnapshot | null>(null);
+  let storageState = $state<'loading' | 'error' | 'ready'>(isTauriRuntime() ? 'loading' : 'ready');
+  let storageError = $state<string | null>(null);
   let deleteImpact = $state<DeleteAllImpact | null>(null);
   let lastBackup = $state<BackupCreatedReceipt | null>(null);
   let pendingRestorePath = $state<string | null>(null);
@@ -29,7 +31,7 @@ function createDataStore() {
   function resetAfterGenerationChange() {
     storageSeq += 1;
     impactSeq += 1;
-    storage = null;
+    storage = null; storageState = 'loading'; storageError = null;
     deleteImpact = null;
     pendingRestorePath = null;
     pendingRestoreReport = null;
@@ -38,25 +40,29 @@ function createDataStore() {
   async function refreshStorage(): Promise<void> {
     if (!isTauriRuntime()) return;
     const seq = ++storageSeq;
+    storageState = 'loading'; storageError = null;
     try {
       const next = await ipcCommands.getStorageSnapshot();
       if (seq !== storageSeq) return;
-      storage = next;
-    } catch {
-      // ignore non-fatal storage scan error
+      storage = next; storageState = 'ready';
+    } catch (error) {
+      if (seq !== storageSeq) return;
+      storageState = 'error'; storageError = error instanceof Error ? error.message : 'Không thể đọc dung lượng lưu trữ.';
     }
   }
 
   async function refreshDeleteImpact(): Promise<DeleteAllImpact | null> {
     if (!isTauriRuntime()) return null;
     const seq = ++impactSeq;
+    deleteImpact = null;
     try {
       const next = await ipcCommands.getDeleteKnowledgeImpact();
       if (seq !== impactSeq || next.generation_id !== getDatabaseGenerationId()) return null;
       deleteImpact = next;
       return deleteImpact;
-    } catch {
-      return null;
+    } catch (error) {
+      if (seq !== impactSeq) return null;
+      throw error;
     }
   }
 
@@ -124,6 +130,8 @@ function createDataStore() {
   }
 
   return {
+    get storageState() { return storageState; },
+    get storageError() { return storageError; },
     get storage() { return storage; },
     get deleteImpact() { return deleteImpact; },
     get lastBackup() { return lastBackup; },

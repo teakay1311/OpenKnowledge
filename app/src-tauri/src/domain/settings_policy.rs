@@ -27,6 +27,10 @@ pub fn canonicalize_shortcut(keys: &str) -> String {
                 let tok = raw;
                 if tok.chars().count() == 1 {
                     rest.push(tok.to_uppercase());
+                } else if let Some(arrow) = match tok.to_ascii_lowercase().as_str() {
+                    "arrowleft" => Some("←"), "arrowright" => Some("→"),
+                    "arrowup" => Some("↑"), "arrowdown" => Some("↓"), _ => None,
+                } { rest.push(arrow.into());
                 } else if tok.eq_ignore_ascii_case("tab") {
                     rest.push("Tab".into());
                 } else if tok.eq_ignore_ascii_case("space") {
@@ -203,7 +207,9 @@ pub fn validate_shortcut_binding(
     keys: &str,
     existing_bindings: &HashMap<String, String>,
 ) -> Result<(), DomainError> {
-    if DEFAULT_SHORTCUTS.iter().any(|(id, _, editable)| *id == action_id && !editable) {
+    let (_, _, editable) = DEFAULT_SHORTCUTS.iter().find(|(id, _, _)| *id == action_id)
+        .ok_or_else(|| DomainError::invalid_input("action_id", "unknown shortcut action"))?;
+    if !editable {
         return Err(DomainError::new(
             "SHORTCUT_RESERVED",
             "system or non-editable shortcut cannot be reassigned",
@@ -212,7 +218,12 @@ pub fn validate_shortcut_binding(
     }
     let canonical = canonicalize_shortcut(keys);
     let main_keys:Vec<_> = canonical.split_whitespace().filter(|key|!matches!(*key,"⌃"|"⌥"|"⇧"|"⌘")).collect();
-    if main_keys.len() != 1 || (main_keys[0].contains('+') && main_keys[0] != "+") {
+    let valid_key = main_keys.first().is_some_and(|key| {
+        let single = key.chars().count() == 1 && !key.chars().any(|c| c.is_control() || matches!(c, '⌃' | '⌥' | '⇧' | '⌘'));
+        let function = key.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=12).contains(&n));
+        single || function || matches!(*key, "Tab" | "Space" | "Esc" | "Enter" | "Return" | "Backspace" | "Delete" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown")
+    });
+    if main_keys.len() != 1 || !valid_key {
         return Err(DomainError::invalid_input("keys","shortcut requires one main key separated by spaces"));
     }
     if reserved_system_shortcuts().contains(canonical.as_str()) {

@@ -55,8 +55,8 @@ static CGImageRef kb_render_pdf_page_cgimage(PDFPage *page, CGFloat dpi) {
         scale *= factor;
     }
 
-    double wD = fmax(1.0, fmin(maxDim, round(layout.size.width * scale)));
-    double hD = fmax(1.0, fmin(maxDim, round(layout.size.height * scale)));
+    double wD = fmax(1.0, fmin(maxDim, floor(layout.size.width * scale)));
+    double hD = fmax(1.0, fmin(maxDim, floor(layout.size.height * scale)));
     size_t width = (size_t)wD;
     size_t height = (size_t)hD;
     if (width == 0 || height == 0 || width > SIZE_MAX / 4 ||
@@ -77,6 +77,7 @@ static CGImageRef kb_render_pdf_page_cgimage(PDFPage *page, CGFloat dpi) {
     CGColorSpaceRelease(cs);
     if (!ctx) return NULL;
 
+    @try {
     // White paper background
     CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
@@ -87,9 +88,10 @@ static CGImageRef kb_render_pdf_page_cgimage(PDFPage *page, CGFloat dpi) {
     [page drawWithBox:kPDFDisplayBoxMediaBox toContext:ctx];
     CGContextRestoreGState(ctx);
 
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return img;
+    return CGBitmapContextCreateImage(ctx);
+    } @finally {
+        CGContextRelease(ctx);
+    }
 }
 
 typedef struct {
@@ -656,6 +658,45 @@ char *kb_pdf_extract_json(
     }
 }
 
+static PDFDocument *kb_open_page_document(const char *path_utf8, const char *password_utf8, unsigned int page_1based, int *out_status) {
+    if (!path_utf8 || page_1based == 0) return nil;
+
+    NSString *pathStr = [NSString stringWithUTF8String:path_utf8];
+    if (!pathStr) return nil;
+    NSURL *url = [NSURL fileURLWithPath:pathStr];
+    PDFDocument *doc = [[PDFDocument alloc] initWithURL:url];
+    if (!doc) return nil;
+
+    if (doc.isLocked) {
+        if (!password_utf8 || !password_utf8[0]) {
+            if (out_status) *out_status = 1;
+            return nil;
+        }
+        NSString *pw = [NSString stringWithUTF8String:password_utf8];
+        if (!pw || ![doc unlockWithPassword:pw]) {
+            if (out_status) *out_status = 2;
+            return nil;
+        }
+    }
+
+    if (page_1based > doc.pageCount) return nil;
+    return doc;
+}
+
+char *kb_pdf_page_text(const char *path, const char *password, unsigned int number, int *out_status) {
+    @autoreleasepool {
+        @try {
+            *out_status = 3;
+            PDFDocument *doc = kb_open_page_document(path, password, number, out_status);
+            if (!doc) return NULL;
+            NSString *text = [doc pageAtIndex:number - 1].string ?: @"";
+            return kb_dup_json(@{@"text": text});
+        } @catch (NSException *ex) {
+            return NULL;
+        }
+    }
+}
+
 unsigned char *kb_pdf_render_page_png(
     const char *path_utf8,
     const char *password_utf8,
@@ -668,28 +709,9 @@ unsigned char *kb_pdf_render_page_png(
         @try {
             if (out_len) *out_len = 0;
             if (out_status) *out_status = 3;
-            if (!path_utf8 || page_1based == 0) return NULL;
-
-            NSString *pathStr = [NSString stringWithUTF8String:path_utf8];
-            if (!pathStr) return NULL;
-            NSURL *url = [NSURL fileURLWithPath:pathStr];
-            PDFDocument *doc = [[PDFDocument alloc] initWithURL:url];
+            PDFDocument *doc = kb_open_page_document(path_utf8, password_utf8, page_1based, out_status);
             if (!doc) return NULL;
-
-            if (doc.isLocked) {
-                if (!password_utf8 || !password_utf8[0]) {
-                    if (out_status) *out_status = 1;
-                    return NULL;
-                }
-                NSString *pw = [NSString stringWithUTF8String:password_utf8];
-                if (!pw || ![doc unlockWithPassword:pw]) {
-                    if (out_status) *out_status = 2;
-                    return NULL;
-                }
-            }
-
-            if (page_1based > doc.pageCount) return NULL;
-            PDFPage *page = [doc pageAtIndex:(page_1based - 1)];
+            PDFPage *page = [doc pageAtIndex:page_1based - 1];
             CGFloat dpi = isfinite(scale_percent) ? (144.0 * (CGFloat)(scale_percent / 100.0)) : 144.0;
             if (dpi < 72.0) dpi = 72.0;
             if (dpi > 288.0) dpi = 288.0;

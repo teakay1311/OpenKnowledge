@@ -2,7 +2,7 @@
   import { translateUi } from '../../lib/i18n';
   import { settingsStore } from '../../lib/stores/settings.svelte';
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Button from '../primitives/Button.svelte';
   import Input from '../primitives/Input.svelte';
   import ModalDialog from '../primitives/ModalDialog.svelte';
@@ -10,7 +10,7 @@
   import SlideTemplateRenderer from '../templates/SlideTemplateRenderer.svelte';
   import SourceViewer from './SourceViewer.svelte';
   import type { LayoutMetrics } from '../../lib/stores/layout';
-  import { buildSlidePayload } from '../../lib/content/payloads';
+  import { buildSlidePayload, ContentValidationError } from '../../lib/content/payloads';
   import { mapSlidePayload } from '../../lib/ipc/commands';
   import type { SlidePayload, SlideTemplateId } from '../../lib/types/domain';
 
@@ -29,6 +29,7 @@
     sourceVersionId?: string | null;
     sourceFilename?: string;
     layout: LayoutMetrics;
+    toolbar?: HTMLElement;
     initialCompactPane?: EditorCompactPane;
     onBack: (dirty?: boolean, draft?: { title: string; markdown: string; keywords: string }) => void;
     onDirtyChange?: (dirty: boolean) => void;
@@ -52,6 +53,7 @@
     sourceVersionId = null,
     sourceFilename = '',
     layout,
+    toolbar = $bindable(),
     initialCompactPane = 'soan',
     onBack,
     onDirtyChange,
@@ -68,8 +70,15 @@
   let rightPane = $state<'preview' | 'source'>('preview');
   let compactPane = $state<EditorCompactPane>('soan');
   let textareaEl: HTMLTextAreaElement | undefined = $state();
-  let undoStack = $state<string[]>([]);
-  let redoStack = $state<string[]>([]);
+  type EditSnapshot = { text: string; start: number; end: number };
+  let undoStack = $state<EditSnapshot[]>([]);
+  let redoStack = $state<EditSnapshot[]>([]);
+  let beforeEdit: EditSnapshot | null = null;
+  let inputKind = '';
+  let lastEditAt = 0;
+  let expectedCaret = -1;
+  let composing = false;
+  let compositionRecorded = false;
   let compareModalOpen = $state(false);
   let lastLoadedKey = '';
   let lastDraftKey = '';
@@ -104,30 +113,41 @@
       if (entityChanged) {
         undoStack = [];
         redoStack = [];
+        lastEditAt = 0; beforeEdit = null; composing = false;
       }
     }
   });
 
-  function pushHistory(prev: string) {
-    undoStack = [...undoStack.slice(-29), prev];
+  function snapshot(text = markdown): EditSnapshot {
+    return { text, start: textareaEl?.selectionStart ?? text.length, end: textareaEl?.selectionEnd ?? text.length };
+  }
+  function pushHistory(prev = snapshot()) {
+    undoStack = [...undoStack.slice(-99), prev];
     redoStack = [];
   }
-
+  async function restoreSnapshot(value: EditSnapshot) {
+    markdown = value.text;
+    lastEditAt = 0; beforeEdit = null;
+    await tick();
+    textareaEl?.focus();
+    textareaEl?.setSelectionRange(value.start, value.end);
+  }
   function applyMarkdownAction(kind: 'bold' | 'italic' | 'heading' | 'list' | 'code' | 'table' | 'undo' | 'redo') {
+    lastEditAt = 0;
     if (kind === 'undo') {
-      if (undoStack.length === 0) return;
-      const prev = undoStack[undoStack.length - 1];
+      if (!undoStack.length) return;
+      const prev = undoStack.at(-1)!;
       undoStack = undoStack.slice(0, -1);
-      redoStack = [...redoStack, markdown];
-      markdown = prev;
+      redoStack = [...redoStack, snapshot()];
+      void restoreSnapshot(prev);
       return;
     }
     if (kind === 'redo') {
-      if (redoStack.length === 0) return;
-      const next = redoStack[redoStack.length - 1];
+      if (!redoStack.length) return;
+      const next = redoStack.at(-1)!;
       redoStack = redoStack.slice(0, -1);
-      undoStack = [...undoStack, markdown];
-      markdown = next;
+      undoStack = [...undoStack.slice(-99), snapshot()];
+      void restoreSnapshot(next);
       return;
     }
 
@@ -142,7 +162,7 @@
     else if (kind === 'code') inserted = selected.includes('\n') ? `\n\`\`\`\n${selected}\n\`\`\`\n` : `\`${selected || 'code'}\``;
     else if (kind === 'table') inserted = `\n| Khái niệm | Giải thích |\n| --- | --- |\n| Mục 1 | Nội dung |\n`;
 
-    pushHistory(markdown);
+    pushHistory();
     markdown = markdown.slice(0, start) + inserted + markdown.slice(end);
   }
 
@@ -156,6 +176,7 @@
   });
 
   export async function saveCurrentDraft(): Promise<boolean> {
+    if (preview.error) return false;
     const snap = { title, markdown, keywords };
     try {
       const res = await onSaveDraft(snap);
@@ -171,9 +192,15 @@
     }
   }
 
-  const liveSlide = $derived.by<SlidePayload>(() => {
-    const raw = buildSlidePayload(templateId, title.trim() || 'Nội dung bài học', markdown, keywords);
-    return mapSlidePayload({
+  const preview = $derived.by<{ slide: SlidePayload; error: null } | { slide: null; error: string }>(() => {
+    let payload;
+    try {
+      payload = buildSlidePayload(templateId, title.trim() || 'Nội dung bài học', markdown, keywords);
+    } catch (error) {
+      if (!(error instanceof ContentValidationError)) throw error;
+      return { slide: null, error: error.message };
+    }
+    const slide = mapSlidePayload({
       id: entityId ?? 'preview',
       kind: 'slide',
       parent_id: null,
@@ -182,13 +209,14 @@
       status: 'valid',
       sort_order: 0,
       completed: false,
-      payload: raw,
+      payload,
     });
+    return { slide, error: null };
   });
 </script>
 
 <div class="ed" data-ui-id="UI-010">
-  <header class="ed__header">
+  <header bind:this={toolbar} class="ed__header">
     <div class="ed__left">
       <button
         type="button"
@@ -204,11 +232,12 @@
       <Button
         variant="secondary"
         actionId="UI-010.save-draft"
+        disabled={Boolean(preview.error)}
         onclick={() => void saveCurrentDraft()}
       >
         {t("Lưu nháp")}
       </Button>
-      <Button variant="primary" disabled={!title.trim()} actionId="UI-010.apply" onclick={() => onApply({ title: title.trim(), markdown, keywords })}>
+      <Button variant="primary" disabled={!title.trim() || Boolean(preview.error)} actionId="UI-010.apply" onclick={() => onApply({ title: title.trim(), markdown, keywords })}>
         {t("Lưu áp dụng")}
       </Button>
     </div>
@@ -216,6 +245,9 @@
 
   <div class="ed__body">
     <Input label={t("Tiêu đề")} required bind:value={title} actionId="UI-010.title" />
+    {#if preview.error}
+      <p class="t-body-sm t-text-muted" role="status">{t(preview.error)}</p>
+    {/if}
 
     {#if !layout.editorTwoColumns}
       <SegmentedControl
@@ -246,11 +278,42 @@
           <textarea
             bind:this={textareaEl}
             class="ed__textarea"
+            aria-label={t("Nội dung / Markdown")}
             value={markdown}
-            oninput={(e) => {
-              pushHistory(markdown);
-              markdown = e.currentTarget.value;
+            onbeforeinput={(event) => {
+              if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
+                event.preventDefault();
+                applyMarkdownAction(event.inputType === 'historyUndo' ? 'undo' : 'redo');
+                return;
+              }
+              beforeEdit = snapshot();
+              inputKind = event.inputType;
             }}
+            oninput={(event) => {
+              const value = event.currentTarget.value;
+              if (value === markdown) return;
+              const prev = beforeEdit ?? { text: markdown, start: markdown.length, end: markdown.length };
+              const now = Date.now();
+              const continuous = ['insertText', 'deleteContentBackward', 'deleteContentForward', ''].includes(inputKind)
+                && lastEditAt > 0 && now - lastEditAt <= 500 && prev.start === prev.end && prev.start === expectedCaret;
+              if (composing ? !compositionRecorded : !continuous) pushHistory(prev);
+              if (composing) compositionRecorded = true;
+              markdown = value;
+              expectedCaret = event.currentTarget.selectionStart;
+              lastEditAt = now;
+              beforeEdit = null;
+            }}
+            onkeydown={(event) => {
+              if (event.isComposing || composing) return;
+              if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
+                event.preventDefault(); event.stopPropagation();
+                applyMarkdownAction(event.shiftKey ? 'redo' : 'undo');
+              } else if (event.key.startsWith('Arrow') || ['Home','End','PageUp','PageDown'].includes(event.key)) lastEditAt = 0;
+            }}
+            onpointerdown={() => { lastEditAt = 0; }}
+            onblur={() => { lastEditAt = 0; }}
+            oncompositionstart={() => { composing = true; compositionRecorded = false; lastEditAt = 0; }}
+            oncompositionend={() => { composing = false; lastEditAt = 0; }}
             rows={12}
           ></textarea>
           <div>
@@ -282,7 +345,7 @@
             </button>
           </div>
           {#if rightPane === 'preview'}
-            <SlideTemplateRenderer payload={liveSlide} compact />
+            {#if preview.slide}<SlideTemplateRenderer payload={preview.slide} compact />{/if}
           {:else}
             <div class="ed__src-embed">
               <SourceViewer {sourceVersionId} filename={sourceFilename} {onOpenExternal} onClose={() => (rightPane = 'preview')} />
@@ -291,7 +354,7 @@
         </section>
       {:else if compactPane === 'preview'}
         <section class="k-card ed__pane">
-          <SlideTemplateRenderer payload={liveSlide} compact />
+          {#if preview.slide}<SlideTemplateRenderer payload={preview.slide} compact />{/if}
         </section>
       {:else if compactPane === 'source'}
         <section class="k-card ed__pane ed__pane--flush">

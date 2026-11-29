@@ -188,7 +188,7 @@ pub fn run() {
                                     let my0 = mp.y as i64;
                                     let mx1 = mx0 + ms.width as i64;
                                     let my1 = my0 + ms.height as i64;
-                                    x < mx1 && (x + w_i) > mx0 && y < my1 && (y + h_i) > my0
+                                    x < mx1 && x.saturating_add(w_i) > mx0 && y < my1 && y.saturating_add(h_i) > my0
                                 });
                                 if let Some(mon) = matching_mon {
                                     let mp = mon.position();
@@ -248,6 +248,7 @@ pub fn run() {
             // Background scheduler for auto-backup retention & daily review reminders (60s cadence)
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 interval.tick().await; // skip immediate boot tick
                 loop {
                     interval.tick().await;
@@ -353,6 +354,7 @@ pub fn run() {
             ipc::bootstrap_app,
             ipc::get_dashboard_snapshot,
             ipc::get_search_results,
+            ipc::get_search_page,
             ipc::record_topic_access,
             ipc::register_import_paths,
             ipc::release_import_handles,

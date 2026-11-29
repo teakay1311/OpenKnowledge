@@ -4,7 +4,7 @@ use crate::app_services::import_service::{
 };
 use crate::app_services::learning_service::{DashboardSnapshot, LearningService, SeenSlideRevision, SessionSnapshot};
 use crate::app_services::library_service::{
-    EntityNodeProjection, FolderProjection, ImpactProjection, LibraryService, SearchHitProjection,
+    EntityNodeProjection, FolderProjection, ImpactProjection, LibraryService, SearchHitProjection, SearchCursor, SearchPageProjection,
     SourcePageRender, TopicProjection,
 };
 use crate::app_services::settings_service::{
@@ -12,7 +12,7 @@ use crate::app_services::settings_service::{
 };
 use crate::domain::types::{DomainError, EventEnvelope, Id, IpcResult, TemplatePayload};
 use crate::infra::ai::downloader::{download_and_verify_model, read_checkpoint_durable_bytes};
-use crate::infra::ai::manifest::find_model_manifest;
+use crate::infra::ai::manifest::{find_model_manifest, record_download, DownloadState};
 use crate::infra::ai::runtime::{AiIntent, LocalAiRuntime, ModelTestResult};
 use crate::infra::backup::{BackupCreatedReceipt, RestorePreflightReport};
 use serde::{Deserialize, Serialize};
@@ -149,12 +149,23 @@ fn bind_generation<T>(
 }
 
 fn ok_res<T>(svc: &AppServices, req_id: String, started_in: &str, data: T) -> IpcResult<T> {
-    match svc.boot.db.current_meta() {
-        Ok(m) if m.generation_id == started_in => {
-            IpcResult::ok(req_id, m.generation_id, m.data_revision, m.event_sequence, data)
-        }
-        Ok(m) => IpcResult::err(req_id, m.generation_id, stale_generation()),
-        Err(e) => IpcResult::err(req_id, String::new(), e),
+    use rusqlite::OptionalExtension;
+    let snapshot=svc.boot.db.with_read(Some(started_in),|conn,meta|{
+        let receipt:Option<(i64,i64)>=conn.query_row("SELECT data_revision,sequence FROM operation_log WHERE generation_id=?1 AND request_id=?2",rusqlite::params![started_in,&req_id],|row|Ok((row.get(0)?,row.get(1)?)))
+            .optional().map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
+        Ok(receipt.unwrap_or((meta.data_revision,meta.event_sequence)))
+    });
+    match snapshot {
+        Ok((meta,(revision,sequence)))=>IpcResult::ok(req_id,meta.generation_id,revision,sequence,data),
+        Err(error)=>err_res(svc,req_id,error),
+    }
+}
+
+fn ok_res_at<T>(svc:&AppServices,req_id:String,meta:crate::infra::db::DbMeta,data:T)->IpcResult<T>{
+    match svc.boot.db.current_meta(){
+        Ok(current) if current.generation_id==meta.generation_id=>IpcResult::ok(req_id,meta.generation_id,meta.data_revision,meta.event_sequence,data),
+        Ok(current)=>IpcResult::err(req_id,current.generation_id,stale_generation()),
+        Err(error)=>IpcResult::err(req_id,String::new(),error),
     }
 }
 
@@ -225,8 +236,8 @@ pub async fn get_dashboard_snapshot(
             Err(result) => return result,
         };
         let generation = Some(started_in.clone());
-        match svc.learning.get_dashboard_snapshot(generation.as_deref()) {
-            Ok(snap) => ok_res(&svc, request_id, &started_in, snap),
+        match svc.learning.get_dashboard_snapshot_versioned(generation.as_deref()) {
+            Ok((meta,snap)) => ok_res_at(&svc, request_id, meta, snap),
             Err(e) => err_res(&svc, request_id, e),
         }
     })
@@ -249,12 +260,29 @@ pub async fn get_search_results(
             Err(result) => return result,
         };
         let generation = Some(started_in.clone());
-        match svc.library.search(generation.as_deref(), &query, limit.unwrap_or(20)) {
-            Ok(hits) => ok_res(&svc, request_id, &started_in, hits),
+        match svc.library.search_versioned(generation.as_deref(), &query, limit.unwrap_or(20)) {
+            Ok((meta,hits)) => ok_res_at(&svc, request_id, meta, hits),
             Err(e) => err_res(&svc, request_id, e),
         }
     })
     .await
+}
+
+#[tauri::command]
+pub async fn get_search_page(svc: State<'_, AppServices>, request_id: String, generation: Option<String>,
+    query: String, limit: Option<usize>, cursor: Option<SearchCursor>) -> Result<IpcResult<SearchPageProjection>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+        let started=match bind_generation(&svc,&request_id,generation.as_deref()){Ok(id)=>id,Err(result)=>return result};
+        match svc.library.search_page(Some(&started),&query,limit.unwrap_or(20),cursor.as_ref()) {
+            Ok((meta,page)) => {
+                if svc.boot.db.current_meta().is_ok_and(|current| current.generation_id==meta.generation_id) {
+                    IpcResult::ok(request_id,meta.generation_id,meta.data_revision,meta.event_sequence,page)
+                } else { err_res(&svc,request_id,stale_generation()) }
+            }
+            Err(error)=>err_res(&svc,request_id,error),
+        }
+    }).await
 }
 
 #[tauri::command]
@@ -299,6 +327,10 @@ pub async fn register_import_paths(
         };
         let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
         let handles = svc.import.register_native_paths(&pbufs);
+        if !svc.boot.db.current_meta().is_ok_and(|meta| meta.generation_id == started_in) {
+            svc.import.release_handles(&handles.iter().map(|handle| handle.handle_id.clone()).collect::<Vec<_>>());
+            return err_res(&svc, request_id, stale_generation());
+        }
         ok_res(&svc, request_id, &started_in, handles)
     })
     .await
@@ -360,14 +392,14 @@ pub fn get_task_snapshot(
         Err(result) => return result,
     };
     let generation = Some(started_in.clone());
-    match svc.import.get_task_snapshot(generation.as_deref()) {
-        Ok(jobs) => ok_res(&svc, request_id, &started_in, jobs),
+    match svc.import.get_task_snapshot_versioned(generation.as_deref()) {
+        Ok((meta,jobs)) => ok_res_at(&svc, request_id, meta, jobs),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
 
 #[tauri::command]
-pub fn resolve_duplicate(
+pub async fn resolve_duplicate(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -375,54 +407,60 @@ pub fn resolve_duplicate(
     job_id: String,
     decision: String,
     apply_remaining: bool,
-) -> IpcResult<TaskJobView> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.import.resolve_duplicate_prepare(
-        &request_id,
-        generation.as_deref(),
-        &job_id,
-        &decision,
-        apply_remaining,
-    ) {
-        Ok((view, evs, jobs_to_run)) => {
-            emit_all(&app, evs);
-            spawn_import_worker(app, &svc, jobs_to_run);
-            ok_res(&svc, request_id, &started_in, view)
+) -> Result<IpcResult<TaskJobView>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.import.resolve_duplicate_prepare(
+            &request_id,
+            generation.as_deref(),
+            &job_id,
+            &decision,
+            apply_remaining,
+        ) {
+            Ok((view, evs, jobs_to_run)) => {
+                emit_all(&app, evs);
+                spawn_import_worker(app, &svc, jobs_to_run);
+                ok_res(&svc, request_id, &started_in, view)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn submit_pdf_password(
+pub async fn submit_pdf_password(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     job_id: String,
     password: Option<String>,
     skip: bool,
-) -> IpcResult<TaskJobView> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    match svc
-        .import
-        .submit_pdf_password_prepare(&job_id, password.as_deref(), skip)
-    {
-        Ok((view, evs, should_run)) => {
-            emit_all(&app, evs);
-            if should_run {
-                spawn_import_worker(app, &svc, vec![job_id]);
+) -> Result<IpcResult<TaskJobView>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc
+            .import
+            .submit_pdf_password_prepare(&job_id, password.as_deref(), skip)
+        {
+            Ok((view, evs, should_run)) => {
+                emit_all(&app, evs);
+                if should_run {
+                    spawn_import_worker(app, &svc, vec![job_id]);
+                }
+                ok_res(&svc, request_id, &started_in, view)
             }
-            ok_res(&svc, request_id, &started_in, view)
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
@@ -455,39 +493,45 @@ pub fn retry_import_job(
 }
 
 #[tauri::command]
-pub fn cancel_job(
+pub async fn cancel_job(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     job_id: String,
-) -> IpcResult<TaskJobView> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    match svc.import.cancel_job(&job_id) {
-        Ok((view, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, view)
+) -> Result<IpcResult<TaskJobView>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.import.cancel_job(&job_id) {
+            Ok((view, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, view)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn hide_task_receipt(
+pub async fn hide_task_receipt(
     svc: State<'_, AppServices>,
     request_id: String,
     job_id: String,
-) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    match svc.import.hide_terminal_receipt(&job_id) {
-        Ok(()) => ok_res(&svc, request_id, &started_in, true),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.import.hide_terminal_receipt(&job_id) {
+            Ok(()) => ok_res(&svc, request_id, &started_in, true),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    }).await
 }
 
 #[tauri::command]
@@ -537,8 +581,8 @@ pub fn list_folders(
         Err(result) => return result,
     };
     let generation = Some(started_in.clone());
-    match svc.library.list_folders(generation.as_deref()) {
-        Ok(list) => ok_res(&svc, request_id, &started_in, list),
+    match svc.library.list_folders_versioned(generation.as_deref()) {
+        Ok((meta,list)) => ok_res_at(&svc, request_id, meta, list),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -590,13 +634,16 @@ pub fn rename_folder(
 }
 
 #[tauri::command]
-pub fn delete_folder(
+pub async fn delete_folder(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     folder_id: String,
-) -> IpcResult<Vec<Id>> {
+) -> Result<IpcResult<Vec<Id>>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -609,6 +656,8 @@ pub fn delete_folder(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+
+    }).await
 }
 
 #[tauri::command]
@@ -629,9 +678,9 @@ pub async fn get_library_snapshot(
         let generation = Some(started_in.clone());
         match svc
             .library
-            .get_library_snapshot(generation.as_deref(), folder_id.as_deref(), query.as_deref())
+            .get_library_snapshot_versioned(generation.as_deref(), folder_id.as_deref(), query.as_deref())
         {
-            Ok(list) => ok_res(&svc, request_id, &started_in, list),
+            Ok((meta,list)) => ok_res_at(&svc, request_id, meta, list),
             Err(e) => err_res(&svc, request_id, e),
         }
     })
@@ -654,12 +703,12 @@ pub async fn get_topic_detail(
             Err(result) => return result,
         };
         let generation = Some(started_in.clone());
-        match svc.library.get_topic_detail_with_mode(
+        match svc.library.get_topic_detail_with_mode_versioned(
             generation.as_deref(),
             &topic_id,
             for_editor.unwrap_or(false),
         ) {
-            Ok(p) => ok_res(&svc, request_id, &started_in, p),
+            Ok((meta,p)) => ok_res_at(&svc, request_id, meta, p),
             Err(e) => err_res(&svc, request_id, e),
         }
     })
@@ -722,14 +771,17 @@ pub fn update_topic_metadata(
 }
 
 #[tauri::command]
-pub fn move_topics(
+pub async fn move_topics(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_ids: Vec<Id>,
     destination_folder_id: String,
-) -> IpcResult<Vec<Id>> {
+) -> Result<IpcResult<Vec<Id>>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -745,6 +797,8 @@ pub fn move_topics(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+
+    }).await
 }
 
 #[tauri::command]
@@ -837,6 +891,7 @@ pub fn load_content_draft(
     request_id: String,
     generation: Option<String>,
     entity_id: String,
+    expected_revision_id: Option<String>,
 ) -> IpcResult<Option<TemplatePayload>> {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
@@ -845,9 +900,9 @@ pub fn load_content_draft(
     let generation = Some(started_in.clone());
     match svc
         .library
-        .load_content_draft(generation.as_deref(), &entity_id)
+        .load_content_draft_versioned(generation.as_deref(), &entity_id, expected_revision_id.as_deref())
     {
-        Ok(payload) => ok_res(&svc, request_id, &started_in, payload),
+        Ok((meta,payload)) => ok_res_at(&svc, request_id, meta, payload),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -860,6 +915,7 @@ pub fn save_content_draft(
     generation: Option<String>,
     entity_id: String,
     payload: TemplatePayload,
+    expected_revision_id: Option<String>,
 ) -> IpcResult<Id> {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
@@ -868,7 +924,7 @@ pub fn save_content_draft(
     let generation = Some(started_in.clone());
     match svc
         .library
-        .save_content_draft(&request_id, generation.as_deref(), &entity_id, &payload)
+        .save_content_draft_checked(&request_id, generation.as_deref(), &entity_id, &payload,expected_revision_id.as_deref())
     {
         Ok((did, evs)) => {
             emit_all(&app, evs);
@@ -879,7 +935,7 @@ pub fn save_content_draft(
 }
 
 #[tauri::command]
-pub fn publish_content_revision(
+pub async fn publish_content_revision(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -887,7 +943,11 @@ pub fn publish_content_revision(
     entity_id: String,
     title: String,
     payload: TemplatePayload,
-) -> IpcResult<EntityNodeProjection> {
+    expected_revision_id: Option<String>,
+) -> Result<IpcResult<EntityNodeProjection>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -895,7 +955,7 @@ pub fn publish_content_revision(
     let generation = Some(started_in.clone());
     match svc
         .library
-        .publish_content_revision(&request_id, generation.as_deref(), &entity_id, &title, &payload)
+        .publish_content_revision_checked(&request_id, generation.as_deref(), &entity_id, &title, &payload,expected_revision_id.as_deref())
     {
         Ok((p, evs)) => {
             emit_all(&app, evs);
@@ -903,43 +963,51 @@ pub fn publish_content_revision(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+
+    }).await
 }
 
 #[tauri::command]
-pub fn detach_source(
+pub async fn detach_source(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_id: String,
     source_version_id: String,
-) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc
-        .library
-        .detach_source(&request_id, generation.as_deref(), &topic_id, &source_version_id)
-    {
-        Ok((ok, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, ok)
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .library
+            .detach_source(&request_id, generation.as_deref(), &topic_id, &source_version_id)
+        {
+            Ok((ok, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, ok)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn resolve_review_issue(
+pub async fn resolve_review_issue(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     issue_id: String,
     action: String,
-) -> IpcResult<bool> {
+) -> Result<IpcResult<bool>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -955,6 +1023,8 @@ pub fn resolve_review_issue(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+
+    }).await
 }
 
 #[tauri::command]
@@ -1166,7 +1236,7 @@ pub fn complete_chapter_summary(
 }
 
 #[tauri::command]
-pub fn start_or_resume_session(
+pub async fn start_or_resume_session(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1180,13 +1250,18 @@ pub fn start_or_resume_session(
     max_count: Option<usize>,
     resume_session_id: Option<String>,
     resume_only: Option<bool>,
-) -> IpcResult<SessionSnapshot> {
+    force_new: Option<bool>,
+    retry_source_session_id: Option<String>,
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
     };
     let generation = Some(started_in.clone());
-    match svc.learning.start_or_resume_session_with_policy(
+    match svc.learning.start_or_resume_session_with_options(
         &request_id,
         generation.as_deref(),
         &scope_kind,
@@ -1198,6 +1273,8 @@ pub fn start_or_resume_session(
         max_count,
         resume_session_id.as_deref(),
         resume_only.unwrap_or(false),
+        force_new.unwrap_or(false),
+        retry_source_session_id.as_deref(),
     ) {
         Ok((s, evs)) => {
             emit_all(&app, evs);
@@ -1205,6 +1282,8 @@ pub fn start_or_resume_session(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+
+    }).await
 }
 
 #[tauri::command]
@@ -1556,8 +1635,8 @@ pub fn get_settings_snapshot(
         Err(result) => return result,
     };
     let generation = Some(started_in.clone());
-    match svc.settings.get_versioned_settings(generation.as_deref()) {
-        Ok(m) => ok_res(&svc, request_id, &started_in, m),
+    match svc.settings.settings_versioned_snapshot(generation.as_deref()) {
+        Ok((meta,m)) => ok_res_at(&svc, request_id, meta, m),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -1834,8 +1913,8 @@ pub fn get_delete_knowledge_impact(
         Err(result) => return result,
     };
     let generation = Some(started_in.clone());
-    match svc.settings.get_delete_knowledge_impact(generation.as_deref()) {
-        Ok(imp) => ok_res(&svc, request_id, &started_in, imp),
+    match svc.settings.get_delete_knowledge_impact_versioned(generation.as_deref()) {
+        Ok((meta,imp)) => ok_res_at(&svc, request_id, meta, imp),
         Err(e) => err_res(&svc, request_id, e),
     }
 }
@@ -1890,8 +1969,8 @@ pub async fn get_model_catalog(
             Err(result) => return result,
         };
         let generation = Some(started_in.clone());
-        match svc.settings.get_model_catalog(generation.as_deref()) {
-            Ok(rows) => ok_res(&svc, request_id, &started_in, rows),
+        match svc.settings.get_model_catalog_versioned(generation.as_deref()) {
+            Ok((meta,rows)) => ok_res_at(&svc, request_id, meta, rows),
             Err(e) => err_res(&svc, request_id, e),
         }
     })
@@ -1907,12 +1986,15 @@ impl Drop for AtomicFlagGuard {
 }
 
 #[tauri::command]
-pub fn start_model_download(
+pub async fn start_model_download(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     model_id: String,
-) -> IpcResult<bool> {
+) -> Result<IpcResult<bool>, String> {
+    let svc=svc.inner().clone();
+    run_blocking(request_id.clone(),move|| {
+
     let started_in = match bind_generation(&svc, &request_id, None) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1949,15 +2031,7 @@ pub fn start_model_download(
         "model_download_start",
         &json!({ "model_id": entry.id }),
         |ctx| {
-            ctx.tx
-                .execute(
-                    "INSERT INTO model_installations
-                     (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, last_error, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'downloading', 'unchecked', 'absent', 'unknown', 0, NULL, ?5)
-                     ON CONFLICT(model_id) DO UPDATE SET transfer_state = 'downloading', last_error = NULL, updated_at = excluded.updated_at",
-                    rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, start_now],
-                )
-                .map_err(|err| DomainError::new("COMMIT_FAILED", err.to_string(), true))?;
+            record_download(&ctx.tx,entry,DownloadState::Downloading,start_now)?;
             Ok(())
         },
     ) {
@@ -1970,6 +2044,7 @@ pub fn start_model_download(
     let pause = svc.dl_pause.clone();
     let cancel = svc.dl_cancel.clone();
     let app_clone = app.clone();
+    let cleanup_lock = svc.dl_cleanup_lock.clone();
 
     tauri::async_runtime::spawn(async move {
         let _busy_guard = busy_guard;
@@ -1987,7 +2062,7 @@ pub fn start_model_download(
             entry,
             None,
             pause,
-            cancel,
+            cancel.clone(),
             |prog| {
                 let _ = app_clone.emit(
                     DOMAIN_EVENT_CHANNEL,
@@ -2010,29 +2085,23 @@ pub fn start_model_download(
         )
         .await;
 
-        let ok = res.is_ok();
-        let err_info = res.err().map(|e| (e.code, e.message_key));
-        let err_code_out = err_info.as_ref().map(|(c, _)| c.clone());
         let db_boot = boot.clone();
-        let (db_events, end_meta) = tokio::task::spawn_blocking(move || -> (Vec<EventEnvelope<Value>>, Option<crate::infra::db::DbMeta>) {
+        let (db_events, end_meta, err_code_out) = tokio::task::spawn_blocking(move || {
+            let _cleanup = cleanup_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Keep cancellation, result persistence and releasing busy in one critical section.
+            let res = crate::infra::ai::downloader::settle_download(res,cancel.load(Ordering::SeqCst),&downloads_dir,entry);
+            let err_info = res.err().map(|e| (e.code,e.message_key));
+            let err_code_out = err_info.as_ref().map(|(code,_)| code.clone());
             let now = chrono::Utc::now().timestamp_millis();
             let evs = match err_info {
                 None => {
                     let write_res = db_boot.db.with_write(
                         "",
-                        None,
+                        Some(&gen_id),
                         "model_download_complete",
                         &json!({ "model_id": entry.id }),
                         |ctx| {
-                            ctx.tx
-                                .execute(
-                                    "INSERT INTO model_installations
-                                     (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4, 'complete', 'valid', 'present', 'compatible', ?4, ?5)
-                                     ON CONFLICT(model_id) DO UPDATE SET transfer_state = 'complete', integrity_state = 'valid', installation_state = 'present', compatibility_state = 'compatible', durable_bytes = excluded.durable_bytes, last_error = NULL, updated_at = excluded.updated_at",
-                                    rusqlite::params![entry.id, entry.revision, entry.sha256, entry.expected_bytes as i64, now],
-                                )
-                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            record_download(&ctx.tx,entry,DownloadState::Complete,now)?;
                             // First verified model selected automatically, keeping ai.enabled = false (Spec F §8.2)
                             let cur_sel: Option<String> = ctx
                                 .tx
@@ -2074,36 +2143,9 @@ pub fn start_model_download(
                         "model_download_error",
                         &json!({ "model_id": entry.id, "state": st }),
                         |ctx| {
-                            let integ_val = integ.unwrap_or("unchecked");
-                            let compat_val = compat.unwrap_or("unknown");
-                            ctx.tx
-                                .execute(
-                                    "INSERT INTO model_installations
-                                     (model_id, manifest_revision, expected_sha256, expected_bytes, transfer_state, integrity_state, installation_state, compatibility_state, durable_bytes, last_error, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'absent', ?7, ?8, ?9, ?10)
-                                     ON CONFLICT(model_id) DO UPDATE SET
-                                       transfer_state = excluded.transfer_state,
-                                       integrity_state = COALESCE(?11, model_installations.integrity_state),
-                                       compatibility_state = COALESCE(?12, model_installations.compatibility_state),
-                                       durable_bytes = excluded.durable_bytes,
-                                       last_error = excluded.last_error,
-                                       updated_at = excluded.updated_at",
-                                    rusqlite::params![
-                                        entry.id,
-                                        entry.revision,
-                                        entry.sha256,
-                                        entry.expected_bytes as i64,
-                                        st,
-                                        integ_val,
-                                        compat_val,
-                                        durable_bytes as i64,
-                                        &msg,
-                                        now,
-                                        integ,
-                                        compat,
-                                    ],
-                                )
-                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                            record_download(&ctx.tx,entry,DownloadState::Failed {
+                                transfer:st,integrity:integ,compatibility:compat,durable:durable_bytes,error:&msg,
+                            },now)?;
                             Ok(())
                         },
                     );
@@ -2111,12 +2153,14 @@ pub fn start_model_download(
                 }
             };
             let meta = db_boot.db.current_meta().ok();
-            (evs, meta)
+            drop(_model_guard);
+            drop(_busy_guard);
+            (evs, meta, err_code_out)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_|(Vec::new(),None,Some(String::from("INTERNAL_ERROR"))));
 
-        drop(_busy_guard);
+        let ok = err_code_out.is_none();
         let settings_updated = db_events.iter().any(|e| e.event_type == "settings.changed");
         let end_gen = end_meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default();
         emit_all(&app_clone, db_events);
@@ -2137,6 +2181,8 @@ pub fn start_model_download(
     });
 
     ok_res(&svc, request_id, &started_in, true)
+
+    }).await
 }
 
 #[tauri::command]
@@ -2161,7 +2207,7 @@ pub async fn cancel_model_download(
             Ok(id) => id,
             Err(result) => return result,
         };
-        let _cleanup_guard = svc.dl_cleanup_lock.lock();
+        let _cleanup_guard = svc.dl_cleanup_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         svc.dl_cancel.store(true, Ordering::SeqCst);
         // When cancelling a paused/errored/idle download, immediately clean up leftover .part/.ckpt.json files (H-19)
         if !svc.dl_busy.load(Ordering::SeqCst) {
@@ -2295,4 +2341,27 @@ mod wave6_notification_tests {
   assert_eq!(task_notification_text("en",true,"Tên riêng.md").1,"Could not import Tên riêng.md");
   assert_eq!(task_notification_text("vi",true,"Tên riêng.md").1,"Không thể nhập Tên riêng.md");
  }
+}
+
+#[cfg(test)]
+mod antigravity_envelope_tests {
+    use super::*;
+    #[test]
+    fn reg_b27_mutation_replay_uses_its_receipt_revision() {
+        let dir=tempfile::tempdir().unwrap();let boot=Arc::new(AppBootstrap::start(&dir.path().join("data"),&dir.path().join("cache")).unwrap());let svc=AppServices::new(boot);
+        let generation=svc.boot.db.current_meta().unwrap().generation_id;
+        let(body,_)=svc.library.create_topic("original-write",Some(&generation),"First","",None).unwrap();let expected=svc.boot.db.current_meta().unwrap().data_revision;
+        svc.library.create_topic("later-write",Some(&generation),"Later","",None).unwrap();
+        let reply=ok_res(&svc,"original-write".into(),&generation,body);
+        if let IpcResult::Ok{data_revision,..}=reply{assert_eq!(data_revision,expected);}else{panic!("unexpected mutation error");}
+    }
+    #[test]
+    fn reg_b27_read_envelope_keeps_snapshot_revision_across_an_interleaved_commit() {
+        let dir=tempfile::tempdir().unwrap();let boot=Arc::new(AppBootstrap::start(&dir.path().join("data"),&dir.path().join("cache")).unwrap());let svc=AppServices::new(boot);
+        let (meta,body)=svc.settings.settings_versioned_snapshot(None).unwrap();let generation=svc.boot.db.current_meta().unwrap().generation_id;
+        svc.library.create_topic("interleaving",Some(&generation),"Another commit","",None).unwrap();
+        let expected=body.data_revision;
+        let reply=ok_res_at(&svc,"read".into(),meta,body);
+        if let IpcResult::Ok{data_revision,..}=reply{assert_eq!(data_revision,expected);}else{panic!("unexpected read error");}
+    }
 }

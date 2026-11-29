@@ -305,7 +305,14 @@ export async function invokeIpc<T>(
   }
 
   const isTransition = command === 'restore_backup' || command === 'delete_all_knowledge';
-  const stale = () => error('STALE_GENERATION', 'database generation changed', true);
+  const stale = (discarded?: IpcResult<T>) => {
+    if (command === 'register_import_paths' && discarded?.status === 'ok' && Array.isArray(discarded.data)) {
+      const handleIds = discarded.data.flatMap(row => row && typeof row.handle_id === 'string' ? [row.handle_id] : []);
+      if (handleIds.length) void import('@tauri-apps/api/core').then(({invoke}) =>
+        invoke('release_import_handles', {requestId:generateRequestId(),handleIds})).catch(() => {});
+    }
+    return error('STALE_GENERATION', 'database generation changed', true);
+  };
   if (reconciliation) await reconciliation.catch(() => null);
   const startedIn = currentGenerationId;
   const startedAt = generationEpoch;
@@ -325,14 +332,15 @@ export async function invokeIpc<T>(
   }
 
   if (isTransition && res.status === 'ok' && res.database_generation_id) {
+    if (res.previous_generation !== startedIn) return stale(res);
     const pending = confirmDatabaseTransition(res.previous_generation, res.database_generation_id, res.data_revision ?? 0);
     if (pending) await pending.catch(() => null);
     return res.database_generation_id === currentGenerationId ? res : stale();
   }
-  if (startedAt !== generationEpoch || reconciliation) return stale();
+  if (startedAt !== generationEpoch || reconciliation) return stale(res);
   if (res.database_generation_id && startedIn && res.database_generation_id !== startedIn) {
     if (!retiredGenerations.has(res.database_generation_id)) void bootstrapApp(true).catch(() => {});
-    return stale();
+    return stale(res);
   }
   if (res.status === 'ok' && typeof res.data_revision === 'number') {
     currentDataRevision = Math.max(currentDataRevision, res.data_revision);
@@ -362,7 +370,8 @@ export function bootstrapApp(resync = false): Promise<BootstrapInfo | null> {
   if (!isTauriRuntime()) return Promise.resolve(null);
   if (resync) generationEpoch++;
   if (reconciliation) return reconciliation;
-  reconciliation = (async () => {
+  let task!: Promise<BootstrapInfo | null>;
+  task = (async () => {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       let startedAt: number;
@@ -374,16 +383,16 @@ export function bootstrapApp(resync = false): Promise<BootstrapInfo | null> {
       if (res.status !== 'ok' || !res.data) return null;
       currentDataDir = res.data.data_dir;
       // Clear before notifying listeners so new snapshots can start immediately.
-      reconciliation = null;
+      if (reconciliation === task) { reconciliation = null; pendingTransitions.clear(); }
       adoptGeneration(res.data.database_generation_id, res.data.data_revision);
       return res.data;
     } catch (error) {
       if (error instanceof IpcCallError) throw error;
       throw new IpcCallError({code:'INTERNAL_ERROR',message_key:'INTERNAL_ERROR',retryable:true,details:{transport:true}});
     } finally {
-      reconciliation = null;
-      pendingTransitions.clear();
+      if (reconciliation === task) { reconciliation = null; pendingTransitions.clear(); }
     }
   })();
-  return reconciliation;
+  reconciliation = task;
+  return task;
 }

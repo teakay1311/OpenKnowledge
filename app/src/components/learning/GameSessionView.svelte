@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import type { GameRoundData, GameTemplateId } from '../../lib/types/domain';
   import GameTemplateRenderer, { type GameVisualMode } from '../templates/GameTemplateRenderer.svelte';
   import Icon from '../primitives/Icon.svelte';
@@ -26,7 +30,7 @@
   let {
     view,
     showFourGames = false,
-    chapterLabel = 'Chương 1',
+    chapterLabel = t('Chương 1'),
     roundData,
     roundKey,
     visualMode = 'before',
@@ -51,26 +55,26 @@
   }[]>([
     {
       id: 'G-T01',
-      title: 'Ghép cặp',
-      meta: gameCounts?.['G-T01'] !== undefined ? `${gameCounts['G-T01']} bộ ghép cặp` : '12 cặp khả dụng',
+      title: t('Ghép cặp'),
+      meta: gameCounts?.['G-T01'] !== undefined ? t(`${gameCounts['G-T01']} bộ ghép cặp`) : t('12 cặp khả dụng'),
       badge: '1 · 2',
     },
     {
       id: 'G-T02',
-      title: 'Sắp xếp',
-      meta: gameCounts?.['G-T02'] !== undefined ? `${gameCounts['G-T02']} bộ trình tự` : '4 bộ trình tự khả dụng',
+      title: t('Sắp xếp'),
+      meta: gameCounts?.['G-T02'] !== undefined ? t(`${gameCounts['G-T02']} bộ trình tự`) : t('4 bộ trình tự khả dụng'),
       badge: '1 2 3',
     },
     {
       id: 'G-T03',
-      title: 'Tìm đáp án',
-      meta: gameCounts?.['G-T03'] !== undefined ? `${gameCounts['G-T03']} câu hỏi` : '20 câu hỏi khả dụng',
+      title: t('Tìm đáp án'),
+      meta: gameCounts?.['G-T03'] !== undefined ? t(`${gameCounts['G-T03']} câu hỏi`) : t('20 câu hỏi khả dụng'),
       badge: 'A B C',
     },
     {
       id: 'G-T04',
-      title: 'Hoàn thiện kiến thức',
-      meta: gameCounts?.['G-T04'] !== undefined ? `${gameCounts['G-T04']} câu hoàn thiện` : '8 câu hoàn thiện khả dụng',
+      title: t('Hoàn thiện kiến thức'),
+      meta: gameCounts?.['G-T04'] !== undefined ? t(`${gameCounts['G-T04']} câu hoàn thiện`) : t('8 câu hoàn thiện khả dụng'),
       badge: 'Prompt',
     },
   ]);
@@ -81,8 +85,8 @@
 {#if view === 'select'}
   <div class="game-select" class:game-select--compact={compact} data-testid="game-selector-view">
     <header class="game-select__head">
-      <h1 class="t-page-title">Chọn trò chơi</h1>
-      <p class="t-body-sm t-text-muted">{chapterLabel} · Kiến thức đã học</p>
+      <h1 class="t-page-title">{t("Chọn trò chơi")}</h1>
+      <p class="t-body-sm t-text-muted">{chapterLabel} {t("· Kiến thức đã học")}</p>
     </header>
 
     <div class="game-select__grid" class:game-select__grid--four={showFourGames}>
@@ -119,7 +123,7 @@
           <div class="game-card__title">{g.title}</div>
           <div class="t-caption t-text-muted">{g.meta}</div>
           <div class="game-card__cta">
-            Bắt đầu chơi
+            {t("Bắt đầu chơi")}
             <Icon name="arrow-right" size={14} />
           </div>
         </button>
@@ -130,7 +134,7 @@
   <div class="game-play" data-testid="game-play-view">
     {#if totalRounds && totalRounds > 1}
       <div class="t-caption t-text-muted" style="text-align: right; max-width: 880px; width: 100%; margin: 0 auto 8px;">
-        Vòng {Math.min(totalRounds, (roundIndex ?? 0) + 1)} / {totalRounds}
+        {t("Vòng")} {Math.min(totalRounds, (roundIndex ?? 0) + 1)} / {totalRounds}
       </div>
     {/if}
     <GameTemplateRenderer
@@ -148,7 +152,7 @@
   </div>
 {:else}
   <div class="game-select" data-testid="game-empty-view">
-    <p class="t-body-sm t-text-muted">Chưa có vòng chơi khả dụng cho trò chơi này.</p>
+    <p class="t-body-sm t-text-muted">{t("Chưa có vòng chơi khả dụng cho trò chơi này.")}</p>
   </div>
 {/if}
 

@@ -109,7 +109,7 @@ impl BlobStore {
         let size_before = meta_before.len();
         let mtime_before = meta_before.modified().ok();
 
-        let parent = external_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = external_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let name = external_path.file_name().ok_or_else(|| DomainError::invalid_input("path", "missing filename"))?;
         let parent = fs::canonicalize(parent).map_err(|e| DomainError::new("PERMISSION_DENIED", e.to_string(), false))?;
         let mut src = crate::infra::safe_file::open_regular_beneath(&parent, Path::new(name))
@@ -308,15 +308,25 @@ impl BlobStore {
     }
 
     pub fn gc_unpinned_orphan(&self, sha256: &str) -> Result<GcOutcome, DomainError> {
+        Ok(self.with_unpinned_source(sha256, |path| self.remove_unpinned_source_file(path))?
+            .unwrap_or(GcOutcome::Pinned))
+    }
+
+    /// The callback must not acquire the pin mutex again. DB callers hold the writer first.
+    pub(crate) fn with_unpinned_source<T>(&self, sha256: &str, work: impl FnOnce(&Path) -> Result<T, DomainError>) -> Result<Option<T>, DomainError> {
         let sha = Self::normalize_sha256_hex(sha256)?;
         let pins = self
             .pins
             .lock()
             .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob pin lock poisoned", true))?;
         if pins.get(&sha).copied().unwrap_or(0) > 0 {
-            return Ok(GcOutcome::Pinned);
+            return Ok(None);
         }
         let path = self.sources_dir().join(&sha);
+        work(&path).map(Some)
+    }
+
+    pub(crate) fn remove_unpinned_source_file(&self, path: &Path) -> Result<GcOutcome, DomainError> {
         if fs::symlink_metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
             fs::remove_file(&path)
                 .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", e.to_string(), true))?;
@@ -338,6 +348,23 @@ pub enum GcOutcome {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn postrelease_stages_a_relative_filename_without_a_parent() {
+        if std::env::var_os("KNOWLEDGE_RELATIVE_SOURCE_CHILD").is_some() {
+            let store = BlobStore::new(Path::new("isolated-storage")).unwrap();
+            let blob = store.stage_external_file(Path::new("doc.txt")).unwrap();
+            assert_eq!(fs::read(blob.absolute_path).unwrap(), b"relative document");
+            return;
+        }
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join("doc.txt"), b"relative document").unwrap();
+        // Run in a child so changing cwd cannot interfere with other parallel tests.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "infra::blob_store::tests::postrelease_stages_a_relative_filename_without_a_parent"])
+            .env("KNOWLEDGE_RELATIVE_SOURCE_CHILD", "1").current_dir(directory.path()).status().unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn blob_store_dedups_by_sha256_and_honors_pins() {

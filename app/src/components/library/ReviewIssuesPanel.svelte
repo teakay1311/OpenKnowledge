@@ -12,23 +12,25 @@
   interface Props {
     issues: readonly ReviewIssueItem[];
     onOpenEditor: (issue: ReviewIssueItem) => void;
+    onDismissProposal?: (issue: ReviewIssueItem) => Promise<void>;
     onApplySelected: (ids: string[]) => void;
     onClose: () => void;
   }
 
-  let { issues, onOpenEditor, onApplySelected, onClose }: Props = $props();
+  let { issues, onOpenEditor, onDismissProposal, onApplySelected, onClose }: Props = $props();
 
   let typeFilter = $state('all');
   let reasonFilter = $state('all');
   let selectedIds = $state<string[]>([]);
+  let dismissingId = $state<string | null>(null);
   let comparingId = $state<string | null>(null);
   let initialized = false;
 
   $effect(() => {
-    const validIds = new Set(issues.map((i) => i.id));
     if (!initialized) {
       initialized = true;
       selectedIds = issues.filter((i) => i.selected).map((i) => i.id);
+      comparingId = filtered.find((i) => i.kind === 'proposal')?.id ?? null;
     } else {
       const visibleIds = new Set(filtered.map((i) => i.id));
       const current = untrack(() => selectedIds);
@@ -38,10 +40,7 @@
       }
     }
     const curComparing = untrack(() => comparingId);
-    if (!curComparing || !validIds.has(curComparing)) {
-      const firstProp = issues.find((i) => i.kind === 'proposal');
-      comparingId = firstProp ? firstProp.id : null;
-    }
+    if (curComparing && !filtered.some((i) => i.id === curComparing)) comparingId = null;
   });
 
   const filtered = $derived(
@@ -53,6 +52,13 @@
     }),
   );
   const comparingItem = $derived(issues.find((i) => i.id === comparingId) ?? null);
+
+  async function dismissProposal(issue: ReviewIssueItem) {
+    if (!onDismissProposal || dismissingId) return;
+    dismissingId = issue.id;
+    try { await onDismissProposal(issue); }
+    finally { dismissingId = null; }
+  }
 
   function toggleSelect(id: string) {
     if (selectedIds.includes(id)) {
@@ -118,6 +124,13 @@
           >
             {t("So sánh")}
           </Button>
+          {#if onDismissProposal}
+            <Button variant="secondary" size="sm" disabled={Boolean(dismissingId)}
+              actionId={issue.oldText ? 'UI-015.keep-old' : 'UI-015.discard-proposal'}
+              entityId={issue.id} onclick={() => void dismissProposal(issue)}>
+              {t(issue.oldText ? 'Giữ bản cũ' : 'Bỏ đề xuất')}
+            </Button>
+          {/if}
         {:else}
           <Button
             variant="secondary"
@@ -130,6 +143,8 @@
           </Button>
         {/if}
       </div>
+    {:else}
+      <p class="t-body-sm t-text-muted">{t('Không còn mục cần kiểm tra.')}</p>
     {/each}
   </div>
 

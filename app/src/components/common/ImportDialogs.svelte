@@ -33,27 +33,31 @@
     onAction,
     onClose,
   }: Props = $props();
+  const topicName = $derived(existingTopicTitle.replace(/^(?:Duplicate of:|Trùng với:)\s*/i, ''));
 
   let dupChoice = $state<'skip' | 'independent'>('skip');
   let applyRemaining = $state(false);
   let password = $state('');
   let submitting = $state(false);
+  let actionSequence = 0;
 
   const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
 
   async function runAction(action: string, payload?: Record<string, unknown>) {
     if (submitting) return;
+    const sequence = ++actionSequence;
     submitting = true;
     try {
       await onAction(action, payload);
     } finally {
-      submitting = false;
+      if (sequence === actionSequence) submitting = false;
     }
   }
 
   $effect(() => {
     void jobId;
     void filename;
+    actionSequence += 1;
     dupChoice = 'skip';
     applyRemaining = false;
     password = '';
@@ -65,9 +69,9 @@
   <ModalDialog closeDisabled={submitting} title={isEn ? 'Document already exists' : 'Tài liệu đã tồn tại'} width={520} popId="POP-03" {inlinePreview} onClose={onClose}>
     <p class="idlg-desc">
       {#if isEn}
-        <strong>{filename}</strong> has the same content as an existing document in <strong>{existingTopicTitle}</strong>.
+        <strong>{filename}</strong> has the same content as an existing document in <strong>{topicName}</strong>.
       {:else}
-        <strong>{filename}</strong> có cùng nội dung với tài liệu đã nhập trong chủ đề <strong>{existingTopicTitle}</strong>.
+        <strong>{filename}</strong> có cùng nội dung với tài liệu đã nhập trong chủ đề <strong>{topicName}</strong>.
       {/if}
     </p>
     <div class="idlg-radios">

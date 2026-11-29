@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import type { SlideItem, SlidePayloadSummary } from '../../lib/types/domain';
   import SlideTemplateRenderer from '../templates/SlideTemplateRenderer.svelte';
   import Button from '../primitives/Button.svelte';
@@ -36,6 +40,7 @@
   }: Props = $props();
 
   let completing = $state(false);
+  let showReadHint = $state(false);
   let visitedMap = $state<Record<string, boolean>>({});
   let lastLessonKey: string | undefined;
   let checkVisibleSlide: (() => void) | undefined;
@@ -103,6 +108,10 @@
     checkVisibleSlide?.();
   }
 
+  $effect(() => {
+    if (mode !== 'slide' || !activeSlide || wasSeen(activeSlide)) showReadHint = false;
+  });
+
   function goPrev() {
     captureVisibleSlide();
     if (mode === 'summary') {
@@ -124,7 +133,10 @@
     captureVisibleSlide();
     if (isLastSlide) {
       if (mode === 'slide') {
-        if (goToFirstUnread()) return;
+        if (goToFirstUnread()) {
+          showReadHint = Boolean(activeSlide && !wasSeen(activeSlide));
+          return;
+        }
       }
       if (completing) return;
       completing = true;
@@ -139,9 +151,9 @@
   }
 
   function slideStatusLabel(slide: SlideItem, idx: number): string {
-    if (idx === safeIndex) return 'Đang xem';
-    if (wasSeen(slide)) return 'Đã xem';
-    return 'Chưa xem';
+    if (idx === safeIndex) return t('Đang xem');
+    if (wasSeen(slide)) return t('Đã xem');
+    return t('Chưa xem');
   }
 </script>
 
@@ -156,14 +168,17 @@
     </div>
   {:else if mode === 'slide' && !hasSlides}
     <div class="k-card slide-session__empty">
-      <p class="t-body-sm t-text-muted">Bài học này chưa có slide để hiển thị.</p>
+      <p class="t-body-sm t-text-muted">{t("Bài học này chưa có slide để hiển thị.")}</p>
     </div>
   {/if}
 
+  {#if showReadHint}
+    <p class="t-caption t-text-muted" role="status">{t('Cuộn đến cuối Slide để đánh dấu đã xem.')}</p>
+  {/if}
   <footer class="slide-session__footer">
     <Button variant="secondary" disabled={!hasSlides || (mode === 'slide' && safeIndex === 0)} onclick={goPrev}>
       <Icon name="arrow-left" size={14} />
-      Trước
+      {t("Trước")}
     </Button>
 
     <button
@@ -171,10 +186,10 @@
       class="slide-session__counter t-tabular"
       disabled={mode !== 'slide' || !hasSlides}
       onclick={() => onToggleNav?.(!navOpen)}
-      aria-label="Mở danh sách slide"
+      aria-label={t("Mở danh sách slide")}
     >
       {#if mode === 'summary'}
-        Tổng kết · 1/1
+        {t("Tổng kết · 1/1")}
       {:else if !hasSlides}
         Slide 0 / 0
       {:else}
@@ -184,11 +199,11 @@
 
     <Button variant="primary" disabled={completing || (mode === 'slide' && !hasSlides)} onclick={() => void goNext()}>
       {#if mode === 'summary'}
-        Hoàn thành nội dung
+        {t("Hoàn thành nội dung")}
       {:else if isLastSlide}
-        Hoàn thành bài
+        {t("Hoàn thành bài")}
       {:else}
-        Tiếp theo
+        {t("Tiếp theo")}
         <Icon name="arrow-right" size={14} />
       {/if}
     </Button>
@@ -196,7 +211,7 @@
 </div>
 
 {#if navOpen}
-  <SidePanel title="Danh sách Slide" width={360} onClose={() => onToggleNav?.(false)}>
+  <SidePanel title={t("Danh sách Slide")} width={360} onClose={() => onToggleNav?.(false)}>
     <div class="slide-nav-list" data-testid="slide-nav-panel">
       {#each slides as slide, idx}
         {@const status = slideStatusLabel(slide, idx)}
@@ -213,8 +228,8 @@
           <span class="slide-nav-row__title">{idx + 1}. {slide.title}</span>
           <span
             class="t-caption"
-            class:slide-nav-row__status--active={status === 'Đang xem'}
-            class:t-text-muted={status !== 'Đang xem'}
+            class:slide-nav-row__status--active={status === t('Đang xem')}
+            class:t-text-muted={status !== t('Đang xem')}
           >
             {status}
           </span>

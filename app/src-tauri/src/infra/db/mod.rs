@@ -185,9 +185,11 @@ impl DbManager {
             let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(recovery_required)?;
             let _ = conn.busy_timeout(Duration::from_millis(5000));
-            if read_meta(&conn).map_err(|e| recovery_required(e.message_key))?.generation_id
-                != pointer.database_generation_id
-            {
+            let meta = read_meta(&conn).map_err(|e| recovery_required(e.message_key))?;
+            if meta.schema_version < 1 || meta.schema_version > CURRENT_SCHEMA_VERSION {
+                return Err(DomainError::new("SCHEMA_UNSUPPORTED", "Database schema is not supported by this application.", false));
+            }
+            if meta.generation_id != pointer.database_generation_id {
                 return Err(recovery_required("root pointer generation does not match database"));
             }
             configure_connection(&conn)?;
@@ -378,38 +380,7 @@ impl DbManager {
         let result = f(&mut ctx)?;
         let now = WriteContext::now_ms();
 
-        // Persist updated db_meta
-        if ctx.mutated {
-            ctx.tx
-                .execute(
-                    "UPDATE db_meta
-                     SET data_revision = ?1, event_sequence = ?2, updated_at = ?3
-                     WHERE singleton = 1",
-                    params![ctx.data_revision, ctx.event_sequence, now],
-                )
-                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-        }
-
-        // Persist outbox events in same transaction
-        for ev in &ctx.pending_events {
-            let ev_payload = serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".into());
-            ctx.tx
-                .execute(
-                    "INSERT INTO event_outbox
-                     (sequence, event_id, event_type, generation_id, data_revision, payload_json, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        ev.sequence,
-                        &ev.event_id,
-                        &ev.event_type,
-                        &ev.database_generation_id,
-                        ev.data_revision,
-                        ev_payload,
-                        now
-                    ],
-                )
-                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-        }
+        persist_write_metadata(&ctx)?;
 
         // Persist idempotency receipt
         if !request_id.is_empty() {
@@ -634,27 +605,84 @@ impl DbManager {
         let blob_guard = blobs
             .read()
             .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "blob store lock poisoned", true))?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
         let mut removed = 0usize;
         for sha in &candidates {
-            if blob_guard.gc_unpinned_orphan(sha)? == crate::infra::blob_store::GcOutcome::Pinned {
-                continue;
-            }
-            tx.execute(
-                "UPDATE document_versions SET blob_sha256 = NULL, is_missing = 1 WHERE blob_sha256 = ?1",
-                [sha],
-            )
-            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-            tx.execute("DELETE FROM source_blobs WHERE sha256 = ?1", [sha])
-                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-            removed += 1;
+            // Keep writer -> blob -> pin lock order through both commits and unlink.
+            let done = blob_guard.with_unpinned_source(sha, |path| {
+                {
+                let meta = read_meta(&conn)?;
+                let tx = conn.transaction().map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                let mut ctx = WriteContext { tx, generation_id: meta.generation_id,
+                    data_revision: meta.data_revision, event_sequence: meta.event_sequence,
+                    pending_events: Vec::new(), mutated: false };
+                let versions: Vec<String> = {
+                    let mut st = ctx.tx.prepare("SELECT id FROM document_versions WHERE blob_sha256=?1")
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let rows = st.query_map([sha], |r| r.get(0))
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                };
+                let refs = ctx.tx.execute(
+                    "UPDATE source_references SET availability='missing' WHERE availability!='missing'
+                     AND source_version_id IN (SELECT id FROM document_versions WHERE blob_sha256=?1)", [sha])
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                let docs = ctx.tx.execute("UPDATE document_versions SET blob_sha256=NULL,is_missing=1 WHERE blob_sha256=?1", [sha])
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                if refs + docs > 0 {
+                    ctx.emit_event("library.metadata_changed", json!({"subtype":"source_availability_changed","source_version_ids":versions}));
+                }
+                persist_write_metadata(&ctx)?;
+                let WriteContext { tx, .. } = ctx;
+                tx.commit().map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                }
+                // gc_pending is durable until the file deletion and final DB cleanup succeed.
+                blob_guard.remove_unpinned_source_file(path)?;
+                conn.execute("DELETE FROM source_blobs WHERE sha256=?1 AND state='gc_pending'", [sha])
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                Ok(())
+            })?;
+            if done.is_some() { removed += 1; }
         }
-        tx.commit()
-            .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
         Ok(removed)
     }
+}
+
+fn persist_write_metadata(ctx: &WriteContext<'_>) -> Result<(), DomainError> {
+    let now = WriteContext::now_ms();
+        // Persist updated db_meta
+        if ctx.mutated {
+            ctx.tx
+                .execute(
+                    "UPDATE db_meta
+                     SET data_revision = ?1, event_sequence = ?2, updated_at = ?3
+                     WHERE singleton = 1",
+                    params![ctx.data_revision, ctx.event_sequence, now],
+                )
+                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+        }
+
+        // Persist outbox events in same transaction
+        for ev in &ctx.pending_events {
+            let ev_payload = serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".into());
+            ctx.tx
+                .execute(
+                    "INSERT INTO event_outbox
+                     (sequence, event_id, event_type, generation_id, data_revision, payload_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        ev.sequence,
+                        &ev.event_id,
+                        &ev.event_type,
+                        &ev.database_generation_id,
+                        ev.data_revision,
+                        ev_payload,
+                        now
+                    ],
+                )
+                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+        }
+
+    Ok(())
 }
 
 fn recovery_required(error: impl std::fmt::Display) -> DomainError {
@@ -868,15 +896,16 @@ fn reconcile_cloze_search_index(conn: &Connection) -> Result<(), DomainError> {
 
 fn initialize_schema(conn: &Connection, generation_id: &str) -> Result<(), DomainError> {
     // Deduplicate any legacy active review_events before creating the partial UNIQUE index
-    let has_review_events: bool = conn
+    let needs_review_dedup: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_events')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_events')
+             AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_review_events_card_session_occ')",
             [],
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0)
         == 1;
-    if has_review_events {
+    if needs_review_dedup {
         conn.execute(
             "UPDATE review_events
              SET undone_at = COALESCE(undone_at, committed_at)

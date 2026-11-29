@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
+  const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
+
   import type { QaItem } from '../../lib/types/domain';
   import QaTemplateRenderer, { type QaPhaseState } from '../templates/QaTemplateRenderer.svelte';
   import StateView from '../common/StateView.svelte';
@@ -40,7 +44,7 @@
   let {
     questions,
     busy = false,
-    chapterLabel = 'Chương 1',
+    chapterLabel = t('Chương 1'),
     currentIndex = 2,
     totalCount = 10,
     phase = 'before',
@@ -99,9 +103,9 @@
   {#if noData}
     <StateView
       variant="empty"
-      title="Không còn câu hỏi phù hợp"
-      description="Tất cả câu hỏi trong phạm vi này đã được xử lý hoặc chưa đủ điều kiện luyện tập."
-      primaryLabel="Về lộ trình"
+      title={t("Không còn câu hỏi phù hợp")}
+      description={t("Tất cả câu hỏi trong phạm vi này đã được xử lý hoặc chưa đủ điều kiện luyện tập.")}
+      primaryLabel={t("Về lộ trình")}
       onPrimary={onBackToRoadmap}
     />
   {:else}
@@ -112,9 +116,9 @@
         type="button"
         class="qa-session__count t-tabular"
         onclick={() => onToggleNav?.(!navOpen)}
-        aria-label="Mở danh sách câu hỏi"
+        aria-label={t("Mở danh sách câu hỏi")}
       >
-        Câu {Math.min(totalCount, currentIndex + 1)} / {totalCount}
+        {t("Câu")} {Math.min(totalCount, currentIndex + 1)} / {totalCount}
       </button>
     </header>
 
@@ -134,6 +138,7 @@
         {onCheck}
         {onSelfRate}
         {onPrev}
+        canGoPrev={currentIndex > 0}
         {onSkip}
         {onNext}
         {onOpenSource}
@@ -144,7 +149,7 @@
 </div>
 
 {#if navOpen}
-  <SidePanel title="Danh sách câu" width={320} onClose={() => onToggleNav?.(false)}>
+  <SidePanel title={t("Danh sách câu")} width={320} onClose={() => onToggleNav?.(false)}>
     <div class="qa-nav" data-testid="qa-nav-panel">
       <div class="qa-nav__grid">
         {#each navStatuses as st, idx}
@@ -152,7 +157,7 @@
             type="button"
             disabled={busy}
             class="qa-nav__cell qa-nav__cell--{st}"
-            aria-label={`Câu ${idx + 1}: ${{correct:"Đúng",wrong:"Sai",current:"Đang xem",skipped:"Bỏ qua",todo:"Chưa làm",partial:"Một phần",assisted:"Có trợ giúp"}[st]}`}
+            aria-label={t(`Câu ${idx + 1}: ${{correct:"Đúng",wrong:"Sai",current:"Đang xem",skipped:"Bỏ qua",todo:"Chưa làm",partial:"Một phần",assisted:"Có trợ giúp"}[st]}`)}
             onclick={() => {
               onJumpTo?.(idx);
               onToggleNav?.(false);
@@ -165,8 +170,8 @@
       </div>
 
       <div class="qa-nav__legend t-caption t-text-muted">
-        <div>✓ Đúng · × Sai · ● Đang làm</div>
-        <div>− Bỏ qua · ○ Chưa làm · ◐ Một phần · ◇ Có trợ giúp</div>
+        <div>{t("✓ Đúng · × Sai · ● Đang làm")}</div>
+        <div>{t("− Bỏ qua · ○ Chưa làm · ◐ Một phần · ◇ Có trợ giúp")}</div>
       </div>
     </div>
   </SidePanel>

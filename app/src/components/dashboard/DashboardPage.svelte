@@ -31,6 +31,7 @@
     onStartReview: (actionId: string) => void;
     onOpenTopic: (topicId: string) => void;
     onViewLibrary: () => void;
+    errorDescription?: string;
     onRetry?: () => void;
   }
 
@@ -46,6 +47,7 @@
     onStartReview,
     onOpenTopic,
     onViewLibrary,
+    errorDescription,
     onRetry,
   }: Props = $props();
 
@@ -278,7 +280,7 @@
 {:else if variant === 'loading'}
   <StateView variant="loading" />
 {:else if variant === 'error'}
-  <StateView variant="error" primaryActionId="DSH-09" onPrimary={onRetry} />
+  <StateView variant="error" description={errorDescription} primaryActionId="DSH-09" onPrimary={onRetry} />
 {:else}
   <div class="dsh" data-ui-id="UI-005" data-state={variant}>
     <div class="dsh__hero">
