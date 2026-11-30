@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/teakay1311/OpenKnowledge/releases/latest">Tải bản DMG mới nhất</a> ·
-  <a href="LICENSE">Giấy phép MIT</a>
+  <a href="LICENSE">Giấy phép Apache-2.0</a>
 </p>
 
 ## Ứng dụng làm được gì?
@@ -65,4 +65,4 @@ pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg -- --locked
 
 ## Giấy phép
 
-Mã nguồn OpenKnowledge được phát hành theo [MIT](LICENSE). Các thư viện và mô hình AI đi kèm/được tải riêng tuân theo giấy phép riêng của chúng; giấy phép MIT của dự án không thay thế các giấy phép đó.
+Mã nguồn OpenKnowledge được phát hành theo [Apache License 2.0](LICENSE). Các thư viện và mô hình AI đi kèm hoặc được tải riêng tuân theo giấy phép riêng của chúng.
