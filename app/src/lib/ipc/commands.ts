@@ -75,6 +75,12 @@ export interface ReviewIssueProjection {
   old_text?: string | null;
   proposed_text?: string | null;
   source_label?: string | null;
+  source_context?: {
+    source_version_id: string;
+    locator?:
+      | { kind: 'pdf_page'; page: number; rects: [number, number, number, number][]; block_id?: string }
+      | { kind: 'text_block'; block_id: string; start_byte: number; end_byte: number };
+  } | null;
 }
 
 export interface TopicProjection {
@@ -1059,6 +1065,13 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
     oldText: iss.old_text ?? undefined,
     newText: iss.proposed_text ?? undefined,
     sourceLabel: iss.source_label ?? undefined,
+    ...(iss.source_context ? {
+      sourceContext: {
+        sourceVersionId: iss.source_context.source_version_id,
+        format: iss.source_context.locator?.kind === 'pdf_page' ? 'pdf' : 'markdown',
+        page: iss.source_context.locator?.kind === 'pdf_page' ? iss.source_context.locator.page : 1,
+      },
+    } : {}),
     // Keep linked entity id accessible via ReviewIssueItem extended prop or lookup
     ...(iss.target_entity_id ? { targetEntityId: iss.target_entity_id } : {}),
   }));

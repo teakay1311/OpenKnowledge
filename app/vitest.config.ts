@@ -8,6 +8,7 @@ export default defineConfig({
     globals: true,
     include: ['tests/unit/**/*.test.ts'],
     setupFiles: ['tests/unit/setup.ts'],
+    server: { deps: { inline: ['@testing-library/jest-dom'] } },
   },
   resolve: {
     conditions: ['browser'],

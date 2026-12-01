@@ -10,6 +10,85 @@ use knowledge_desktop_lib::infra::backup::{create_backup_archive, validate_resto
 use std::io::{Read, Write};
 
 #[test]
+fn markdown_review_opens_only_its_available_source_version() {
+    use knowledge_desktop_lib::infra::extractors::markdown::extract_markdown_str;
+    use rusqlite::params;
+
+    let dir = tempfile::tempdir().unwrap();
+    let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+    let library = LibraryService::new(boot.clone());
+    let imports = ImportService::new(boot.clone());
+    let raw = format!("# Chapter\n\n## Lesson\n\nSQLite keeps data in a local file.\n\n|{}\n|{}\n|x|\n",
+        "h|".repeat(1025), "-|".repeat(1025));
+    let path = dir.path().join("review.md");
+    std::fs::write(&path, &raw).unwrap();
+    let doc = extract_markdown_str(&raw, "review.md").unwrap();
+    let block = doc.blocks.iter().find(|block| block.unresolved_reason.as_deref() == Some("markdown_table_limit")).unwrap();
+    let handle = imports.register_native_paths(&[path]).remove(0);
+    let batch = imports.start_import("import-review", None, &StartImportPayload {
+        handle_ids: vec![handle.handle_id], target_mode: "separate".into(),
+        target_folder_id: None, target_topic_id: None, group_title: None,
+    }).unwrap().0;
+    let job = imports.process_job(&batch.job_ids[0]).unwrap().0;
+    assert_eq!(job.state, "partial");
+    let topic_id = &job.published_topic_ids[0];
+    let detail = || library.get_topic_detail(None, topic_id).unwrap();
+    let original = detail();
+    let source = &original.sources[0].id;
+    let issue = &original.issues[0];
+    assert_eq!(issue.reason_code, "markdown_table_limit");
+    let expected_locator = serde_json::to_value(&block.locator).unwrap();
+    let context = |topic: &knowledge_desktop_lib::app_services::library_service::TopicProjection| {
+        serde_json::to_value(&topic.issues[0]).unwrap()["source_context"].clone()
+    };
+    assert_eq!(context(&original), json!({"source_version_id":source,"locator":expected_locator}));
+    assert!(issue.old_payload.is_none());
+
+    let stmt = |sql, values| {
+        boot.db.lock_writer().unwrap().execute(sql, values).unwrap();
+    };
+    // Another version of the same filename is attached and appears first.
+    {
+        let conn = boot.db.lock_writer().unwrap();
+        conn.execute(
+            "INSERT INTO document_versions(id,blob_sha256,filename,format,byte_length,page_count,is_missing,metadata_json,created_at)
+             SELECT 'same-name',blob_sha256,filename,format,byte_length,page_count,is_missing,metadata_json,created_at FROM document_versions WHERE id=?1",
+            [source],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO topic_documents(topic_id,source_version_id,linked_at)
+             VALUES (?1,'same-name',9223372036854775807)",
+            [topic_id],
+        ).unwrap();
+    }
+    assert_eq!(detail().sources[0].id, "same-name");
+    assert_eq!(context(&detail())["source_version_id"], source.as_str());
+
+    stmt("UPDATE review_issues SET old_payload_json=NULL WHERE id=?1", [&issue.id]);
+    assert_eq!(context(&detail()), json!({"source_version_id":source}));
+    {
+        let conn = boot.db.lock_writer().unwrap();
+        conn.execute(
+            "INSERT INTO coverage_ledger(id,topic_id,source_version_id,block_id,status,reason,updated_at)
+             VALUES ('ambiguous-markdown',?1,'same-name',?2,'unresolved','markdown_table_limit',1)",
+            params![topic_id,block.id],
+        ).unwrap();
+        conn.execute("UPDATE topic_documents SET detached_at=1 WHERE source_version_id='same-name'", []).unwrap();
+    }
+    assert!(context(&detail()).is_null(), "a detached candidate must still count towards ambiguity");
+    stmt("DELETE FROM coverage_ledger WHERE id='ambiguous-markdown' AND topic_id=?1", [topic_id]);
+    stmt("UPDATE document_versions SET is_missing=1 WHERE id=?1", [source]);
+    assert!(context(&detail()).is_null());
+    stmt("UPDATE document_versions SET is_missing=0 WHERE id=?1", [source]);
+    stmt("UPDATE review_issues SET old_payload_json='{broken' WHERE id=?1", [&issue.id]);
+    assert!(context(&detail()).is_null(), "a damaged stored payload must not use legacy lookup");
+    stmt("UPDATE review_issues SET old_payload_json=NULL WHERE id=?1", [&issue.id]);
+    stmt("DELETE FROM coverage_ledger WHERE source_version_id=?1", [source]);
+    assert_eq!(detail().sources.len(), 1);
+    assert!(context(&detail()).is_null(), "a lone attached source is not evidence of the link");
+}
+
+#[test]
 fn flashcard_commands_reject_qa_and_game_without_side_effects() {
     for mode in ["qa", "game"] {
         let dir = tempfile::tempdir().unwrap();

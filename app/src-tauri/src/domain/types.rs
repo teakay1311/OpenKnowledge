@@ -285,6 +285,34 @@ pub enum SourceLocator {
     },
 }
 
+pub(crate) fn read_pdf_locator_exact(json: &str) -> Option<SourceLocator> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Kind {
+        PdfPage,
+    }
+    #[derive(Deserialize)]
+    struct StoredLocator {
+        #[serde(rename = "kind")]
+        _kind: Kind,
+        page: u32,
+        rects: Vec<[Box<serde_json::value::RawValue>; 4]>,
+        block_id: Option<String>,
+    }
+    let StoredLocator { page, rects, block_id, .. } = serde_json::from_str(json).ok()?;
+    if page == 0 || rects.is_empty() {
+        return None;
+    }
+    let rects = rects.into_iter().map(|rect| {
+        // Match the stored number exactly without serde_json's default f64 rounding.
+        let [x0, y0, x1, y1] = rect.map(|value| value.get().parse::<f64>().ok());
+        let (x0, y0, x1, y1) = (x0?, y0?, x1?, y1?);
+        (0.0 <= x0 && x0 < x1 && x1 <= 1.0 && 0.0 <= y0 && y0 < y1 && y1 <= 1.0)
+            .then_some([x0, y0, x1, y1])
+    }).collect::<Option<Vec<_>>>()?;
+    Some(SourceLocator::PdfPage { page, rects, block_id })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SourceRef {
     pub source_version_id: Id,

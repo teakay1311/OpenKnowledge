@@ -274,6 +274,7 @@ export type GameRoundData =
 export interface ReviewIssueItem {
   id: string;
   targetEntityId?: string;
+  sourceContext?: { sourceVersionId: string; format: 'pdf' | 'markdown'; page: number };
   kind: 'lesson' | 'qa' | 'flashcard' | 'game' | 'proposal' | 'source';
   title: string;
   reason: string;

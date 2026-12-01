@@ -22,6 +22,7 @@
     onOpenLibrary?: () => void;
     onClose: () => void;
     onContentReady?: (sourceId: string) => Promise<boolean>;
+    onSourceUnavailable?: (sourceId: string) => boolean;
     closeDisabled?: boolean;
   }
 
@@ -36,6 +37,7 @@
     onOpenLibrary,
     onClose,
     onContentReady,
+    onSourceUnavailable,
     closeDisabled = false,
   }: Props = $props();
 
@@ -100,6 +102,7 @@
     try {
       const res = await ipcCommands.renderSourcePage(sourceId, requestedPage, requestedZoom, secret);
       if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
+      if (res.is_missing && onSourceUnavailable?.(sourceId)) return;
       pdfLock = null;
       if (!res.is_missing && (res.image_data_url || res.text_content?.trim()) && onContentReady && !contentApproved) {
         if (res.image_data_url) {
@@ -122,6 +125,7 @@
       currentPage = Math.min(Math.max(1,currentPage),maxPage);
     } catch (error) {
       if (sequence !== renderSequence || sourceVersionId !== sourceId) return;
+      if (error instanceof IpcCallError && error.code === 'SOURCE_NOT_FOUND' && onSourceUnavailable?.(sourceId)) return;
       rendered = null;
       if (error instanceof IpcCallError && ['PDF_PASSWORD_REQUIRED','PDF_PASSWORD_INVALID'].includes(error.code)) {
         pdfLock = error.code === 'PDF_PASSWORD_INVALID' ? 'POP-04-wrong' : 'POP-04';

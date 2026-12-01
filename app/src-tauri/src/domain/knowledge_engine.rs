@@ -4,7 +4,7 @@ use crate::domain::types::{
     TemplatePayload, TokenReusePolicy, TopicKind, WordBankToken,
 };
 use crate::domain::validator::validate_template_payload;
-use crate::infra::extractors::{BlockKind, ExtractedBlock, ExtractedDocument};
+use crate::infra::extractors::{BlockKind, DocumentFormat, ExtractedBlock, ExtractedDocument};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
@@ -75,7 +75,11 @@ pub struct SynthesizedIssue {
     pub reason_code: String,
     pub title: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_locator: Option<SourceLocator>,
 }
+
+pub(crate) const OCR_ISSUE_TITLE_PREFIX: &str = "Vùng chưa thể trích xuất rõ (";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SynthesizedTopic {
@@ -108,35 +112,25 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
     let mut coverage: Vec<CoverageEntry> = Vec::new();
     let mut issues: Vec<SynthesizedIssue> = Vec::new();
 
-    // Record heading blocks in CoverageLedger so every extracted block is accounted for
-    for b in &doc.blocks {
-        if b.kind == BlockKind::Heading {
-            if let Some(ref reason) = b.unresolved_reason {
-                coverage.push(CoverageEntry {
-                    block_id: b.id.clone(),
-                    status: CoverageStatus::Unresolved,
-                    entity_ids: vec![],
-                    reason: Some(reason.clone()),
-                });
-                issues.push(SynthesizedIssue {
-                    kind: "source".into(),
-                    reason_code: reason.clone(),
-                    title: format!("Tiêu đề trích xuất chưa rõ ({})", b.id),
-                    detail: "Tiêu đề từ nguồn scan có độ tin cậy OCR thấp. Giữ nguyên trang nguồn để kiểm tra.".into(),
-                });
-            } else {
-                coverage.push(CoverageEntry {
-                    block_id: b.id.clone(),
-                    status: CoverageStatus::Represented,
-                    entity_ids: vec![],
-                    reason: Some("section_heading".into()),
-                });
-            }
+    // A heading counts as represented only if a chapter or lesson uses it.
+    let heading_levels = heading_levels(doc);
+    let mut heading_entries = BTreeMap::new();
+    for (block, level) in doc.blocks.iter().zip(&heading_levels) {
+        if level.is_some() {
+            heading_entries.insert(block.id.as_str(), coverage.len());
+            coverage.push(CoverageEntry {
+                block_id: block.id.clone(),
+                status: CoverageStatus::SourceReading,
+                entity_ids: vec![],
+                reason: Some("preserved_as_source_reading".into()),
+            });
         }
     }
 
-    // Partition blocks into chapters (H1/H2 or single default chapter) and lessons
-    let sections = group_blocks_into_sections(&doc.blocks, &clean_title);
+    let sections = group_blocks_into_sections(
+        &doc.blocks, &heading_levels, &clean_title,
+        doc.format == DocumentFormat::Markdown && has_document_title_hierarchy(&doc.blocks),
+    );
 
     for (ch_idx, sec) in sections.into_iter().enumerate() {
         let ch_id = Uuid::new_v4().to_string();
@@ -162,8 +156,15 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                     issues.push(SynthesizedIssue {
                         kind: "source".into(),
                         reason_code: reason.clone(),
-                        title: format!("Vùng chưa thể trích xuất rõ ({})", block.id),
+                        title: format!("{OCR_ISSUE_TITLE_PREFIX}{})", block.id),
                         detail: "Nội dung scan/nguồn có độ tin cậy thấp hoặc không đọc được. Giữ nguyên trang nguồn để kiểm tra.".into(),
+                        source_locator: match &block.locator {
+                            SourceLocator::PdfPage { .. } => Some(block.locator.clone()),
+                            SourceLocator::TextBlock { .. } if reason == "markdown_table_limit" => {
+                                Some(block.locator.clone())
+                            }
+                            _ => None,
+                        },
                     });
                     continue;
                 }
@@ -414,6 +415,7 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
             }
 
             if !slides.is_empty() {
+                mark_heading_represented(&mut coverage, &heading_entries, les_sec.heading_id, &les_id);
                 lessons.push(SynthesizedLesson {
                     id: les_id,
                     order: les_idx as i64,
@@ -616,6 +618,7 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                     application_note: None,
                 }
             };
+            mark_heading_represented(&mut coverage, &heading_entries, sec.heading_id, &ch_id);
             chapters.push(SynthesizedChapter {
                 id: ch_id,
                 order: ch_idx as i64,
@@ -640,68 +643,278 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
     }
 }
 
+fn mark_heading_represented(
+    coverage: &mut [CoverageEntry],
+    entries: &BTreeMap<&str, usize>,
+    heading_id: Option<&str>,
+    entity_id: &str,
+) {
+    if let Some(entry) = heading_id.and_then(|id| entries.get(id)) {
+        let entry = &mut coverage[*entry];
+        entry.status = CoverageStatus::Represented;
+        entry.entity_ids.push(entity_id.to_owned());
+        entry.reason = Some("section_heading".into());
+    }
+}
+
+fn has_document_title_hierarchy(blocks: &[ExtractedBlock]) -> bool {
+    let Some(title) = blocks.first() else { return false };
+    if title.kind != BlockKind::Heading || title.level != Some(1) || title.unresolved_reason.is_some() {
+        return false;
+    }
+
+    let mut chapter_count = 0;
+    let mut chapters_with_lessons = 0;
+    let mut labelled_chapter = false;
+    let mut labelled_lesson = false;
+    let mut labelled_lesson_with_body = false;
+    let mut in_chapter = false;
+    let mut chapter_has_body = false;
+    let mut in_lesson = false;
+
+    for block in &blocks[1..] {
+        match (block.kind, block.level) {
+            (BlockKind::Heading, Some(1)) => return false,
+            (BlockKind::Heading, Some(2)) => {
+                chapter_count += 1;
+                chapter_has_body = false;
+                in_chapter = block.unresolved_reason.is_none();
+                in_lesson = false;
+                labelled_chapter = in_chapter && has_markdown_heading_label(&block.normalized_text, &["chương", "chapter"]);
+            }
+            (BlockKind::Heading, Some(3)) => {
+                in_lesson = in_chapter && block.unresolved_reason.is_none();
+                labelled_lesson = has_markdown_heading_label(&block.normalized_text, &["bài", "lesson"]);
+            }
+            (BlockKind::Heading, _) => {}
+            _ if in_lesson && is_readable_block(block) => {
+                if !chapter_has_body {
+                    chapters_with_lessons += 1;
+                    chapter_has_body = true;
+                }
+                labelled_lesson_with_body |= labelled_chapter && labelled_lesson;
+                in_lesson = false;
+            }
+            _ => {}
+        }
+    }
+    chapters_with_lessons >= 2 || (chapter_count == 1
+        && !has_markdown_heading_label(&title.normalized_text, &["chương", "chapter"])
+        && labelled_lesson_with_body)
+}
+
+fn has_markdown_heading_label(text: &str, labels: &[&str]) -> bool {
+    let text = text.trim();
+    let Some(boundary) = text.find(|c: char| c.is_whitespace() || c == ':') else { return false };
+    let (label, title) = text.split_at(boundary);
+    let title = title.trim_start();
+    labels.contains(&label.to_lowercase().as_str())
+        && !title.strip_prefix(':').unwrap_or(title).trim().is_empty()
+}
+
+fn is_readable_block(block: &ExtractedBlock) -> bool {
+    block.unresolved_reason.is_none() && !block.normalized_text.trim().is_empty()
+}
+
+/// Gets the text after an Arabic section number, including its leading separator.
+fn ocr_section_suffix(text: &str) -> Option<&str> {
+    const LABELS: &[&str] = &["chương", "chapter", "phần", "section", "bài", "lesson"];
+    let (label, number) = text.split_once(char::is_whitespace)?;
+    if !LABELS.contains(&label.to_lowercase().as_str()) {
+        return None;
+    }
+    let digit = |c: char| c.is_ascii_digit();
+    let number = number.trim_start();
+    if !number.starts_with(digit) {
+        return None;
+    }
+    let mut suffix = number.trim_start_matches(digit);
+    while let Some(part) = suffix.strip_prefix('.').filter(|part| part.starts_with(digit)) {
+        suffix = part.trim_start_matches(digit);
+    }
+    if suffix.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+        let tail = &suffix[1..];
+        if tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with(['.', ':', '-', '–', '—']) {
+            suffix = tail;
+        }
+    }
+    Some(suffix)
+}
+
+fn explicit_ocr_heading_suffix(suffix: &str) -> bool {
+    suffix.is_empty() || suffix == "." || suffix.strip_prefix(['.', ':', '-', '–', '—'])
+        .is_some_and(|title| !title.trim().is_empty() && !title.contains('\n')
+            && !title.ends_with(['.', '!', '?', '…']))
+}
+
+fn has_explicit_ocr_heading_syntax(text: &str) -> bool {
+    ocr_section_suffix(text.trim()).is_some_and(|suffix| explicit_ocr_heading_suffix(suffix.trim_start()))
+}
+
+fn same_column_below(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    b[1] > a[1] && a[2].min(b[2]) > a[0].max(b[0])
+}
+
+fn explicit_ocr_heading_has_content(
+    page: u32,
+    rects: &[[f64; 4]],
+    following: &[ExtractedBlock],
+    following_levels: &[Option<u8>],
+) -> bool {
+    for (next, level) in following.iter().zip(following_levels) {
+        let SourceLocator::PdfPage { page: next_page, rects: next_rects, .. } = &next.locator
+            else { break };
+        let next_page_in_range = page.checked_add(1) == Some(*next_page);
+        let layout = rects.first().zip(next_rects.first());
+        if *next_page == page {
+            if layout.is_some_and(|(a, b)| !same_column_below(a, b)) {
+                break;
+            }
+        } else if !next_page_in_range {
+            break;
+        }
+        if level.is_some() {
+            // Retain this boundary even when the section has no body before the next heading.
+            return true;
+        }
+        if is_readable_block(next) {
+            return !has_explicit_ocr_heading_syntax(&next.normalized_text)
+                && (next_page_in_range || layout.is_some());
+        }
+    }
+    false
+}
+
+fn is_ocr_heading(
+    block: &ExtractedBlock,
+    following: &[ExtractedBlock],
+    following_levels: &[Option<u8>],
+) -> bool {
+    if !is_readable_block(block) {
+        return false;
+    }
+    let SourceLocator::PdfPage { page, rects, .. } = &block.locator else { return false };
+
+    let title = block.normalized_text.trim();
+    let suffix = ocr_section_suffix(title);
+    if suffix.is_some_and(|suffix| explicit_ocr_heading_suffix(suffix.trim_start())) {
+        return explicit_ocr_heading_has_content(*page, rects, following, following_levels);
+    }
+    let sentence_end = |text: &str| text.ends_with(['.', '!', '?', '…']);
+    if block.kind != BlockKind::Heading || sentence_end(title) {
+        return false;
+    }
+    if let Some(suffix) = suffix {
+        if !suffix.starts_with(char::is_whitespace)
+            || !suffix.trim_start().starts_with(char::is_uppercase)
+        {
+            return false;
+        }
+    } else if title.chars().any(char::is_lowercase) {
+        return false;
+    }
+
+    let Some(next) = following.first() else { return false };
+    if following_levels[0].is_some() || !is_readable_block(next) {
+        return false;
+    }
+    let SourceLocator::PdfPage { page: next_page, rects: next_rects, .. } = &next.locator
+        else { return false };
+    let Some((heading, body)) = rects.first().zip(next_rects.first())
+        .filter(|(a, b)| page == next_page && same_column_below(a, b))
+        else { return false };
+    let next_text = next.normalized_text.trim();
+    if suffix.is_none() && next_text.starts_with(char::is_lowercase) {
+        return false;
+    }
+    let body_has_lowercase = next_text.chars().any(char::is_lowercase);
+    let next_prose = !has_explicit_ocr_heading_syntax(next_text)
+        && (next.kind != BlockKind::Heading || sentence_end(next_text) || body_has_lowercase);
+    let heading_width = heading[2] - heading[0];
+    let body_width = body[2] - body[0];
+    // Two uppercase lines may be a wrapped sentence. Require a larger visual
+    // difference before treating the first line as a heading.
+    let visually_distinct = heading[3] - heading[1] >= 1.20 * (body[3] - body[1])
+        || if body_has_lowercase { heading_width < body_width } else { 2.0 * heading_width <= body_width };
+    next_prose && visually_distinct
+}
+
+fn heading_levels(doc: &ExtractedDocument) -> Vec<Option<u8>> {
+    let mut levels = vec![None; doc.blocks.len()];
+    // Classify from the end so a confirmed heading can never be borrowed as body text.
+    for (index, block) in doc.blocks.iter().enumerate().rev() {
+        if block.unresolved_reason.is_some() {
+            continue;
+        }
+        levels[index] = if doc.format == DocumentFormat::Pdf && block.ocr_derived {
+            is_ocr_heading(block, &doc.blocks[index + 1..], &levels[index + 1..]).then_some(2)
+        } else {
+            (block.kind == BlockKind::Heading).then_some(block.level.unwrap_or(2))
+        };
+    }
+    levels
+}
+
 struct LessonSection<'a> {
     title: String,
+    heading_id: Option<&'a str>,
     blocks: Vec<&'a ExtractedBlock>,
 }
 
 struct ChapterSection<'a> {
     title: String,
+    heading_id: Option<&'a str>,
     lessons: Vec<LessonSection<'a>>,
 }
 
 fn group_blocks_into_sections<'a>(
     blocks: &'a [ExtractedBlock],
+    levels: &[Option<u8>],
     default_title: &str,
+    document_title_hierarchy: bool,
 ) -> Vec<ChapterSection<'a>> {
-    let mut chapters: Vec<ChapterSection<'a>> = Vec::new();
-    let mut cur_ch = ChapterSection {
+    let mut chapters = Vec::new();
+    let mut chapter = ChapterSection {
         title: format!("Chương 1. {}", default_title),
+        heading_id: None,
         lessons: Vec::new(),
     };
-    let mut cur_les = LessonSection {
-        title: default_title.to_string(),
-        blocks: Vec::new(),
-    };
+    let mut lesson = LessonSection { title: default_title.to_string(), heading_id: None, blocks: Vec::new() };
 
-    for b in blocks {
-        if b.kind == BlockKind::Heading {
-            let lvl = b.level.unwrap_or(2);
-            if lvl == 1 {
-                if !cur_les.blocks.is_empty() {
-                    cur_ch.lessons.push(cur_les);
-                    cur_les = LessonSection {
-                        title: b.normalized_text.clone(),
-                        blocks: Vec::new(),
-                    };
-                }
-                if !cur_ch.lessons.is_empty() {
-                    chapters.push(cur_ch);
-                }
-                cur_ch = ChapterSection {
-                    title: b.normalized_text.clone(),
-                    lessons: Vec::new(),
-                };
-                cur_les.title = b.normalized_text.clone();
-            } else {
-                if !cur_les.blocks.is_empty() {
-                    cur_ch.lessons.push(cur_les);
-                }
-                cur_les = LessonSection {
-                    title: b.normalized_text.clone(),
-                    blocks: Vec::new(),
-                };
-            }
-        } else {
-            cur_les.blocks.push(b);
+    for (block, level) in blocks.iter().zip(levels) {
+        let Some(level) = *level else {
+            lesson.blocks.push(block);
+            continue;
+        };
+        let chapter_level = if document_title_hierarchy { 2 } else { 1 };
+        if document_title_hierarchy && !matches!(level, 2 | 3) {
+            continue;
         }
+        if !lesson.blocks.is_empty() {
+            chapter.lessons.push(lesson);
+        }
+        if level == chapter_level {
+            if !chapter.lessons.is_empty() {
+                chapters.push(chapter);
+            }
+            chapter = ChapterSection {
+                title: block.normalized_text.clone(),
+                heading_id: Some(&block.id),
+                lessons: Vec::new(),
+            };
+        }
+        lesson = LessonSection {
+            title: block.normalized_text.clone(),
+            heading_id: (level != chapter_level).then_some(block.id.as_str()),
+            blocks: Vec::new(),
+        };
     }
 
-    if !cur_les.blocks.is_empty() {
-        cur_ch.lessons.push(cur_les);
+    if !lesson.blocks.is_empty() {
+        chapter.lessons.push(lesson);
     }
-    if !cur_ch.lessons.is_empty() {
-        chapters.push(cur_ch);
+    if !chapter.lessons.is_empty() {
+        chapters.push(chapter);
     }
     chapters
 }
@@ -793,6 +1006,416 @@ echo "hello"
         assert!(topic.questions.len() >= 3);
         assert!(topic.games.len() >= 3); // G-T01, G-T02, G-T03, G-T04
         assert!(topic.coverage.iter().all(|c| c.status == CoverageStatus::Represented));
+    }
+
+    fn assert_coverage_targets_exist(doc: &ExtractedDocument, topic: &SynthesizedTopic) {
+        let mut published = HashSet::new();
+        for chapter in &topic.chapters {
+            published.insert(&chapter.id);
+            for lesson in &chapter.lessons {
+                published.insert(&lesson.id);
+                published.extend(lesson.slides.iter().map(|slide| &slide.id));
+                published.extend(lesson.kus.iter().map(|ku| &ku.id));
+            }
+        }
+        let mut tracked = HashSet::new();
+        for entry in &topic.coverage {
+            assert!(tracked.insert(entry.block_id.as_str()), "duplicate coverage entry");
+            if entry.status == CoverageStatus::Represented {
+                assert!(!entry.entity_ids.is_empty(), "{}", entry.block_id);
+                assert!(entry.entity_ids.iter().all(|id| published.contains(id)));
+            }
+        }
+        assert_eq!(tracked.len(), doc.blocks.len());
+    }
+
+    #[test]
+    fn markdown_document_title_keeps_chapters_and_lesson_sources() {
+        let doc = markdown::extract_markdown_str(
+            "# Tài liệu\n\n## Chương A\n\n### Bài A\n\nNội dung nguồn thứ nhất.\n\n### Bài B\n\nNội dung nguồn thứ hai.\n\n## Chương B\n\n### Bài C\n\nNội dung nguồn thứ ba.\n\n#### Chi tiết\n\nGhi chú nguồn.\n",
+            "audit.md",
+        ).unwrap();
+        let topic = synthesize_rule_first(&doc);
+        let shape = |topic: &SynthesizedTopic| topic.chapters.iter().map(|chapter| (
+            chapter.title.clone(), chapter.lessons.iter().map(|lesson| lesson.title.clone()).collect::<Vec<_>>(),
+        )).collect::<Vec<_>>();
+        assert_eq!(shape(&topic), vec![
+            ("Chương A".into(), vec!["Bài A".into(), "Bài B".into()]),
+            ("Chương B".into(), vec!["Bài C".into()]),
+        ]);
+        let source = doc.blocks.iter().find(|b| b.normalized_text == "Nội dung nguồn thứ ba.").unwrap();
+        assert_eq!(topic.chapters[1].lessons[0].slides[0].locator, source.locator);
+        assert_eq!(topic.chapters[1].lessons[0].slides.len(), 2);
+        assert_coverage_targets_exist(&doc, &topic);
+
+        let legacy = markdown::extract_markdown_str(
+            "# Chương A\n\n## Bài A\n\nNội dung nguồn thứ nhất.\n\n## Bài B\n\nNội dung nguồn thứ hai.\n\n# Chương B\n\n## Bài C\n\nNội dung nguồn thứ ba.\n",
+            "audit-legacy.md",
+        ).unwrap();
+        assert_eq!(shape(&synthesize_rule_first(&legacy)), shape(&topic));
+
+        let single = markdown::extract_markdown_str(
+            "# Chương A\n\n## Bài A\n\nNội dung nguồn thứ nhất.\n\n## Bài B\n\nNội dung nguồn thứ hai.\n",
+            "audit-single.md",
+        ).unwrap();
+        let single_topic = synthesize_rule_first(&single);
+        assert_eq!(shape(&single_topic), vec![("Chương A".into(), vec!["Bài A".into(), "Bài B".into()])]);
+        assert_coverage_targets_exist(&single, &single_topic);
+    }
+
+    #[test]
+    fn markdown_labelled_single_chapter_preserves_lessons_and_subheadings() {
+        let doc = markdown::extract_markdown_str(
+            "# Database handbook\n\n## Chapter 1 — Storage\n\n### Lesson 1 — Files\n\nSQLite stores information in a local file.\n\n#### Detail\n\nA local file can be backed up.\n\n### Lesson 2 — Transactions\n\nTransactions apply all changes together.",
+            "single-chapter.md",
+        ).unwrap();
+        let topic = synthesize_rule_first(&doc);
+        assert_eq!(topic.chapters.len(), 1);
+        let chapter = &topic.chapters[0];
+        assert_eq!(chapter.title, "Chapter 1 — Storage");
+        assert_eq!(chapter.lessons.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(),
+            ["Lesson 1 — Files", "Lesson 2 — Transactions"]);
+        assert_eq!(chapter.lessons[0].slides.len(), 2);
+        assert_eq!(chapter.lessons[0].slides[1].locator, doc.blocks[5].locator);
+        let heading = |index: usize| topic.coverage.iter().find(|entry| entry.block_id == doc.blocks[index].id).unwrap();
+        assert_eq!(heading(0usize).status, CoverageStatus::SourceReading);
+        assert_eq!(heading(1).entity_ids, [chapter.id.as_str()]);
+        assert_eq!(heading(2).entity_ids, [chapter.lessons[0].id.as_str()]);
+        assert_coverage_targets_exist(&doc, &topic);
+
+        let legacy = markdown::extract_markdown_str(
+            "# Chapter 1 — Storage\n\n## Files\n\n### Notes\n\nSQLite stores information in a local file.",
+            "ambiguous.md",
+        ).unwrap();
+        assert_eq!(synthesize_rule_first(&legacy).chapters[0].title, "Chapter 1 — Storage");
+    }
+
+    #[test]
+    fn markdown_colon_labels_link_the_chapter_and_lessons() {
+        let doc = markdown::extract_markdown_str(
+            "# Sổ tay SQLite\n\n## Chương: Lưu trữ\n\n### Bài: Tạo tệp\n\nSQLite lưu dữ liệu trong một tệp cục bộ.\n\n#### Chi tiết\n\nTệp có thể được sao lưu.\n\n### Bài: Giao dịch\n\nMột giao dịch áp dụng các thay đổi cùng nhau.",
+            "markdown-labelled-colons.md",
+        ).unwrap();
+        let topic = synthesize_rule_first(&doc);
+        assert_eq!(topic.chapters.len(), 1);
+        let chapter = &topic.chapters[0];
+        assert_eq!(chapter.title, "Chương: Lưu trữ");
+        assert_eq!(chapter.lessons.iter().map(|lesson| lesson.title.as_str()).collect::<Vec<_>>(),
+            ["Bài: Tạo tệp", "Bài: Giao dịch"]);
+        assert_eq!(chapter.lessons.iter().map(|lesson| lesson.slides.len()).collect::<Vec<_>>(), [2, 1]);
+        assert!(matches!(chapter.summary_payload, TemplatePayload::ST08 { .. }));
+        for (index, target) in [(1, &chapter.id), (2, &chapter.lessons[0].id), (6, &chapter.lessons[1].id)] {
+            let entry = topic.coverage.iter().find(|entry| entry.block_id == doc.blocks[index].id).unwrap();
+            assert_eq!(entry.entity_ids.as_slice(), [target.as_str()]);
+        }
+        for (slide, block) in chapter.lessons.iter().flat_map(|lesson| &lesson.slides)
+            .zip([&doc.blocks[3], &doc.blocks[5], &doc.blocks[7]])
+        {
+            assert_eq!(slide.locator, block.locator);
+        }
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn markdown_respects_colon_labels_on_h1_and_requires_a_whole_label_with_a_name() {
+        for (h2, h3) in [("Chapterhouse: Storage", "Lesson: Files"), ("Chapter:", "Lesson: Files"),
+                         ("Chapter: Storage", "Lesson:"), ("Chapter: Storage", "LessonPlan: Files")] {
+            let doc = markdown::extract_markdown_str(
+                &format!("# Handbook\n\n## {h2}\n\n### {h3}\n\nSQLite stores data locally."),
+                "handbook.md",
+            ).unwrap();
+            assert_eq!(synthesize_rule_first(&doc).chapters[0].title, "Handbook");
+        }
+        let legacy = markdown::extract_markdown_str(
+            "# Chương: Lưu trữ\n\n## Chapter Inner\n\n### Lesson Files\n\nSQLite stores data locally.",
+            "legacy.md",
+        ).unwrap();
+        assert_eq!(synthesize_rule_first(&legacy).chapters[0].title, "Chương: Lưu trữ");
+    }
+
+    fn cached_scan(lines: &[(&str, BlockKind, u32, [f64; 4])]) -> ExtractedDocument {
+        let mut doc = markdown::extract_markdown_str(
+            &lines.iter().map(|(text, _, _, _)| *text).collect::<Vec<_>>().join("\n\n"), "scan.pdf",
+        ).unwrap();
+        doc.format = DocumentFormat::Pdf;
+        for (block, (_, kind, page, rect)) in doc.blocks.iter_mut().zip(lines) {
+            block.kind = *kind;
+            block.level = None;
+            block.ocr_derived = true;
+            block.locator = SourceLocator::PdfPage { page: *page, rects: vec![*rect], block_id: Some(block.id.clone()) };
+        }
+        assert_eq!(doc.blocks.len(), lines.len());
+        doc
+    }
+
+    #[test]
+    fn pdf_ocr_accepts_alphanumeric_section_numbers_with_word_boundaries() {
+        use BlockKind::{Heading, Paragraph};
+        let doc = cached_scan(&[
+            ("Section 1 - DATABASE STORAGE", Heading, 1, [0.09, 0.10, 0.60, 0.14]),
+            ("SQLite keeps information in a local database file.", Paragraph, 1, [0.09, 0.20, 0.85, 0.23]),
+            ("SECTION 2B TRANSACTIONS", Heading, 1, [0.09, 0.30, 0.53, 0.34]),
+            ("Transactions apply all stored changes together.", Paragraph, 1, [0.09, 0.40, 0.88, 0.43]),
+            ("Section 2B explains database transactions", Heading, 1, [0.09, 0.48, 0.62, 0.51]),
+            ("Section 2BTransactions", Heading, 1, [0.09, 0.55, 0.52, 0.58]),
+            ("Section 1.2B — ISOLATION", Paragraph, 1, [0.09, 0.62, 0.50, 0.65]),
+            ("Isolation keeps concurrent transactions separate.", Paragraph, 1, [0.09, 0.72, 0.85, 0.75]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.iter().map(|lesson| lesson.title.as_str()).collect::<Vec<_>>(),
+            ["Section 1 - DATABASE STORAGE", "SECTION 2B TRANSACTIONS", "Section 1.2B — ISOLATION"]);
+        assert_eq!(lessons[1].slides.iter().map(|s| &s.locator).collect::<Vec<_>>(),
+            doc.blocks[3..6].iter().map(|b| &b.locator).collect::<Vec<_>>());
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_ocr_keeps_two_trailing_titles_in_the_existing_fallback() {
+        use BlockKind::{Heading, Paragraph};
+        let doc = cached_scan(&[
+            ("GENERAL PRINCIPLES", Heading, 1, [0.09, 0.10, 0.53, 0.14]),
+            ("SQLite keeps information in a local database file.", Paragraph, 1, [0.09, 0.20, 0.85, 0.23]),
+            ("Section 1 - DATABASE STORAGE", Paragraph, 1, [0.09, 0.30, 0.53, 0.34]),
+            ("Section 2 - TRANSACTIONS", Paragraph, 1, [0.09, 0.40, 0.53, 0.44]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].title, "GENERAL PRINCIPLES");
+        assert_eq!(lessons[0].slides.iter().map(|s| &s.locator).collect::<Vec<_>>(),
+            doc.blocks[1..].iter().map(|b| &b.locator).collect::<Vec<_>>());
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_ocr_distinguishes_mixed_case_numbered_titles_from_sentence_references() {
+        use BlockKind::{Heading, Paragraph};
+        let doc = cached_scan(&[
+            ("Chapter 1 Database Storage", Heading, 1, [0.09, 0.10, 0.52, 0.127]),
+            ("Chapter 1 describes database storage", Heading, 1, [0.09, 0.19, 0.66, 0.215]),
+            ("Section 2 explains transaction isolation", Heading, 1, [0.09, 0.25, 0.72, 0.277]),
+            ("Chapter 2 Transactions", Heading, 1, [0.09, 0.32, 0.45, 0.347]),
+            ("Transactions apply all changes together.", Paragraph, 1, [0.09, 0.39, 0.72, 0.417]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.iter().map(|lesson| lesson.title.as_str()).collect::<Vec<_>>(),
+            ["Chapter 1 Database Storage", "Chapter 2 Transactions"]);
+        assert_eq!(lessons.iter().map(|lesson| lesson.slides.len()).collect::<Vec<_>>(), [2, 1]);
+        for (slide, block) in lessons.iter().flat_map(|lesson| &lesson.slides)
+            .zip([&doc.blocks[1], &doc.blocks[2], &doc.blocks[4]])
+        {
+            assert_eq!(slide.locator, block.locator);
+            assert!(serde_json::to_string(&slide.payload).unwrap().contains(&block.normalized_text));
+        }
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_ocr_keeps_wrapped_prose_in_source_order() {
+        use BlockKind::{Heading, Paragraph};
+        let doc = cached_scan(&[
+            ("DATABASE BASICS", Heading, 1, [0.09, 0.10, 0.35, 0.127]),
+            ("SQLite stores information locally.", Paragraph, 1, [0.09, 0.19, 0.60, 0.215]),
+            ("ACID PROPERTIES INCLUDE", Heading, 1, [0.09, 0.25, 0.48, 0.277]),
+            ("atomicity, consistency, isolation and durability.", Paragraph, 1, [0.09, 0.32, 0.82, 0.347]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].title, "DATABASE BASICS");
+        assert_eq!(lessons[0].slides.len(), 3);
+        for (slide, block) in lessons[0].slides.iter().zip(&doc.blocks[1..]) {
+            assert_eq!(slide.locator, block.locator);
+        }
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_ocr_explicit_heading_survives_unreadable_blocks_and_page_breaks() {
+        use BlockKind::{Heading, Paragraph};
+        for body_page in [1, 2] {
+            let mut doc = cached_scan(&[
+                ("Section 1 — Databases", Heading, 1, [0.09, 0.10, 0.40, 0.13]),
+                ("SQLite stores information locally.", Paragraph, 1, [0.09, 0.18, 0.72, 0.21]),
+                ("Section 2 — TRANSACTIONS", Heading, 1, [0.09, 0.24, 0.50, 0.27]),
+                ("UNREADABLE LINE", Paragraph, 1, [0.09, 0.32, 0.60, 0.35]),
+                ("EMPTY", Heading, 1, [0.09, 0.40, 0.30, 0.43]),
+                ("TRANSACTIONS APPLY ALL CHANGES TOGETHER", Paragraph, body_page, [0.09, 0.48, 0.85, 0.51]),
+            ]);
+            doc.blocks[3].unresolved_reason = Some("low_ocr_confidence_0.48".into());
+            doc.blocks[4].normalized_text.clear();
+            let topic = synthesize_rule_first(&doc);
+            let lessons = &topic.chapters[0].lessons;
+            assert_eq!(lessons.iter().map(|lesson| lesson.title.as_str()).collect::<Vec<_>>(),
+                ["Section 1 — Databases", "Section 2 — TRANSACTIONS"]);
+            assert!(lessons.iter().all(|lesson| lesson.slides.len() == 1));
+            assert_eq!(lessons[1].slides[0].locator, doc.blocks[5].locator);
+            assert_eq!(topic.issues.len(), 1);
+            let entry = topic.coverage.iter().find(|entry| entry.block_id == doc.blocks[3].id).unwrap();
+            assert_eq!(entry.status, CoverageStatus::Unresolved);
+            assert_eq!(entry.reason, doc.blocks[3].unresolved_reason);
+            assert_coverage_targets_exist(&doc, &topic);
+        }
+    }
+
+    #[test]
+    fn pdf_ocr_stops_before_the_next_confirmed_heading() {
+        use BlockKind::{Heading, Paragraph};
+        for next_page in [1, 2] {
+            for next_title in ["Section 2 — TRANSACTIONS", "Chapter 2 Transactions", "TRANSACTION ISOLATION"] {
+                let mut doc = cached_scan(&[
+                    ("Section 1 — DATABASES", Heading, 1, [0.09, 0.10, 0.50, 0.13]),
+                    ("UNREADABLE LINE", Paragraph, 1, [0.09, 0.18, 0.60, 0.21]),
+                    (next_title, Heading, next_page, [0.09, 0.24, 0.50, 0.27]),
+                    ("Transactions apply all changes together.", Paragraph, next_page, [0.09, 0.32, 0.85, 0.35]),
+                ]);
+                doc.blocks[1].unresolved_reason = Some("low_ocr_confidence_0.48".into());
+                let topic = synthesize_rule_first(&doc);
+                let lessons = &topic.chapters[0].lessons;
+                assert_eq!(lessons.len(), 1);
+                assert_eq!(lessons[0].title, next_title);
+                assert_eq!(lessons[0].slides.len(), 1);
+                assert_eq!(lessons[0].slides[0].locator, doc.blocks[3].locator);
+                let first = topic.coverage.iter().find(|entry| entry.block_id == doc.blocks[0].id).unwrap();
+                assert_eq!(first.status, CoverageStatus::SourceReading);
+                assert!(first.entity_ids.is_empty());
+                assert_eq!(topic.issues.len(), 1);
+                assert_coverage_targets_exist(&doc, &topic);
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_ocr_preserves_prose_and_multiple_headings_per_page() {
+        use BlockKind::{Heading, Paragraph};
+        let doc = cached_scan(&[
+            ("DATABASE BASICS", Heading, 1, [0.09, 0.10, 0.35, 0.127]),
+            ("SQLite stores information locally.", Paragraph, 1, [0.09, 0.19, 0.60, 0.215]),
+            ("TRANSACTION ISOLATION", Heading, 1, [0.09, 0.25, 0.53, 0.277]),
+            ("Transactions apply all changes together.", Paragraph, 1, [0.09, 0.32, 0.72, 0.347]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(), ["DATABASE BASICS", "TRANSACTION ISOLATION"]);
+        for (lesson, block) in lessons.iter().zip([&doc.blocks[1], &doc.blocks[3]]) {
+            assert_eq!(lesson.slides.len(), 1);
+            assert_eq!(lesson.slides[0].locator, block.locator);
+        }
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_ocr_preserves_sentence_references_and_unpunctuated_body() {
+        use BlockKind::{Heading, Paragraph};
+        for (lines, title, slide_indices) in [
+            (vec![
+                ("DATABASE BASICS", Heading, 1, [0.09, 0.10, 0.35, 0.127]),
+                ("SQLite stores information locally.", Paragraph, 1, [0.09, 0.19, 0.60, 0.215]),
+                ("Section 2 explains transaction isolation", Paragraph, 1, [0.09, 0.25, 0.75, 0.277]),
+            ], "DATABASE BASICS", [1, 2]),
+            (vec![
+                ("SQLITE STORES DATA IN A LOCAL FILE", Heading, 1, [0.09, 0.10, 0.76, 0.127]),
+                ("TRANSACTIONS APPLY ALL CHANGES TOGETHER", Heading, 1, [0.09, 0.19, 0.94, 0.215]),
+            ], "scan", [0, 1]),
+            (vec![
+                ("WATER BOILS AT", Heading, 1, [0.09, 0.10, 0.42, 0.127]),
+                ("ONE HUNDRED DEGREES", Heading, 1, [0.09, 0.19, 0.64, 0.215]),
+            ], "scan", [0, 1]),
+        ] {
+            let doc = cached_scan(&lines);
+            let topic = synthesize_rule_first(&doc);
+            let lessons = &topic.chapters[0].lessons;
+            assert_eq!(lessons.len(), 1);
+            assert_eq!(lessons[0].title, title);
+            assert_eq!(lessons[0].slides.len(), 2);
+            for (slide, index) in lessons[0].slides.iter().zip(slide_indices) {
+                assert_eq!(slide.locator, doc.blocks[index].locator);
+            }
+            assert_coverage_targets_exist(&doc, &topic);
+        }
+    }
+
+    #[test]
+    fn pdf_ocr_distinguishes_numbered_headings_from_wrapped_uppercase_prose() {
+        use BlockKind::{Heading, Paragraph};
+        let doc = cached_scan(&[
+            ("CHAPTER 1 DATABASE STORAGE", Heading, 1, [0.09, 0.10, 0.59, 0.127]),
+            ("SQLite stores information locally.", Paragraph, 1, [0.09, 0.19, 0.74, 0.217]),
+            ("WATER BOILS AT", Heading, 1, [0.09, 0.26, 0.43, 0.287]),
+            ("ONE HUNDRED DEGREES.", Heading, 1, [0.09, 0.32, 0.64, 0.347]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].title, "CHAPTER 1 DATABASE STORAGE");
+        assert_eq!(lessons[0].slides.len(), 3);
+        for (slide, source) in lessons[0].slides.iter().zip(&doc.blocks[1..]) {
+            assert_eq!(slide.locator, source.locator);
+        }
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_ocr_uses_column_layout_and_accepts_long_and_page_break_headings() {
+        use BlockKind::{Heading, Paragraph};
+        let title = "A DETAILED INTRODUCTION TO THE STRUCTURE OF DATABASE TRANSACTIONS";
+        let doc = cached_scan(&[
+            (title, Heading, 1, [0.08, 0.05, 0.88, 0.103]),
+            ("Local transactions can include multiple updates.", Paragraph, 1, [0.09, 0.15, 0.70, 0.178]),
+            ("READ THE SOURCE", Heading, 1, [0.09, 0.25, 0.38, 0.28]),
+            ("A note in a separate column.", Paragraph, 1, [0.55, 0.31, 0.95, 0.337]),
+            ("Section 1.", Paragraph, 1, [0.09, 0.86, 0.23, 0.89]),
+            ("This content starts on the next page.", Paragraph, 2, [0.09, 0.10, 0.85, 0.128]),
+        ]);
+        let topic = synthesize_rule_first(&doc);
+        let lessons = &topic.chapters[0].lessons;
+        assert_eq!(lessons.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(), [title, "Section 1."]);
+        assert_eq!(lessons[0].slides.len(), 3);
+        assert_eq!(lessons[0].slides[1].locator, doc.blocks[2].locator);
+        assert_eq!(lessons[1].slides[0].locator, doc.blocks[5].locator);
+        assert_coverage_targets_exist(&doc, &topic);
+    }
+
+    #[test]
+    fn pdf_cached_ocr_keeps_uppercase_body_and_reports_low_confidence() {
+        for (title, uppercase) in [("DATABASE BASICS", false), ("DATABASE BASICS", true), ("Section 1.", false)] {
+            let mut doc = markdown::extract_markdown_str(
+                &format!("# {title}\n\nSQLite stores data in a local file.\n\nSection 2 explains transaction isolation.\n\nUNKNOWN SCAN TEXT"),
+                "scan.pdf",
+            ).unwrap();
+            doc.format = crate::infra::extractors::DocumentFormat::Pdf;
+            for (index, block) in doc.blocks.iter_mut().enumerate() {
+                block.ocr_derived = true;
+                block.level = None;
+                block.locator = SourceLocator::PdfPage {
+                    page: 1, rects: vec![[0.09, 0.10 + index as f64 * 0.06, if index == 0 { 0.35 } else { 0.80 },
+                                 0.13 + index as f64 * 0.06]], block_id: Some(block.id.clone()),
+                };
+                if uppercase {
+                    block.normalized_text = block.normalized_text.to_uppercase();
+                    block.kind = BlockKind::Heading;
+                }
+                if index == 3 {
+                    block.confidence = 0.5;
+                    block.unresolved_reason = Some("low_ocr_confidence_0.50".into());
+                }
+            }
+            let topic = synthesize_rule_first(&doc);
+            assert_eq!(topic.chapters.len(), 1);
+            let chapter = &topic.chapters[0];
+            assert_eq!(chapter.lessons.len(), 1);
+            let lesson = &chapter.lessons[0];
+            assert_eq!(lesson.title, title);
+            assert_eq!(lesson.slides.len(), 2);
+            for (slide, source) in lesson.slides.iter().zip(&doc.blocks[1..3]) {
+                assert_eq!(slide.source_block_id, source.id);
+                assert_eq!(slide.locator, source.locator);
+            }
+            assert_eq!(topic.issues.len(), 1);
+            assert_coverage_targets_exist(&doc, &topic);
+        }
     }
 
     #[test]

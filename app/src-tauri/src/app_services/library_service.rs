@@ -1,7 +1,9 @@
 use crate::app_services::bootstrap::AppBootstrap;
+use crate::domain::knowledge_engine::OCR_ISSUE_TITLE_PREFIX;
 use crate::domain::types::{
-    canonical_json_sha256, normalize_entity_name, normalize_search_key, DomainError, EventEnvelope,
-    Id, RevisionClass, TemplatePayload, TopicKind, SYSTEM_UNCLASSIFIED_FOLDER_ID,
+    canonical_json_sha256, normalize_entity_name, normalize_search_key, read_pdf_locator_exact,
+    DomainError, EventEnvelope, Id, RevisionClass, SourceLocator, TemplatePayload, TopicKind,
+    SYSTEM_UNCLASSIFIED_FOLDER_ID,
 };
 use crate::domain::validator::{
     classify_payload_change, compute_semantic_hash, validate_template_payload,
@@ -202,6 +204,74 @@ pub struct ReviewIssueProjection {
     pub old_text: Option<String>,
     pub proposed_text: Option<String>,
     pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_context: Option<ReviewIssueSourceContext>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewIssueSourceContext {
+    pub source_version_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<SourceLocator>,
+}
+
+fn review_issue_source_context(
+    old_payload: Option<&str>,
+    legacy_source: Option<Id>,
+    title: &str,
+    reason: &str,
+) -> Option<ReviewIssueSourceContext> {
+    let (block_id, pdf_page) = read_source_issue_block(title, reason)?;
+    if let Some(payload) = old_payload {
+        #[derive(Deserialize)]
+        struct StoredContext {
+            source_version_id: Id,
+            locator: Box<serde_json::value::RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct StoredIssue {
+            ocr_source_context: StoredContext,
+        }
+        let StoredIssue { ocr_source_context: context } = serde_json::from_str(payload).ok()?;
+        let locator = if let Some(page) = pdf_page {
+            let locator = read_pdf_locator_exact(context.locator.get())?;
+            matches!(&locator, SourceLocator::PdfPage { page: locator_page, block_id: Some(id), .. }
+                if *locator_page == page && id == block_id).then_some(locator)?
+        } else {
+            let locator = serde_json::from_str(context.locator.get()).ok()?;
+            matches!(&locator, SourceLocator::TextBlock { block_id: id, start_byte, end_byte }
+                if id == block_id && start_byte < end_byte).then_some(locator)?
+        };
+        return Some(ReviewIssueSourceContext {
+            source_version_id: context.source_version_id,
+            locator: Some(locator),
+        });
+    }
+    Some(ReviewIssueSourceContext {
+        source_version_id: legacy_source?,
+        locator: pdf_page.map(|page| SourceLocator::PdfPage {
+            page,
+            rects: Vec::new(),
+            block_id: Some(block_id.to_owned()),
+        }),
+    })
+}
+
+fn read_source_issue_block<'a>(title: &'a str, reason: &str) -> Option<(&'a str, Option<u32>)> {
+    let block_id = title.strip_prefix(OCR_ISSUE_TITLE_PREFIX)?.strip_suffix(')')?;
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value.len() == 1 || !value.starts_with('0'));
+    if reason == "markdown_table_limit" {
+        return block_id.strip_prefix("md-b").is_some_and(digits).then_some((block_id, None));
+    }
+    let (page, suffix) = block_id.strip_prefix("pdf-p")?.split_once('-')?;
+    let is_ocr_block = reason.starts_with("low_ocr_confidence_")
+        && suffix.strip_prefix("ocr-").is_some_and(digits);
+    if !digits(page) || !(is_ocr_block || (reason == "unreadable_scan_page" && suffix == "unresolved")) {
+        return None;
+    }
+    let page: u32 = page.parse().ok()?;
+    (page > 0).then_some((block_id, Some(page)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2635,14 +2705,15 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
 
     let mut s_stmt = conn
         .prepare(
-            "SELECT dv.id, dv.filename, dv.format, dv.byte_length, dv.page_count, dv.is_missing, td.topic_id
+            "SELECT dv.id, dv.filename, dv.format, dv.byte_length, dv.page_count, dv.is_missing, td.topic_id,
+                    dv.blob_sha256 IS NOT NULL
              FROM topic_documents td
              JOIN document_versions dv ON dv.id = td.source_version_id
              WHERE td.topic_id IN (SELECT value FROM json_each(?1)) AND td.detached_at IS NULL
              ORDER BY td.linked_at DESC",
         )
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-    let source_rows: Vec<(String, SourceDocProjection)> = s_stmt
+    let source_rows: Vec<(String, SourceDocProjection, bool)> = s_stmt
         .query_map([&ids], |r| {
             Ok((r.get(6)?, SourceDocProjection {
                 id: r.get(0)?,
@@ -2651,7 +2722,7 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
                 byte_length: r.get(3)?,
                 page_count: r.get(4)?,
                 is_missing: r.get::<_, i64>(5)? == 1,
-            }))
+            }, r.get(7)?))
         })
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
         .filter_map(Result::ok)
@@ -2662,12 +2733,7 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
             "SELECT e.id, e.parent_id, e.kind, e.template_id, e.sort_order, e.current_revision_id, e.status,
                     COALESCE(cr.title, ''), COALESCE(cr.payload_json, '{}'),
                     CASE
-                      WHEN e.kind = 'summary' THEN EXISTS(
-                        SELECT 1 FROM chapter_progress cp
-                        WHERE cp.chapter_id = e.parent_id
-                          AND cp.summary_completed_at IS NOT NULL
-                          AND (cp.summary_revision_id = e.current_revision_id OR cp.summary_revision_id IS NULL)
-                      )
+                      WHEN e.kind = 'summary' THEN 0
                       WHEN e.kind = 'slide' THEN EXISTS(
                         SELECT 1 FROM lesson_progress lp
                         JOIN entities parent_les ON parent_les.id = e.parent_id
@@ -2713,35 +2779,87 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
         .filter_map(Result::ok)
         .collect();
 
+    let summary_chapters: Vec<_> = entity_rows.iter()
+        .filter(|(_, entity)| entity.kind == "summary")
+        .filter_map(|(_, entity)| entity.parent_id.as_deref())
+        .collect();
+    let completed_summaries = crate::app_services::learning_service::completed_summary_chapters(conn, &summary_chapters)?;
     for (_, entity) in &mut entity_rows {
         if entity.kind == "summary" {
-            entity.completed = match entity.parent_id.as_deref() {
-                Some(chapter) => crate::app_services::learning_service::summary_is_completed(conn, chapter)?,
-                None => false,
-            };
+            entity.completed = entity.parent_id.as_deref().is_some_and(|id| completed_summaries.contains(id));
         }
     }
+    let available_sources: HashMap<_, _> = source_rows.iter()
+        .filter(|(_, source, has_blob)| *has_blob && !source.is_missing)
+        .map(|(topic, source, _)| ((topic.as_str(), source.id.as_str()), source))
+        .collect();
+    // Give the derived block ID TEXT affinity so SQLite can index the full lookup key.
     let mut i_stmt = conn
         .prepare(
-            "SELECT id, topic_id, target_entity_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label
-             FROM review_issues
-             WHERE topic_id IN (SELECT value FROM json_each(?1)) AND state = 'open'
-             ORDER BY created_at DESC",
+            "WITH open_issues AS MATERIALIZED (
+                 SELECT i.*,
+                        CAST(CASE WHEN i.kind = 'source' AND i.old_payload_json IS NULL
+                              AND (i.reason_code IN ('markdown_table_limit', 'unreadable_scan_page')
+                                   OR i.reason_code GLOB 'low_ocr_confidence_*')
+                              AND substr(i.title, 1, length(?2)) = ?2 AND substr(i.title, -1) = ')'
+                             THEN substr(i.title, length(?2) + 1, length(i.title) - length(?2) - 1)
+                        END AS TEXT) AS legacy_block_id
+                 FROM review_issues i
+                 WHERE i.topic_id IN (SELECT value FROM json_each(?1)) AND i.state = 'open'
+             ), legacy_keys AS MATERIALIZED (
+                 SELECT DISTINCT topic_id, legacy_block_id, reason_code
+                 FROM open_issues WHERE legacy_block_id IS NOT NULL
+             ), legacy_sources AS MATERIALIZED (
+                 SELECT c.topic_id, c.block_id, c.reason, MIN(c.source_version_id) AS source_version_id
+                 FROM coverage_ledger c
+                 CROSS JOIN legacy_keys k
+                   ON k.topic_id = c.topic_id AND k.legacy_block_id = c.block_id AND k.reason_code = c.reason
+                 WHERE c.status = 'unresolved' AND c.topic_id IN (SELECT topic_id FROM legacy_keys)
+                 GROUP BY c.topic_id, c.block_id, c.reason
+                 HAVING COUNT(DISTINCT c.source_version_id) = 1
+             )
+             SELECT i.id, i.topic_id, i.target_entity_id, i.kind, i.reason_code, i.title, i.detail,
+                    i.state, i.old_payload_json, i.proposed_payload_json, i.source_label, s.source_version_id
+             FROM open_issues i
+             LEFT JOIN legacy_sources s
+               ON s.topic_id = i.topic_id AND s.block_id = i.legacy_block_id AND s.reason = i.reason_code
+             ORDER BY i.created_at DESC",
         )
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
     let issue_rows: Vec<(String, ReviewIssueProjection)> = i_stmt
-        .query_map([&ids], |r| {
+        .query_map(params![ids, OCR_ISSUE_TITLE_PREFIX], |r| {
+            let topic_id: String = r.get(1)?;
+            let kind: String = r.get(3)?;
+            let reason_code: String = r.get(4)?;
+            let title: String = r.get(5)?;
             let old_s: Option<String> = r.get(8)?;
             let new_s: Option<String> = r.get(9)?;
-            let old_val = old_s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let source_context = if kind == "source" {
+                review_issue_source_context(old_s.as_deref(), r.get(11)?, &title, &reason_code)
+                    .filter(|context| {
+                        let key = (topic_id.as_str(), context.source_version_id.as_str());
+                        let Some(source) = available_sources.get(&key) else { return false };
+                        match &context.locator {
+                            Some(SourceLocator::PdfPage { page, .. }) => source.format == "pdf"
+                                && source.page_count.is_none_or(|max| i64::from(*page) <= max),
+                            Some(SourceLocator::TextBlock { end_byte, .. }) => source.format == "markdown"
+                                && usize::try_from(source.byte_length).is_ok_and(|len| *end_byte <= len),
+                            None => source.format == "markdown",
+                            _ => false,
+                        }
+                    })
+            } else {
+                None
+            };
+            let old_val = old_s.filter(|_| kind != "source").and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let new_val = new_s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            Ok((r.get(1)?, ReviewIssueProjection {
+            Ok((topic_id.clone(), ReviewIssueProjection {
                 id: r.get(0)?,
-                topic_id: r.get(1)?,
+                topic_id,
                 target_entity_id: r.get(2)?,
-                kind: r.get(3)?,
-                reason_code: r.get(4)?,
-                title: r.get(5)?,
+                kind,
+                reason_code,
+                title,
                 detail: r.get(6)?,
                 state: r.get(7)?,
                 old_text: old_val.as_ref().and_then(summarize_payload_preview),
@@ -2749,6 +2867,7 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
                 old_payload: old_val,
                 proposed_payload: new_val,
                 source_label: r.get(10)?,
+                source_context,
             }))
         })
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
@@ -2758,7 +2877,7 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
     let mut sources_by_topic: HashMap<String, Vec<SourceDocProjection>> = HashMap::new();
     let mut entities_by_topic: HashMap<String, Vec<EntityNodeProjection>> = HashMap::new();
     let mut issues_by_topic: HashMap<String, Vec<ReviewIssueProjection>> = HashMap::new();
-    for (id, source) in source_rows { sources_by_topic.entry(id).or_default().push(source); }
+    for (id, source, _) in source_rows { sources_by_topic.entry(id).or_default().push(source); }
     for (id, entity) in entity_rows { entities_by_topic.entry(id).or_default().push(entity); }
     for (id, issue) in issue_rows { issues_by_topic.entry(id).or_default().push(issue); }
     Ok(rows.into_iter().map(|row| {
@@ -3143,5 +3262,26 @@ mod tests {
         // M-28: FTS5 search tolerates control chars / NUL bytes without crashing
         let safe_hits = lib.search(Some(&gen), "Lượng\0\x01tử", 10).unwrap();
         assert!(safe_hits.len() <= 10);
+    }
+
+    #[test]
+    fn ocr_review_rejects_malformed_persisted_and_legacy_context() {
+        let title = "Vùng chưa thể trích xuất rõ (pdf-p2-unresolved)";
+        let reason = "unreadable_scan_page";
+        let context = |old: Option<&str>, title: &str| {
+            review_issue_source_context(old, Some("legacy".into()), title, reason)
+        };
+        let valid = r#"{"ocr_source_context":{"source_version_id":"pdf","locator":{"kind":"pdf_page","page":2,"rects":[[0,0,1,1]],"block_id":"pdf-p2-unresolved"}}}"#;
+        assert_eq!(context(Some(valid), title).unwrap().source_version_id, "pdf");
+        for invalid in [
+            valid.replace(",\"block_id\":\"pdf-p2-unresolved\"", ""),
+            valid.replace("\"pdf-p2-unresolved\"", "\"\""),
+            valid.replace("\"page\":2", "\"page\":1"),
+            "{broken".into(),
+        ] {
+            assert!(context(Some(&invalid), title).is_none(), "{invalid}");
+        }
+        assert_eq!(context(None, title).unwrap().source_version_id, "legacy");
+        assert!(context(None, &title.replace("-p2-", "-p02-")).is_none());
     }
 }

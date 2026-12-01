@@ -2929,17 +2929,56 @@ fn close_empty_zombie_session(
 // The session revision renders the content captured for the occurrence. FSRS
 // uses the last revision that changed what the user is asked to recall.
 pub(crate) fn summary_is_completed(conn: &Connection, chapter_id: &str) -> Result<bool, DomainError> {
-    let row: Option<(String, String, Option<String>)> = conn.query_row(
-        "SELECT e.id, e.current_revision_id, cp.summary_revision_id FROM entities e
-         JOIN chapter_progress cp ON cp.chapter_id=e.parent_id
-         WHERE e.parent_id=?1 AND e.kind='summary' AND e.status='valid' AND e.deleted_at IS NULL
-           AND cp.summary_completed_at IS NOT NULL LIMIT 1", [chapter_id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(read_failed)?;
-    match row {
-        Some((entity,current,Some(completed))) => flashcard_revision_matches_recall(conn,&entity,&current,&completed),
-        Some((_,_,None)) => Ok(true),
-        None => Ok(false),
+    Ok(completed_summary_chapters(conn, &[chapter_id])?.contains(chapter_id))
+}
+
+pub(crate) fn completed_summary_chapters(
+    conn: &Connection,
+    chapter_ids: &[&str],
+) -> Result<HashSet<Id>, DomainError> {
+    if chapter_ids.is_empty() {
+        return Ok(HashSet::new());
     }
+    let ids = serde_json::to_string(chapter_ids)
+        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE candidates AS MATERIALIZED (
+             SELECT cp.chapter_id, summary.id AS entity_id, summary.current_revision_id AS current_id,
+                    cp.summary_revision_id AS completed_id
+             FROM chapter_progress cp
+             JOIN entities summary ON summary.id=(
+                 SELECT e.id FROM entities e
+                 WHERE e.parent_id=cp.chapter_id AND e.kind='summary' AND e.status='valid' AND e.deleted_at IS NULL
+                 LIMIT 1
+             )
+             WHERE cp.summary_completed_at IS NOT NULL
+               AND cp.chapter_id IN (SELECT value FROM json_each(?1))
+         ), lineage(chapter_id, entity_id, completed_id, id, base_revision_id, revision_class) AS (
+             SELECT c.chapter_id, c.entity_id, c.completed_id, r.id, r.base_revision_id, r.revision_class
+             FROM candidates c JOIN content_revisions r ON r.id=c.current_id AND r.entity_id=c.entity_id
+             WHERE c.current_id<>c.completed_id
+             UNION
+             SELECT child.chapter_id, child.entity_id, child.completed_id, parent.id, parent.base_revision_id, parent.revision_class
+             FROM lineage child JOIN content_revisions parent ON parent.id=child.base_revision_id AND parent.entity_id=child.entity_id
+             WHERE child.id<>child.completed_id AND child.revision_class IN ('cosmetic', 'metadata')
+         )
+         SELECT c.chapter_id, c.current_id,
+                c.completed_id IS NULL OR c.current_id=c.completed_id OR done.chapter_id IS NOT NULL
+         FROM candidates c
+         LEFT JOIN (SELECT chapter_id FROM lineage WHERE id=completed_id) done ON done.chapter_id=c.chapter_id",
+    ).map_err(read_failed)?;
+    let rows = stmt.query_map([ids], |row| {
+        let _: String = row.get(1)?;
+        Ok((row.get::<_, Id>(0)?, row.get::<_, bool>(2)?))
+    }).map_err(read_failed)?;
+    let mut completed = HashSet::new();
+    for row in rows {
+        let (chapter_id, done) = row.map_err(read_failed)?;
+        if done {
+            completed.insert(chapter_id);
+        }
+    }
+    Ok(completed)
 }
 
 pub(crate) fn flashcard_revision_matches_recall(

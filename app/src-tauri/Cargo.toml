@@ -1,6 +1,6 @@
 [package]
 name = "knowledge-desktop"
-version = "0.1.1"
+version = "0.1.2"
 description = "Knowledge — macOS offline-first personal learning application"
 authors = ["Nguyễn Thành Kiên (teakay1311)"]
 license = "Apache-2.0"
@@ -23,7 +23,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 rusqlite = { version = "0.34", features = ["bundled", "backup", "functions", "chrono"] }
 fsrs = "=6.6.2"
 uuid = { version = "1", features = ["v4", "serde"] }

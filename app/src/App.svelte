@@ -155,6 +155,13 @@
   let popupEditorProjection = $state<TopicProjection | null>(null);
   let editorRefreshSeq = $state(0);
   let sourceRefreshSeq = $state(0);
+  let reviewSourceOrigin = $state<{ topicId: string; sourceId: string } | null>(null);
+  $effect(() => {
+    if (reviewSourceOrigin && (!appStore.sourceViewerOpen || appStore.selectedTopicId !== reviewSourceOrigin.topicId
+      || appStore.activeSourceVersionId !== reviewSourceOrigin.sourceId)) {
+      reviewSourceOrigin = null;
+    }
+  });
   const activeEditorProjection = $derived(
     appStore.libraryAdvancedMode &&
       editorSnapshot?.generation === appStore.generationSeq &&
@@ -1452,7 +1459,7 @@
       if (appStore.libraryEditorLessonId && lessonEditorRef) {
         lessonEditorRef.saveCurrentDraft();
       } else {
-        toastStore.push({ title: uiText('Đã lưu trạng thái hiện tại'), variant: 'info' });
+        toastStore.push({ title: uiText('Không có bài nào đang mở để lưu bản nháp.'), variant: 'info' });
       }
     } else if (action === 'file.export') {
       const targetIds = appStore.selectedTopic
@@ -1491,8 +1498,17 @@
   }
   function closeSourceViewer() {
     if (sourceApprovalBusy) return;
+    reviewSourceOrigin = null;
     sourceAssistance = null;
     appStore.sourceViewerOpen = false;
+  }
+  function restoreReviewAfterMissingSource(sourceId: string) {
+    if (!reviewSourceOrigin || reviewSourceOrigin.sourceId !== sourceId
+      || reviewSourceOrigin.topicId !== appStore.selectedTopicId || appStore.activeSourceVersionId !== sourceId) return false;
+    closeSourceViewer();
+    appStore.reviewPanelOpen = true;
+    toastStore.push({ title: uiText('Nguồn không khả dụng'), variant: 'error' });
+    return true;
   }
   function handleGlobalKeydown(e: KeyboardEvent) {
     if (e.isComposing || e.defaultPrevented || hasActiveMenu()) return;
@@ -2506,8 +2522,10 @@
         closePopup();
         await appStore.refreshTopicDetail(targetTopic.id);
         toastStore.push({
-          title: uiText(`Đã tạo ${keptCount} đề xuất cập nhật (xem trong Rà soát)`),
-          variant: 'success',
+          title: uiText(keptCount > 0
+            ? `Đã tạo ${keptCount} đề xuất cập nhật (xem trong Rà soát)`
+            : 'Không có đề xuất phù hợp để cập nhật'),
+          variant: keptCount > 0 ? 'success' : 'info',
         });
       } else if (spec === 'POP-19') {
         if (payload?.review) {
@@ -2709,7 +2727,15 @@
     if (m === 'post-chapter') return uiText(`Chương ${chNum} / Ôn luyện`);
     if (m === 'flashcard') return uiText(`Chương ${chNum} / Flashcard`);
     if (m === 'qa') return uiText(`Chương ${chNum} / Q&A`);
-    if (m.startsWith('game')) return uiText(`Chương ${chNum} / Mini Game`);
+    if (m.startsWith('game')) {
+      const session = m === 'game-select' ? null : appStore.activeSession;
+      const chapter = session?.mode === 'game'
+        ? activeTopic?.chapters.find(candidate => candidate.id === session.chapter_id)
+        : pendingGameScope === 'topic' ? undefined : activeChapter;
+      return chapter
+        ? uiText(`Chương ${chapter.order} / Mini Game`)
+        : `${activeTopic?.title ?? uiText('Chủ đề')} / Mini Game`;
+    }
     return uiText(`Chương ${chNum} / Kết quả`);
   });
 
@@ -3909,6 +3935,7 @@
         filename={appStore.activeSourceFilename}
         page={appStore.activeSourcePage}
         onContentReady={sourceAssistance ? approveDisplayedSource : undefined}
+        onSourceUnavailable={reviewSourceOrigin ? restoreReviewAfterMissingSource : undefined}
         closeDisabled={sourceApprovalBusy}
         onOpenExternal={(!isTauriRuntime() || appStore.activeSourceVersionId) ? async () => {
           if (isTauriRuntime() && appStore.activeSourceVersionId) {
@@ -3945,14 +3972,24 @@
         <ReviewIssuesPanel
           issues={appStore.selectedTopic.issues}
           onOpenEditor={async (issue) => {
+            if (issue.kind === 'source') {
+              const context = issue.sourceContext;
+              const topic = appStore.selectedTopic;
+              const source = topic?.sources.find((s) => s.id === context?.sourceVersionId);
+              if (!context || !topic || !source || source.format !== context.format || source.status === 'missing'
+                || !Number.isSafeInteger(context.page) || context.page < 1
+                || (source.pageCount !== undefined && context.page > source.pageCount)) {
+                toastStore.push({ title: uiText('Nguồn không khả dụng'), variant: 'error' });
+                return;
+              }
+              reviewSourceOrigin = { topicId: topic.id, sourceId: source.id };
+              appStore.openSourceDocument(source.id, source.filename, context.page);
+              appStore.reviewPanelOpen = false;
+              return;
+            }
             appStore.reviewPanelOpen = false;
             const entityId = issue?.targetEntityId ?? null;
-            if (issue?.kind === 'source') {
-              const src =
-                appStore.selectedTopic?.sources.find((s) => s.id === entityId) ??
-                appStore.selectedTopic?.sources[0];
-              appStore.openSourceDocument(src?.id ?? entityId ?? null, src?.filename ?? issue.title, 1);
-            } else if (issue?.kind === 'flashcard' || issue?.kind === 'qa' || issue?.kind === 'game') {
+            if (issue?.kind === 'flashcard' || issue?.kind === 'qa' || issue?.kind === 'game') {
               const targetPop = issue.kind === 'flashcard' ? 'POP-14' : issue.kind === 'qa' ? 'POP-15' : 'POP-16';
               const topicId = appStore.selectedTopic?.id;
               if (isTauriRuntime() && topicId) {

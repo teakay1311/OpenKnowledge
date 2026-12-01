@@ -385,6 +385,16 @@ async function releaseDraftRead(page: Page) {
   await page.evaluate(() => (window as any).draftRegression.releaseRead());
 }
 
+test('native Save Draft reports an unopened lesson without writing a draft', async ({ page }) => {
+  await openTopic(page);
+  await page.evaluate(() => {
+    const runtime = window as any;
+    runtime.postfixCallbacks[runtime.postfixListeners['knowledge://menu-action']]({ payload: 'file.save' });
+  });
+  await expect(page.getByText('Không có bài nào đang mở để lưu bản nháp.', { exact: true })).toBeVisible();
+  expect(await callsFor(page, 'save_content_draft')).toHaveLength(0);
+});
+
 for (const failWrite of [0, 1, 2]) {
   test(`REG-DRAFT-ORDER keeps the latest confirmed draft (failed write ${failWrite})`, async ({ page }) => {
     await openDraftRegressionSummary(page, failWrite);

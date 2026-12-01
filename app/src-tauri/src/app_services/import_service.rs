@@ -2,7 +2,7 @@ use crate::app_services::bootstrap::AppBootstrap;
 use crate::domain::knowledge_engine::{synthesize_rule_first, SynthesizedPracticeItem, SynthesizedTopic};
 use crate::domain::types::{
     canonical_json_sha256, normalize_entity_name, normalize_search_key, DomainError, EventEnvelope,
-    Id, TemplatePayload, SYSTEM_UNCLASSIFIED_FOLDER_ID,
+    read_pdf_locator_exact, Id, SourceLocator, TemplatePayload, SYSTEM_UNCLASSIFIED_FOLDER_ID,
 };
 use crate::domain::validator::compute_semantic_hash;
 use crate::infra::ai::manifest::find_model_manifest;
@@ -1433,11 +1433,55 @@ impl ImportService {
                 let alive: bool = ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM topics t JOIN topic_documents td ON td.topic_id=t.id WHERE t.id=?1 AND t.deleted_at IS NULL AND td.source_version_id=?2 AND td.detached_at IS NULL)",params![topic_id,&sv_id],|r|r.get(0))
                     .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
                 if !alive { return Err(DomainError::not_found("CONTENT_NOT_FOUND","Chủ đề hoặc liên kết nguồn không còn tồn tại.")); }
-                // Order slides hierarchically (chapter -> lesson -> slide) and scope to sv_id in multi-source topics (H-13)
-                let load_slides = |filter_sv: Option<&str>| -> Result<Vec<(String, Option<String>, String)>, DomainError> {
-                    let mut st = ctx
-                        .tx
-                        .prepare(
+                // PDF/Markdown synthesis can change the number of slides. Match by
+                // the saved source locator before creating a proposal for an existing slide.
+                let candidates = synth.chapters.iter().flat_map(|ch| &ch.lessons)
+                    .flat_map(|lesson| &lesson.slides).collect::<Vec<_>>();
+                let targets = if matches!(fmt, DocumentFormat::Pdf | DocumentFormat::Markdown) {
+                    let mut stmt = ctx.tx.prepare(
+                        "SELECT DISTINCT e.id, r.id, r.payload_json, sr.locator_json
+                         FROM entities e JOIN content_revisions r ON r.id=e.current_revision_id AND r.entity_id=e.id
+                         JOIN json_each(CASE WHEN json_valid(r.source_ref_ids_json) THEN r.source_ref_ids_json ELSE '[]' END) ref
+                         JOIN source_references sr ON sr.id=ref.value
+                         WHERE e.topic_id=?1 AND e.kind='slide' AND e.deleted_at IS NULL
+                           AND sr.source_version_id=?2 AND sr.availability='available'",
+                    ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let rows = stmt.query_map(params![topic_id, &sv_id], |r| {
+                        Ok((r.get::<_, String>(3)?, (r.get::<_, String>(0)?, Some(r.get(1)?), r.get(2)?)))
+                    }).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let mut by_locator = HashMap::new();
+                    for row in rows {
+                        let (locator, target) = row.map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                        let Some(locator) = (if fmt == DocumentFormat::Pdf {
+                            read_pdf_locator_exact(&locator)
+                        } else {
+                            serde_json::from_str::<SourceLocator>(&locator).ok()
+                        }) else { continue };
+                        let key = reprocess_locator_key(&locator)
+                            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
+                        by_locator.entry(key).and_modify(|entry: &mut Option<(String, Option<String>, String)>| {
+                            if entry.as_ref().is_some_and(|(entity, _, _)| entity != &target.0) {
+                                *entry = None;
+                            }
+                        }).or_insert(Some(target));
+                    }
+                    let mut by_entity = HashMap::new();
+                    let mut matches = Vec::new();
+                    for candidate in candidates {
+                        let locator = reprocess_locator_key(&candidate.locator)
+                            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
+                        if let Some(Some(target)) = by_locator.get(&locator) {
+                            let (entity, _, _): &(String, Option<String>, String) = target;
+                            *by_entity.entry(entity.clone()).or_insert(0) += 1;
+                            matches.push((candidate, target.clone()));
+                        }
+                    }
+                    matches.retain(|(_, (entity, _, _))| by_entity.get(entity) == Some(&1));
+                    matches
+                } else {
+                    // Retain the existing ordering rules for the other import formats.
+                    let load_slides = |filter_sv: Option<&str>| -> Result<Vec<(String, Option<String>, String)>, DomainError> {
+                        let mut st = ctx.tx.prepare(
                             "SELECT e.id, e.current_revision_id, COALESCE(cr.payload_json, '{}')
                              FROM entities e
                              LEFT JOIN entities les ON les.id = e.parent_id
@@ -1452,57 +1496,43 @@ impl ImportService {
                                  )
                                )
                              ORDER BY COALESCE(ch.sort_order, 0) ASC, COALESCE(les.sort_order, 0) ASC, e.sort_order ASC, e.id ASC",
-                        )
-                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-                    let rows = st
-                        .query_map(params![topic_id, filter_sv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
-                        .filter_map(Result::ok)
-                        .collect();
-                    Ok(rows)
+                        ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                        let rows = st.query_map(params![topic_id, filter_sv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                        Ok(rows.filter_map(Result::ok).collect())
+                    };
+                    let mut slides = load_slides(Some(&sv_id))?;
+                    if slides.is_empty() {
+                        slides = load_slides(None)?;
+                    }
+                    candidates.into_iter().zip(slides).collect()
                 };
-                let mut existing_slides = load_slides(Some(&sv_id))?;
-                if existing_slides.is_empty() {
-                    existing_slides = load_slides(None)?;
-                }
 
                 let now = WriteContext::now_ms();
                 let mut pids = Vec::new();
-                let mut slide_idx = 0usize;
-                for ch in &synth.chapters {
-                    for les in &ch.lessons {
-                        for sl in &les.slides {
-                            let pid = Uuid::new_v4().to_string();
-                            let matched = existing_slides.get(slide_idx);
-                            let target_eid = matched.map(|m| m.0.clone());
-                            let target_rev = matched.and_then(|m| m.1.clone());
-                            let old_payload = matched.map(|m| m.2.clone());
-                            slide_idx += 1;
-                            if target_eid.is_none() || target_rev.is_none() {
-                                continue;
-                            }
-                            ctx.tx
-                                .execute(
-                                    "INSERT INTO review_issues
-                                     (id, topic_id, target_entity_id, target_revision_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at)
-                                     VALUES (?1, ?2, ?3, ?4, 'proposal', 'reprocess_proposal', ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?10)",
-                                    params![
-                                        &pid,
-                                        topic_id,
-                                        target_eid,
-                                        target_rev,
-                                        format!("Đề xuất cập nhật: {}", sl.title),
-                                        "Đề xuất tổng hợp lại từ tài liệu nguồn. Nội dung bạn đã sửa vẫn được bảo vệ cho tới khi áp dụng.",
-                                        old_payload,
-                                        serde_json::to_string(&sl.payload).unwrap(),
-                                        &filename,
-                                        now
-                                    ],
-                                )
-                                .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                            pids.push(pid);
-                        }
-                    }
+                for (sl, (target_eid, target_rev, old_payload)) in targets {
+                    let pid = Uuid::new_v4().to_string();
+                    let Some(target_rev) = target_rev else { continue };
+                    ctx.tx
+                        .execute(
+                            "INSERT INTO review_issues
+                             (id, topic_id, target_entity_id, target_revision_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, 'proposal', 'reprocess_proposal', ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?10)",
+                            params![
+                                &pid,
+                                topic_id,
+                                target_eid,
+                                target_rev,
+                                format!("Đề xuất cập nhật: {}", sl.title),
+                                "Đề xuất tổng hợp lại từ tài liệu nguồn. Nội dung bạn đã sửa vẫn được bảo vệ cho tới khi áp dụng.",
+                                old_payload,
+                                serde_json::to_string(&sl.payload).unwrap(),
+                                &filename,
+                                now
+                            ],
+                        )
+                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    pids.push(pid);
                 }
                 ctx.emit_event(
                     "review_issues.changed",
@@ -2169,6 +2199,16 @@ fn validate_package_dependency_targets(package:&crate::infra::extractors::json_p
     Ok(())
 }
 
+fn reprocess_locator_key(locator: &SourceLocator) -> serde_json::Result<String> {
+    if let SourceLocator::PdfPage { page, rects, block_id } = locator {
+        if rects.iter().flatten().any(|value| *value == 0.0 && value.is_sign_negative()) {
+            let rects = rects.iter().map(|rect| rect.map(|value| if value == 0.0 { 0.0 } else { value })).collect();
+            return serde_json::to_string(&SourceLocator::PdfPage { page: *page, rects, block_id: block_id.clone() });
+        }
+    }
+    serde_json::to_string(locator)
+}
+
 fn ready_source_size(conn: &rusqlite::Connection, sha: &str) -> Result<Option<u64>, DomainError> {
     conn.query_row(
         "SELECT byte_length FROM source_blobs WHERE sha256 = ?1 AND state = 'ready'",
@@ -2417,11 +2457,16 @@ fn publish_synthesized_topic(
     let mut issue_ids = Vec::new();
     for iss in &synth.issues {
         let iid = Uuid::new_v4().to_string();
+        let source_context = iss.source_locator.as_ref().map(|locator| {
+            serde_json::to_string(&json!({
+                "ocr_source_context": { "source_version_id": source_version_id, "locator": locator }
+            }))
+        }).transpose().map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
         ctx.tx
             .execute(
-                "INSERT INTO review_issues (id, topic_id, kind, reason_code, title, detail, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?7)",
-                params![&iid, topic_id, &iss.kind, &iss.reason_code, &iss.title, &iss.detail, now],
+                "INSERT INTO review_issues (id, topic_id, kind, reason_code, title, detail, state, created_at, updated_at, old_payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?7, ?8)",
+                params![&iid, topic_id, &iss.kind, &iss.reason_code, &iss.title, &iss.detail, now, source_context],
             )
             .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
         issue_ids.push(iid);
@@ -2616,6 +2661,25 @@ mod tests {
 
 
     #[test]
+    fn pdf_reprocess_locator_preserves_exact_coordinates() {
+        let stored = r#"{"kind":"pdf_page","page":1,"rects":[[0.09363297398151255,0.19,0.73,0.21]],"block_id":"pdf-p1-ocr-1"}"#;
+        let scientific = stored.replace("0.09363297398151255", "9.363297398151255e-2");
+        let changed = stored.replace("0.09363297398151255", "0.09363297398151256");
+        let candidate = SourceLocator::PdfPage {
+            page: 1,
+            rects: vec![[0.09363297398151255, 0.19, 0.73, 0.21]],
+            block_id: Some("pdf-p1-ocr-1".into()),
+        };
+        assert_eq!(read_pdf_locator_exact(stored), Some(candidate.clone()));
+        assert_eq!(read_pdf_locator_exact(&scientific), Some(candidate.clone()));
+        assert_ne!(read_pdf_locator_exact(&changed), Some(candidate));
+        assert!(read_pdf_locator_exact(&stored.replace("0.73", "0.01")).is_none());
+        let negative_zero = read_pdf_locator_exact(&stored.replace("0.09363297398151255", "-0.0")).unwrap();
+        let positive_zero = read_pdf_locator_exact(&stored.replace("0.09363297398151255", "0.0")).unwrap();
+        assert_eq!(reprocess_locator_key(&negative_zero).unwrap(), reprocess_locator_key(&positive_zero).unwrap());
+    }
+
+    #[test]
     fn end_to_end_markdown_import_duplicate_and_reprocess_proposals() {
         let dir = tempdir().unwrap();
         let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
@@ -2681,6 +2745,67 @@ mod tests {
             .reprocess_document("req-reproc-1", Some(&gen), &done.published_topic_ids[0], None)
             .unwrap();
         assert!(!props.is_empty());
+    }
+
+    #[test]
+    fn markdown_reprocess_uses_unique_source_location_instead_of_slide_order() {
+        let d = tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(&d.path().join("data"), &d.path().join("cache")).unwrap());
+        let svc = ImportService::new(boot.clone());
+        let path = d.path().join("source.md");
+        fs::write(&path, "# Chapter\n\n## Lesson\n\nFirst source paragraph.\n\nSecond source paragraph.").unwrap();
+        let handles = svc.register_native_paths(&[path]);
+        let (batch, _) = svc.start_import("import", None, &StartImportPayload {
+            handle_ids: vec![handles[0].handle_id.clone()], target_mode: "separate".into(),
+            target_folder_id: None, target_topic_id: None, group_title: None,
+        }).unwrap();
+        let (job, _) = svc.process_job(&batch.job_ids[0]).unwrap();
+        let topic = &job.published_topic_ids[0];
+        let refs = {
+            let conn = boot.db.lock_writer().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT e.id,r.id,s.id,s.locator_json FROM entities e
+                 JOIN content_revisions r ON r.id=e.current_revision_id
+                 JOIN source_references s ON s.id=json_extract(r.source_ref_ids_json,'$[0]')
+                 WHERE e.topic_id=?1 AND e.kind='slide' ORDER BY e.sort_order",
+            ).unwrap();
+            let refs = stmt.query_map([topic], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+            ))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+            conn.execute("UPDATE entities SET sort_order=1-sort_order WHERE topic_id=?1 AND kind='slide'", [topic]).unwrap();
+            let locator = serde_json::from_str::<Value>(&refs[0].3).unwrap();
+            conn.execute("UPDATE source_references SET locator_json=?1 WHERE id=?2",
+                params![serde_json::to_string_pretty(&locator).unwrap(), refs[0].2]).unwrap();
+            refs
+        };
+        assert_eq!(refs.len(), 2);
+        let (proposals, _) = svc.reprocess_document("reordered", None, topic, None).unwrap();
+        assert_eq!(proposals.len(), 2);
+        {
+            let conn = boot.db.lock_writer().unwrap();
+            for ((entity, revision, _, _), expected) in refs.iter().zip(["First source paragraph.", "Second source paragraph."]) {
+                let proposed: String = conn.query_row(
+                    "SELECT proposed_payload_json FROM review_issues WHERE target_entity_id=?1 AND target_revision_id=?2",
+                    params![entity, revision], |r| r.get(0),
+                ).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&proposed).unwrap()["definition"], expected);
+            }
+            conn.execute("UPDATE source_references SET locator_json=?1 WHERE id=?2", params![refs[0].3, refs[1].2]).unwrap();
+        }
+        let (ambiguous, _) = svc.reprocess_document("ambiguous", None, topic, None).unwrap();
+        assert!(ambiguous.is_empty());
+        {
+            let conn = boot.db.lock_writer().unwrap();
+            conn.execute("UPDATE source_references SET availability='missing' WHERE id IN (?1,?2)",
+                params![refs[0].2, refs[1].2]).unwrap();
+        }
+        let (missing, _) = svc.reprocess_document("missing", None, topic, None).unwrap();
+        assert!(missing.is_empty());
+        let conn = boot.db.lock_writer().unwrap();
+        for (entity, revision, _, _) in &refs {
+            let actual: String = conn.query_row("SELECT current_revision_id FROM entities WHERE id=?1", [entity], |r| r.get(0)).unwrap();
+            assert_eq!(&actual, revision);
+        }
     }
 
     #[test]

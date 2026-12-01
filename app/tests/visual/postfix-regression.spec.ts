@@ -124,6 +124,71 @@ async function callsFor(page: Page, command: string): Promise<Record<string, unk
   }, command);
 }
 
+for (const [mode, title] of [
+  ['linked', 'opens its linked PDF page'],
+  ['unavailable', 'keeps the panel open without a usable source'],
+  ['missingFile', 'returns to the panel when the PDF disappeared'],
+  ['markdown', 'opens the Markdown source of a table-limit issue'],
+  ['legacyMarkdown', 'opens a resolved legacy Markdown source on page one'],
+  ['unavailableMarkdown', 'keeps the panel open for an unresolved legacy Markdown source'],
+] as const) {
+  test(`OCR review ${title}`, async ({page}) => {
+    await openTopic(page);
+    await page.evaluate(async (scenario) => {
+      const w = window as any;
+      const markdown = ['markdown', 'legacyMarkdown', 'unavailableMarkdown'].includes(scenario);
+      for (const dto of [w.postfixFixture.publicTopic, w.postfixFixture.editor]) {
+        dto.sources = [
+          {id:'first-source',filename:'First.md',format:'markdown',byte_length:50,is_missing:false},
+          markdown
+            ? {id:'scan-source',filename:'First.md',format:'markdown',byte_length:100,is_missing:false}
+            : {id:'scan-source',filename:'Scan.pdf',format:'pdf',byte_length:100,page_count:2,is_missing:false},
+        ];
+        dto.issues = [{
+          id:'ocr-issue', topic_id:dto.id, kind:'source', state:'open',
+          reason_code:markdown ? 'markdown_table_limit' : 'unreadable_scan_page',
+          title:markdown ? 'Vùng chưa thể trích xuất rõ (md-b3)' : 'Vùng chưa thể trích xuất rõ (pdf-p2-unresolved)', detail:'Source',
+          ...(!['unavailable','unavailableMarkdown'].includes(scenario) ? {source_context:{
+            source_version_id:'scan-source',
+            ...(scenario === 'legacyMarkdown' ? {} : {locator: markdown
+              ? {kind:'text_block',block_id:'md-b3',start_byte:10,end_byte:60}
+              : {kind:'pdf_page',page:2,block_id:'pdf-p2-unresolved',rects:[[0,0,1,1]]}}),
+          }} : {}),
+        }];
+        dto.open_issue_count = 1;
+      }
+      const original = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (command: string, args: Record<string, unknown>) => {
+        if (command === 'render_source_page') {
+          w.postfixCalls.push([command, args]);
+          return {status:'ok',database_generation_id:'fixture',data_revision:1,
+            data:{source_version_id:args.sourceVersionId, filename:'Scan.pdf',
+              format:markdown ? 'markdown' : 'pdf', page:args.page, total_pages:markdown ? 1 : 2,
+              is_missing:scenario === 'missingFile', image_data_url:markdown ? null : 'data:image/png;base64,iVBORw0KGgo=',
+              text_content:markdown ? 'Original Markdown' : null}};
+        }
+        return original(command, args);
+      };
+      const path = '/src/lib/stores/app-state.svelte.ts';
+      const { appStore } = await import(/* @vite-ignore */ path);
+      await appStore.refreshTopicDetail('postfix-topic');
+      appStore.reviewPanelOpen = true;
+    }, mode);
+    const review = page.getByRole('complementary', {name:'Phần cần kiểm tra'});
+    await review.getByRole('button',{name:'Mở',exact:true}).click();
+    if (mode === 'linked' || mode === 'markdown' || mode === 'legacyMarkdown') {
+      await expect.poll(() => callsFor(page,'render_source_page')).toEqual([
+        expect.objectContaining({sourceVersionId:'scan-source',page:mode === 'linked' ? 2 : 1}),
+      ]);
+      await expect(review).toHaveCount(0);
+    } else {
+      await expect(page.getByText('Nguồn không khả dụng', {exact:true})).toBeVisible();
+      await expect(review).toBeVisible();
+      expect(await callsFor(page,'render_source_page')).toHaveLength(mode === 'missingFile' ? 1 : 0);
+    }
+  });
+}
+
 test('postrelease Settings surfaces save and delete-impact errors without inventing denied permission', async ({page}) => {
  await openTopic(page);
  await page.evaluate(()=>{const w=window as any,original=w.__TAURI_INTERNALS__.invoke;
@@ -499,6 +564,7 @@ test('wave4 matching UI submits opaque pair ids and preserves wrong count throug
   };
  });
  await page.getByRole('tab',{name:'Mini Game',exact:true}).click();await page.getByRole('button',{name:'Mở trong Học tập',exact:true}).first().click();
+ await expect(page.getByText('Chủ đề hồi quy / Mini Game',{exact:true})).toBeVisible();
  await page.getByRole('button',{name:'Alpha',exact:true}).click();await page.getByRole('button',{name:'Second',exact:true}).click();
  await expect(page.getByText(/Số lần ghép sai: 1/)).toBeVisible();
  await page.getByRole('button',{name:'First',exact:true}).click();await expect(page.getByRole('button',{name:'Alpha',exact:true})).toBeDisabled();
@@ -516,6 +582,7 @@ test('wave4 reprocess requests a PDF password, retries wrong input, and retains 
  await page.getByRole('button',{name:'Menu chủ đề'}).click();await page.getByRole('menuitem',{name:'Tổng hợp lại',exact:true}).click();await page.getByRole('button',{name:'Bắt đầu',exact:true}).click();
  const password=page.getByRole('dialog',{name:'PDF được bảo vệ'});await expect(password).toBeVisible();await password.getByLabel('Mật khẩu tài liệu').fill('wrong');await password.locator('[data-action-id="POP-04.confirm"]').click();
  await expect(password).toContainText('Mật khẩu không đúng');await password.getByLabel('Mật khẩu tài liệu').fill('qa-secret');await password.locator('[data-action-id="POP-04.confirm"]').click();await expect(password).toHaveCount(0);
+ await expect(page.getByText('Không có đề xuất phù hợp để cập nhật',{exact:true})).toBeVisible();
  await expect.poll(()=>callsFor(page,'reprocess_document')).toHaveLength(3);
  const calls=await callsFor(page,'reprocess_document');expect(calls.every(call=>call.topicId==='postfix-topic'&&call.sourceVersionId==='protected-source')).toBe(true);
 });
