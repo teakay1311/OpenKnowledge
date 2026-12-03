@@ -41,7 +41,7 @@ describe('Nov 27 fixes', () => {
     expect(formatDomainError({code:'RESTORE_INVALID',message_key:'Gói lỗi',retryable:false})).toContain('backup');
   });
   it('focuses source search without opening a second dialog', async () => {
-    render(SourceViewer,{filename:'Source',onClose:vi.fn()});
+    render(SourceViewer,{filename:'Source',handlesGlobalFind:true,onClose:vi.fn()});
     window.dispatchEvent(new CustomEvent('knowledge:source-find'));
     await waitFor(()=>expect(screen.getByPlaceholderText(/Tìm văn bản trong nguồn/)).toHaveFocus());
   });

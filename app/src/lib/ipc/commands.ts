@@ -85,6 +85,7 @@ export interface ReviewIssueProjection {
 
 export interface TopicProjection {
   id: string;
+  catalogue_only?: boolean;
   folder_id: string;
   folder_name: string;
   title: string;
@@ -456,6 +457,7 @@ function formatRelativeTime(tsMs: number | null | undefined, locale: Locale): st
 export function mapFolderProjectionToFolderItem(f: FolderProjection): FolderItem {
   return {
     id: f.id,
+    metadataRev: f.metadata_rev,
     name: f.name,
     topicCount: f.topic_count,
     isSystem: f.is_system,
@@ -1062,6 +1064,7 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
       : 'proposal') as ReviewIssueItem['kind'],
     title: iss.title,
     reason: iss.detail || iss.reason_code,
+    reasonCode: iss.reason_code,
     oldText: iss.old_text ?? undefined,
     newText: iss.proposed_text ?? undefined,
     sourceLabel: iss.source_label ?? undefined,
@@ -1091,6 +1094,8 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
 
   return {
     id: proj.id,
+    metadataRev: proj.metadata_rev,
+    catalogueOnly: proj.catalogue_only === true,
     folderId: proj.folder_id,
     folderName: proj.folder_name,
     title: proj.title,
@@ -1225,10 +1230,11 @@ export const ipcCommands = {
       expectedMetadataRev: expectedMetadataRev ?? null,
     }),
   deleteFolder: (folderId: string) => invokeUnwrap<string[]>('delete_folder', { folderId }),
-  getLibrarySnapshot: (folderId?: string | null, query?: string | null) =>
+  getLibrarySnapshot: (folderId?: string | null, query?: string | null, detailIds?: string[]) =>
     invokeUnwrap<TopicProjection[]>('get_library_snapshot', {
       folderId: folderId ?? null,
       query: query ?? null,
+      ...(detailIds ? { detailIds } : {}),
     }),
   getTopicDetail: (topicId: string, options?: { forEditor?: boolean }) =>
     invokeUnwrap<TopicProjection>('get_topic_detail', { topicId, ...(options?.forEditor ? { forEditor: true } : {}) }),
@@ -1510,8 +1516,8 @@ export const ipcCommands = {
     invokeUnwrap<boolean>('start_model_download', { modelId }, { includeGeneration: false }),
   pauseModelDownload: () =>
     invokeUnwrap<boolean>('pause_model_download', {}, { includeGeneration: false }),
-  cancelModelDownload: () =>
-    invokeUnwrap<boolean>('cancel_model_download', {}, { includeGeneration: false }),
+  cancelModelDownload: (modelId: string) =>
+    invokeUnwrap<boolean>('cancel_model_download', { modelId }, { includeGeneration: false }),
   requestAiShutdown: (mode: 'finish_then_off' | 'safe_cancel') =>
     invokeUnwrap<boolean>('request_ai_shutdown', { mode }, { includeGeneration: false }),
   testInstalledModel: (modelId: string) =>

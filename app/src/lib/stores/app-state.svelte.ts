@@ -50,6 +50,7 @@ function createAppStore() {
 
   // Library view state (preserved across tab switches per §7.2)
   let selectedTopicId = $state<string | null>(null);
+  let failedTopicDetailId = $state<string | null>(null);
   let librarySubTab = $state<LibrarySubTab>('content');
   let libraryAdvancedMode = $state(false);
   let libraryEditorLessonId = $state<string | null>(null);
@@ -117,7 +118,7 @@ function createAppStore() {
     const startedDetailClock = detailClock;
     const results = await Promise.allSettled([
       ipcCommands.listFolders(),
-      ipcCommands.getLibrarySnapshot(),
+      ipcCommands.getLibrarySnapshot(null, null, [selectedTopicId, learningTopicId].filter((id): id is string => Boolean(id))),
       ipcCommands.getDashboardSnapshot(),
     ]);
     if (seq !== hydrateSeq) return;
@@ -163,6 +164,12 @@ function createAppStore() {
         }
       } else if (topics.length === 0 && learningMode !== 'none') {
         exitLearningSession();
+      }
+    }
+    for (const id of new Set([selectedTopicId, learningTopicId])) {
+      if (id && topics.some(topic => topic.id === id && topic.catalogueOnly)) {
+        await refreshTopicDetail(id);
+        if (seq !== hydrateSeq) return;
       }
     }
     hydrateError = errors.length > 0 ? errors[0] : null;
@@ -217,14 +224,19 @@ function createAppStore() {
       }
       throw failed();
     };
-    try { return await Promise.race([load(), deadline]); }
-    finally { expired = true; clearTimeout(timer); }
+    try {
+      return await Promise.race([load(), deadline]);
+    } catch (error) {
+      if (current() && selectedTopicId === topicId) failedTopicDetailId = topicId;
+      throw error;
+    } finally { expired = true; clearTimeout(timer); }
   }
 
   function resetAfterGenerationChange() {
     generationSeq += 1;
     hydrateSeq++;
     detailSeq.clear(); detailApplied.clear(); detailClock = 0;
+    failedTopicDetailId = null;
     topics = [];
     folders = [];
     dashboardSnapshot = null;
@@ -255,6 +267,7 @@ function createAppStore() {
     if (tab === 'learning' && activeTab === 'learning' && learningMode === 'total-review') {
       learningMode = 'none';
     }
+    if (activeTab !== tab) reviewPanelOpen = false;
     activeTab = tab;
     overlaySidebarOpen = false;
   }
@@ -276,13 +289,27 @@ function createAppStore() {
     manualSidebarOpen = layout.sidebarMode !== 'expanded';
   }
 
+  function loadSelectedTopicDetail() {
+    const topicId = selectedTopicId;
+    if (!topicId) return;
+    failedTopicDetailId = null;
+    if (selectedTopic?.catalogueOnly) {
+      void refreshTopicDetailForNavigation(topicId, () => selectedTopicId === topicId).catch(() => {});
+    } else {
+      void refreshTopicDetail(topicId);
+    }
+  }
+
   function openTopicDetail(topicId: string, loadDetail = true) {
+    failedTopicDetailId = null;
+    // A queued review panel belongs to the topic that opened it, never to the next one.
+    reviewPanelOpen = false;
     selectedTopicId = topicId;
     libraryEditorLessonId = null;
     activeTab = 'library';
     if (isTauriRuntime()) {
       void ipcCommands.recordTopicAccess(topicId, 'library').catch(() => {});
-      if (loadDetail) void refreshTopicDetail(topicId);
+      if (loadDetail) loadSelectedTopicDetail();
     }
   }
 
@@ -302,7 +329,11 @@ function createAppStore() {
 
   function startLearningMode(mode: LearningSessionMode, topicId?: string) {
     if (topicId) learningTopicId = topicId;
+    reviewPanelOpen = false;
     activeTab = 'learning';
+    if (mode === 'result-progress' && !learningTopic?.chapters[learningChapterIndex]) {
+      learningChapterIndex = 0;
+    }
     learningMode = mode;
     resultDetailOpen = false;
     if (
@@ -324,6 +355,7 @@ function createAppStore() {
   }
 
   function exitLearningSession() {
+    if (learningChapterIndex < 0) learningChapterIndex = 0;
     learningMode = 'none';
     activeSession = null;
     learningFocusMode = false;
@@ -351,6 +383,7 @@ function createAppStore() {
     get generationSeq() { return generationSeq; },
     set hydrateError(v: string | null) { hydrateError = v; },
     get selectedTopicId() { return selectedTopicId; },
+    get selectedTopicDetailFailed() { return selectedTopicId !== null && failedTopicDetailId === selectedTopicId; },
     get selectedTopic() { return selectedTopic; },
     get librarySubTab() { return librarySubTab; },
     set librarySubTab(v: LibrarySubTab) { librarySubTab = v; },
@@ -408,6 +441,7 @@ function createAppStore() {
     setTab,
     toggleSidebar,
     openTopicDetail,
+    loadSelectedTopicDetail,
     openSourceDocument,
     backToLibraryList,
     startLearningMode,

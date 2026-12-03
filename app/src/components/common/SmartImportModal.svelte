@@ -133,7 +133,7 @@
           type="button"
           class="imp-file-row__rm"
           disabled={submitting}
-          aria-label="Bỏ {file.name}"
+          aria-label={isEn ? `Remove ${file.name}` : `Bỏ ${file.name}`}
           data-action-id="IMP-02"
           data-entity-id={file.id}
           onclick={() => removeFile(file.id)}

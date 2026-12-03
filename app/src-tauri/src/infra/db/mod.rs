@@ -582,7 +582,27 @@ impl DbManager {
 
     /// Safely garbage-collect `gc_pending` source blobs under `writer_lock` -> `blobs` lock order.
     pub fn gc_pending_source_blobs(&self, blobs: &RwLock<BlobStore>) -> Result<usize, DomainError> {
+        self.collect_source_blobs(blobs, None, &mut Vec::new())
+    }
+
+    pub(crate) fn gc_pending_source_blobs_with_events(
+        &self, blobs: &RwLock<BlobStore>, generation: &str,
+    ) -> Vec<EventEnvelope<Value>> {
+        let mut events = Vec::new();
+        // Metadata can commit even when removing a file fails. Return every committed event.
+        let _ = self.collect_source_blobs(blobs, Some(generation), &mut events);
+        events
+    }
+
+    fn collect_source_blobs(
+        &self, blobs: &RwLock<BlobStore>, generation: Option<&str>, events: &mut Vec<EventEnvelope<Value>>,
+    ) -> Result<usize, DomainError> {
         let mut conn = self.lock_writer()?;
+        if let Some(expected) = generation {
+            if read_meta(&conn)?.generation_id != expected {
+                return Ok(0);
+            }
+        }
         let query = format!(
             "SELECT sb.sha256 FROM source_blobs sb
              WHERE sb.state = 'gc_pending'
@@ -632,8 +652,9 @@ impl DbManager {
                     ctx.emit_event("library.metadata_changed", json!({"subtype":"source_availability_changed","source_version_ids":versions}));
                 }
                 persist_write_metadata(&ctx)?;
-                let WriteContext { tx, .. } = ctx;
+                let WriteContext { tx, pending_events, .. } = ctx;
                 tx.commit().map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                events.extend(pending_events);
                 }
                 // gc_pending is durable until the file deletion and final DB cleanup succeed.
                 blob_guard.remove_unpinned_source_file(path)?;

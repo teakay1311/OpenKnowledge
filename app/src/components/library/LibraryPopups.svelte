@@ -360,7 +360,7 @@
   const gameValidationError = $derived.by(() => {
     const unchanged = initialValues?.entityId && initialValues.templateId === gameType && initialValues.gameInput === gameInput;
     if (gameType === 'G-T04') {
-      return unchanged || parseGameCompletionInput(gameInput) ? '' : GAME_COMPLETION_INPUT_ERROR;
+      return unchanged || parseGameCompletionInput(gameInput) ? '' : t(GAME_COMPLETION_INPUT_ERROR);
     }
     if (gameType === 'G-T01' || gameType === 'G-T02') {
       return unchanged || parseGamePairRows(gameInput) ? '' : t(GAME_PAIR_INPUT_ERROR);

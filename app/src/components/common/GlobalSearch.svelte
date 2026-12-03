@@ -341,7 +341,7 @@
 {/if}
 
 <style>
-  .gs-row__snippet { grid-column: 1 / -1; font-size: 12px; overflow-wrap: anywhere; color: var(--muted); }
+  .gs-row__snippet { grid-column: 1 / -1; grid-row: 2; font-size: 12px; overflow-wrap: anywhere; color: var(--muted); }
   .gs-backdrop {
     position: fixed;
     inset: 0;
@@ -448,9 +448,11 @@
     min-height: 38px;
     padding: 8px 10px;
     border-radius: var(--radius-button);
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: center;
-    gap: 10px;
+    column-gap: 10px;
+    row-gap: 2px;
     color: var(--text);
     text-align: left;
   }
@@ -461,12 +463,16 @@
   }
 
   .gs-row__title {
-    flex: 1;
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
     font-size: var(--text-body);
     font-weight: 500;
   }
 
   .gs-row__meta {
+    grid-column: 2;
+    grid-row: 1;
     font-size: var(--text-caption);
     color: var(--muted);
   }

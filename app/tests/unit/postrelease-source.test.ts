@@ -9,7 +9,7 @@ vi.mock('../../src/lib/ipc/commands', () => ({ ipcCommands: { renderSourcePage: 
 }) } }));
 
 it('shows searchable text snippets beside a PDF image without inventing image coordinates', async () => {
-  render(SourceViewer, { sourceVersionId: 'doc', onClose: vi.fn() });
+  render(SourceViewer, { sourceVersionId: 'doc', handlesGlobalFind: true, onClose: vi.fn() });
   await waitFor(() => expect(screen.getByRole('img')).toBeVisible());
   window.dispatchEvent(new CustomEvent('knowledge:source-find'));
   const input = await screen.findByRole('searchbox');

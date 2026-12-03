@@ -277,6 +277,8 @@ fn read_source_issue_block<'a>(title: &'a str, reason: &str) -> Option<(&'a str,
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopicProjection {
     pub id: Id,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catalogue_only: bool,
     pub folder_id: Id,
     pub folder_name: String,
     pub title: String,
@@ -555,7 +557,7 @@ impl LibraryService {
     ) -> Result<(FolderProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         if folder_id == SYSTEM_UNCLASSIFIED_FOLDER_ID {
-            return Err(DomainError::new("INVALID_INPUT", "Không thể đổi tên thư mục hệ thống.", false));
+            return Err(DomainError::new("SYSTEM_FOLDER_PROTECTED", "Không thể đổi tên thư mục hệ thống.", false));
         }
         let trimmed = new_name.trim();
         if trimmed.is_empty() || trimmed.chars().count() > 100 {
@@ -642,7 +644,7 @@ impl LibraryService {
     ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         if folder_id == SYSTEM_UNCLASSIFIED_FOLDER_ID {
-            return Err(DomainError::new("INVALID_INPUT", "Không thể xóa thư mục hệ thống.", false));
+            return Err(DomainError::new("SYSTEM_FOLDER_PROTECTED", "Không thể xóa thư mục hệ thống.", false));
         }
         let (_, moved_ids, events) = self.boot.db.with_write(
             request_id,
@@ -712,6 +714,13 @@ impl LibraryService {
     }
 
     pub fn get_library_snapshot_versioned(&self,generation:Option<&str>,folder_id:Option<&str>,query:Option<&str>) -> Result<(DbMeta,Vec<TopicProjection>),DomainError> {
+        self.get_library_catalogue_versioned(generation, folder_id, query, None)
+    }
+
+    pub fn get_library_catalogue_versioned(
+        &self, generation: Option<&str>, folder_id: Option<&str>, query: Option<&str>,
+        detail_ids: Option<&[Id]>,
+    ) -> Result<(DbMeta, Vec<TopicProjection>), DomainError> {
         let (meta, topics) = self.boot.db.with_read(generation, |conn, _| {
             let mut stmt = conn
                 .prepare(
@@ -734,10 +743,30 @@ impl LibraryService {
             let ids: Vec<String> = rows.into_iter().filter(|(_,title,description)| q_norm.is_empty()
                 || normalize_search_key(title).contains(&q_norm) || normalize_search_key(description).contains(&q_norm))
                 .map(|(id,_,_)|id).collect();
-            let topics = load_topic_projections(conn, &ids)?;
+            let detail_ids = detail_ids.map(|ids| ids.to_vec()).map(|mut details| {
+                // The learning tab uses the first topic when no topic is selected.
+                if let Some(first) = ids.first() {
+                    if !details.contains(first) { details.push(first.clone()); }
+                }
+                details
+            });
+            let topics = load_topic_projections(conn, &ids, detail_ids.as_deref())?;
             crate::app_services::learning_service::prime_topics_gate_cache(conn,&topics,&mut gate_cache)?;
             for mut topic in topics {
                 redact_locked_topic_practice_cached(conn, &mut topic, &mut gate_cache)?;
+                if topic.catalogue_only {
+                    for node in &mut topic.entities {
+                        if matches!(node.kind.as_str(), "flashcard" | "question" | "game_content") {
+                            node.payload = json!({});
+                        }
+                    }
+                    for issue in &mut topic.issues {
+                        issue.old_payload = None;
+                        issue.proposed_payload = None;
+                        issue.old_text = None;
+                        issue.proposed_text = None;
+                    }
+                }
                 out.push(topic);
             }
             Ok(out)
@@ -1185,6 +1214,44 @@ impl LibraryService {
                     }
                 }
 
+                // Keep open blockers and one closed blocker when a suspended dependent
+                // needs that provenance to recover after its copied dependency is repaired.
+                let copied_issues = {
+                    let mut stmt = ctx.tx.prepare(
+                        "WITH blockers AS (
+                            SELECT i.target_entity_id, i.kind, i.reason_code, i.title, i.detail, i.state,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY i.target_entity_id
+                                       ORDER BY (i.state='open') DESC, i.updated_at DESC, i.id
+                                   ) AS issue_rank
+                            FROM review_issues i
+                            JOIN entities e ON e.id=i.target_entity_id AND e.topic_id=i.topic_id
+                            WHERE i.topic_id=?1 AND e.deleted_at IS NULL
+                              AND i.reason_code IN ('incorrect','bad-answer','knowledge_wrong','answer_wrong')
+                              AND i.kind NOT IN ('proposal','source')
+                              AND (i.state='open' OR (i.state IN ('resolved','dismissed') AND e.status='suspended'
+                                   AND EXISTS (SELECT 1 FROM content_dependencies d WHERE d.owner_revision_id=e.current_revision_id)))
+                        )
+                        SELECT target_entity_id,kind,reason_code,title,detail,state FROM blockers
+                        WHERE state='open' OR issue_rank=1",
+                    ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let rows = stmt.query_map([topic_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?))
+                    }).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                };
+                for (old_entity, kind, reason, title, detail, state) in copied_issues {
+                    let Some(new_entity) = id_map.get(&old_entity) else { continue };
+                    ctx.tx.execute(
+                        "INSERT INTO review_issues (id,topic_id,target_entity_id,target_revision_id,kind,reason_code,title,detail,state,created_at,updated_at)
+                         SELECT ?1,topic_id,id,current_revision_id,?2,?3,?4,?5,?6,?7,?7
+                         FROM entities WHERE id=?8 AND topic_id=?9",
+                        params![Uuid::new_v4().to_string(), kind, reason, title, detail, state, now, new_entity, &new_tid],
+                    ).map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                }
+
                 ctx.tx
                     .execute(
                         "INSERT INTO search_fts (entity_id, topic_id, group_kind, title_raw, title_norm, subtitle_raw, body_norm)
@@ -1275,7 +1342,7 @@ impl LibraryService {
         impact_token: Option<&str>,
     ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
-        let (_, removed, events) = self.boot.db.with_write(
+        let (meta, removed, mut events) = self.boot.db.with_write(
             request_id,
             generation,
             "delete_topics",
@@ -1346,7 +1413,7 @@ impl LibraryService {
                 Ok(out)
             },
         )?;
-        let _ = self.boot.db.gc_pending_source_blobs(&self.boot.blobs);
+        events.extend(self.boot.db.gc_pending_source_blobs_with_events(&self.boot.blobs, &meta.generation_id));
         Ok((removed, events))
     }
 
@@ -1662,7 +1729,7 @@ impl LibraryService {
         source_version_id: &str,
     ) -> Result<(bool, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
-        let (_, ok, events) = self.boot.db.with_write(
+        let (meta, ok, mut events) = self.boot.db.with_write(
             request_id,
             generation,
             "detach_source",
@@ -1698,7 +1765,7 @@ impl LibraryService {
             },
         )?;
         if ok {
-            let _ = self.boot.db.gc_pending_source_blobs(&self.boot.blobs);
+            events.extend(self.boot.db.gc_pending_source_blobs_with_events(&self.boot.blobs, &meta.generation_id));
         }
         Ok((ok, events))
     }
@@ -1741,12 +1808,16 @@ impl LibraryService {
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                     .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy mục cần kiểm tra."))?;
 
+                if action == "apply" && issue_kind != "proposal" {
+                    return Err(DomainError::invalid_input("action", "Chỉ có thể áp dụng đề xuất."));
+                }
+
                 if issue_state != "open" && !(issue_state == next_state && action != "apply") {
                     return Err(DomainError::conflict("STALE_STATE", "Mục cần kiểm tra này đã được xử lý trước đó.", None));
                 }
 
                 let now = WriteContext::now_ms();
-                if action == "apply" && issue_kind == "proposal" {
+                if action == "apply" {
                     let eid = target_eid
                         .as_deref()
                         .ok_or_else(|| DomainError::invalid_input("issue", "Đề xuất không gắn với nội dung để áp dụng."))?;
@@ -2088,7 +2159,7 @@ impl LibraryService {
         self.boot.ensure_outside_app_dirs(
             dest_path,
             "Không thể xuất tệp nguồn vào bên trong thư mục dữ liệu ứng dụng.",
-        )?;
+        ).map_err(|mut error| { error.code = "EXPORT_PATH_FORBIDDEN".into(); error })?;
         let (_, (sha_opt, pinned)) = self.boot.db.with_read(generation, |conn, _| {
             conn.query_row(
                 "SELECT blob_sha256 FROM document_versions WHERE id = ?1",
@@ -2342,7 +2413,7 @@ impl LibraryService {
         self.boot.ensure_outside_app_dirs(
             dest_path,
             "Không thể xuất tệp kiến thức vào bên trong thư mục dữ liệu ứng dụng.",
-        )?;
+        ).map_err(|mut error| { error.code = "EXPORT_PATH_FORBIDDEN".into(); error })?;
         let (_, pkg) = self.boot.db.with_read(generation, |conn, _| {
             let mut pkg_topics = Vec::new();
             for tid in topic_ids {
@@ -2672,12 +2743,14 @@ fn unique_topic_title_in_folder(
 }
 
 pub fn load_topic_projection(conn: &Connection, topic_id: &str) -> Result<TopicProjection, DomainError> {
-    load_topic_projections(conn, &[topic_id.to_string()])?.into_iter().next()
+    load_topic_projections(conn, &[topic_id.to_string()], None)?.into_iter().next()
         .ok_or_else(|| DomainError::not_found("TOPIC_NOT_FOUND", "Không tìm thấy chủ đề."))
 }
 
-fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec<TopicProjection>, DomainError> {
+fn load_topic_projections(conn: &Connection, topic_ids: &[String], detail_ids: Option<&[Id]>) -> Result<Vec<TopicProjection>, DomainError> {
     let ids = serde_json::to_string(topic_ids).map_err(|e| DomainError::new("READ_FAILED",e.to_string(),true))?;
+    let detail_json = detail_ids.map(serde_json::to_string).transpose()
+        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
     let mut header = conn.prepare(
             "SELECT t.id, t.folder_id, f.name, t.title, t.description, t.kind, t.metadata_rev,
                     (SELECT last_access_at FROM topic_access ta WHERE ta.topic_id = t.id)
@@ -2731,7 +2804,10 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
     let mut e_stmt = conn
         .prepare(
             "SELECT e.id, e.parent_id, e.kind, e.template_id, e.sort_order, e.current_revision_id, e.status,
-                    COALESCE(cr.title, ''), COALESCE(cr.payload_json, '{}'),
+                    COALESCE(cr.title, ''),
+                    CASE WHEN e.kind='slide' AND ?2 IS NOT NULL
+                              AND e.topic_id NOT IN (SELECT value FROM json_each(?2))
+                         THEN '{}' ELSE COALESCE(cr.payload_json, '{}') END,
                     CASE
                       WHEN e.kind = 'summary' THEN 0
                       WHEN e.kind = 'slide' THEN EXISTS(
@@ -2756,7 +2832,7 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
         )
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
     let mut entity_rows: Vec<(String, EntityNodeProjection)> = e_stmt
-        .query_map([&ids], |r| {
+        .query_map(params![&ids, &detail_json], |r| {
             let p_str: String = r.get(8)?;
             let title: String = r.get(7)?;
             let template: Option<String> = r.get(3)?;
@@ -2901,8 +2977,10 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String]) -> Result<Vec
         "ready"
     };
 
+    let catalogue_only = detail_ids.is_some_and(|ids| !ids.contains(&row.0));
     TopicProjection {
         id: row.0,
+        catalogue_only,
         folder_id: row.1,
         folder_name: row.2,
         title: row.3,

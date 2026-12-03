@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi as localText } from "../../lib/i18n";
+  import { settingsStore as localeSettings } from "../../lib/stores/settings.svelte";
   import type { Snippet } from 'svelte';
   import Icon from '../primitives/Icon.svelte';
   import { getMessages } from '../../lib/i18n';
@@ -56,7 +58,7 @@
       {/each}
     </nav>
   {:else}
-    <aside class="settings-shell__sidebar" aria-label="Nhóm cài đặt">
+    <aside class="settings-shell__sidebar" aria-label={localText('Nhóm cài đặt', localeSettings.values['appearance.locale'])}>
       <div class="settings-shell__title">{m.settings.title}</div>
       <nav class="settings-shell__nav">
         {#each navItems as item}

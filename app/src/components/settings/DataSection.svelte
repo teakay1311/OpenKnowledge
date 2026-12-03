@@ -122,7 +122,7 @@
           </span>
         </button>
 
-        <div class="storage-bar" role="img" aria-label={`Biểu đồ dung lượng: Nguồn ${sourcesLabel}, Model ${modelsLabel}, Kiến thức ${dbLabel}, Bộ nhớ đệm ${cacheLabel}`}>
+        <div class="storage-bar" role="img" aria-label={isEn ? `Storage breakdown: Sources ${sourcesLabel}, Models ${modelsLabel}, Knowledge ${dbLabel}, Cache ${cacheLabel}` : `Biểu đồ dung lượng: Nguồn ${sourcesLabel}, Model ${modelsLabel}, Kiến thức ${dbLabel}, Bộ nhớ đệm ${cacheLabel}`}>
           <span class="storage-seg storage-seg--sources" style:width={`${segPercents.sources}%`}></span>
           <span class="storage-seg storage-seg--models" style:width={`${segPercents.models}%`}></span>
           <span class="storage-seg storage-seg--db" style:width={`${segPercents.db}%`}></span>

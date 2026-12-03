@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -39,7 +39,6 @@ pub struct AppServices {
     pub dl_pause: Arc<AtomicBool>,
     pub dl_cancel: Arc<AtomicBool>,
     pub dl_busy: Arc<AtomicBool>,
-    pub dl_cleanup_lock: Arc<Mutex<()>>,
 }
 
 impl AppServices {
@@ -60,7 +59,6 @@ impl AppServices {
             dl_pause: Arc::new(AtomicBool::new(false)),
             dl_cancel: Arc::new(AtomicBool::new(false)),
             dl_busy,
-            dl_cleanup_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -286,26 +284,29 @@ pub async fn get_search_page(svc: State<'_, AppServices>, request_id: String, ge
 }
 
 #[tauri::command]
-pub fn record_topic_access(
+pub async fn record_topic_access(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_id: String,
     context: String,
-) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.record_topic_access(&request_id, generation.as_deref(), &topic_id, &context) {
-        Ok((done, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, done)
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.record_topic_access(&request_id, generation.as_deref(), &topic_id, &context) {
+            Ok((done, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, done)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 // =========================================================================
@@ -382,11 +383,14 @@ pub async fn start_import(
 }
 
 #[tauri::command]
-pub fn get_task_snapshot(
+pub async fn get_task_snapshot(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<Vec<TaskJobView>> {
+) -> Result<IpcResult<Vec<TaskJobView>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -396,6 +400,8 @@ pub fn get_task_snapshot(
         Ok((meta,jobs)) => ok_res_at(&svc, request_id, meta, jobs),
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -464,32 +470,35 @@ pub async fn submit_pdf_password(
 }
 
 #[tauri::command]
-pub fn retry_import_job(
+pub async fn retry_import_job(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     job_id: String,
     expected_job_version: i64,
-) -> IpcResult<TaskJobView> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc
-        .import
-        .retry_import_job_prepare(&request_id, generation.as_deref(), &job_id, expected_job_version)
-    {
-        Ok((view, evs, should_run)) => {
-            emit_all(&app, evs);
-            if should_run {
-                spawn_import_worker(app, &svc, vec![job_id]);
+) -> Result<IpcResult<TaskJobView>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .import
+            .retry_import_job_prepare(&request_id, generation.as_deref(), &job_id, expected_job_version)
+        {
+            Ok((view, evs, should_run)) => {
+                emit_all(&app, evs);
+                if should_run {
+                    spawn_import_worker(app, &svc, vec![job_id]);
+                }
+                ok_res(&svc, request_id, &started_in, view)
             }
-            ok_res(&svc, request_id, &started_in, view)
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
@@ -571,11 +580,14 @@ pub async fn reprocess_document(
 // =========================================================================
 
 #[tauri::command]
-pub fn list_folders(
+pub async fn list_folders(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<Vec<FolderProjection>> {
+) -> Result<IpcResult<Vec<FolderProjection>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -585,16 +597,21 @@ pub fn list_folders(
         Ok((meta,list)) => ok_res_at(&svc, request_id, meta, list),
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_folder(
+pub async fn create_folder(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     name: String,
-) -> IpcResult<FolderProjection> {
+) -> Result<IpcResult<FolderProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -607,10 +624,12 @@ pub fn create_folder(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn rename_folder(
+pub async fn rename_folder(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -618,7 +637,10 @@ pub fn rename_folder(
     folder_id: String,
     name: String,
     expected_metadata_rev: Option<i64>,
-) -> IpcResult<FolderProjection> {
+) -> Result<IpcResult<FolderProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -631,6 +653,8 @@ pub fn rename_folder(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -667,6 +691,7 @@ pub async fn get_library_snapshot(
     generation: Option<String>,
     folder_id: Option<String>,
     query: Option<String>,
+    detail_ids: Option<Vec<Id>>,
 ) -> Result<IpcResult<Vec<TopicProjection>>, String> {
     let svc = svc.inner().clone();
     let req_err = request_id.clone();
@@ -678,7 +703,7 @@ pub async fn get_library_snapshot(
         let generation = Some(started_in.clone());
         match svc
             .library
-            .get_library_snapshot_versioned(generation.as_deref(), folder_id.as_deref(), query.as_deref())
+            .get_library_catalogue_versioned(generation.as_deref(), folder_id.as_deref(), query.as_deref(), detail_ids.as_deref())
         {
             Ok((meta,list)) => ok_res_at(&svc, request_id, meta, list),
             Err(e) => err_res(&svc, request_id, e),
@@ -716,7 +741,7 @@ pub async fn get_topic_detail(
 }
 
 #[tauri::command]
-pub fn create_topic(
+pub async fn create_topic(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -724,7 +749,10 @@ pub fn create_topic(
     title: String,
     description: String,
     folder_id: Option<String>,
-) -> IpcResult<TopicProjection> {
+) -> Result<IpcResult<TopicProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -740,10 +768,12 @@ pub fn create_topic(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn update_topic_metadata(
+pub async fn update_topic_metadata(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -752,7 +782,10 @@ pub fn update_topic_metadata(
     title: String,
     description: String,
     expected_metadata_rev: Option<i64>,
-) -> IpcResult<TopicProjection> {
+) -> Result<IpcResult<TopicProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -768,6 +801,8 @@ pub fn update_topic_metadata(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -837,12 +872,15 @@ pub async fn duplicate_topic(
 }
 
 #[tauri::command]
-pub fn get_delete_topics_impact(
+pub async fn get_delete_topics_impact(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     topic_ids: Vec<Id>,
-) -> IpcResult<ImpactProjection> {
+) -> Result<IpcResult<ImpactProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -852,6 +890,8 @@ pub fn get_delete_topics_impact(
         Ok(imp) => ok_res(&svc, request_id, &started_in, imp),
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -886,13 +926,16 @@ pub async fn delete_topics(
 }
 
 #[tauri::command]
-pub fn load_content_draft(
+pub async fn load_content_draft(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     entity_id: String,
     expected_revision_id: Option<String>,
-) -> IpcResult<Option<TemplatePayload>> {
+) -> Result<IpcResult<Option<TemplatePayload>>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -905,10 +948,12 @@ pub fn load_content_draft(
         Ok((meta,payload)) => ok_res_at(&svc, request_id, meta, payload),
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_content_draft(
+pub async fn save_content_draft(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -916,7 +961,10 @@ pub fn save_content_draft(
     entity_id: String,
     payload: TemplatePayload,
     expected_revision_id: Option<String>,
-) -> IpcResult<Id> {
+) -> Result<IpcResult<Id>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -932,6 +980,8 @@ pub fn save_content_draft(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1084,7 +1134,7 @@ pub async fn export_knowledge(
 }
 
 #[tauri::command]
-pub fn create_practice_entity(
+pub async fn create_practice_entity(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1093,7 +1143,10 @@ pub fn create_practice_entity(
     parent_id: Option<String>,
     title: String,
     payload: TemplatePayload,
-) -> IpcResult<EntityNodeProjection> {
+) -> Result<IpcResult<EntityNodeProjection>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1113,6 +1166,8 @@ pub fn create_practice_entity(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1178,7 +1233,7 @@ pub async fn export_source_original(
 // =========================================================================
 
 #[tauri::command]
-pub fn complete_lesson(
+pub async fn complete_lesson(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1186,7 +1241,10 @@ pub fn complete_lesson(
     lesson_id: String,
     expected_lesson_revision_id: Id,
     seen_slide_revisions: Vec<SeenSlideRevision>,
-) -> IpcResult<bool> {
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1208,16 +1266,21 @@ pub fn complete_lesson(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn complete_chapter_summary(
+pub async fn complete_chapter_summary(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     chapter_id: String,
-) -> IpcResult<bool> {
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1233,6 +1296,8 @@ pub fn complete_chapter_summary(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1287,7 +1352,7 @@ pub async fn start_or_resume_session(
 }
 
 #[tauri::command]
-pub fn reveal_flashcard(
+pub async fn reveal_flashcard(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1296,7 +1361,10 @@ pub fn reveal_flashcard(
     item_id: String,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1316,10 +1384,12 @@ pub fn reveal_flashcard(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn mark_item_assisted(
+pub async fn mark_item_assisted(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1328,30 +1398,33 @@ pub fn mark_item_assisted(
     item_id: String,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.mark_item_assisted_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        &item_id,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((ok, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, ok)
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.mark_item_assisted_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            &item_id,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((ok, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, ok)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn grade_flashcard(
+pub async fn grade_flashcard(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1361,7 +1434,10 @@ pub fn grade_flashcard(
     rating: u8,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1382,10 +1458,12 @@ pub fn grade_flashcard(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn undo_flashcard_grade(
+pub async fn undo_flashcard_grade(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1393,29 +1471,32 @@ pub fn undo_flashcard_grade(
     session_id: String,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.undo_flashcard_grade_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((s, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, s)
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.undo_flashcard_grade_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((s, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, s)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn submit_qa_answer(
+pub async fn submit_qa_answer(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1425,31 +1506,34 @@ pub fn submit_qa_answer(
     answer: Value,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.submit_qa_answer_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        &item_id,
-        &answer,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((s, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, s)
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.submit_qa_answer_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            &item_id,
+            &answer,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((s, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, s)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn submit_self_assessment(
+pub async fn submit_self_assessment(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1459,31 +1543,34 @@ pub fn submit_self_assessment(
     level: String,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.submit_self_assessment_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        &item_id,
-        &level,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((s, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, s)
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.submit_self_assessment_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            &item_id,
+            &level,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((s, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, s)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn submit_game_action(
+pub async fn submit_game_action(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1493,31 +1580,34 @@ pub fn submit_game_action(
     action: Value,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.submit_game_action_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        &item_id,
-        &action,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((s, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, s)
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.submit_game_action_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            &item_id,
+            &action,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((s, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, s)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn skip_session_item(
+pub async fn skip_session_item(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1526,30 +1616,33 @@ pub fn skip_session_item(
     item_id: String,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.skip_session_item_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        &item_id,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((s, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, s)
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.skip_session_item_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            &item_id,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((s, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, s)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn finish_or_pause_session(
+pub async fn finish_or_pause_session(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1559,31 +1652,34 @@ pub fn finish_or_pause_session(
     active_segment_ms: i64,
     lease_id: Option<String>,
     expected_session_version: Option<i64>,
-) -> IpcResult<SessionSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.finish_or_pause_session_checked(
-        &request_id,
-        generation.as_deref(),
-        &session_id,
-        finish,
-        active_segment_ms,
-        lease_id.as_deref(),
-        expected_session_version,
-    ) {
-        Ok((s, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, s)
+) -> Result<IpcResult<SessionSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.finish_or_pause_session_checked(
+            &request_id,
+            generation.as_deref(),
+            &session_id,
+            finish,
+            active_segment_ms,
+            lease_id.as_deref(),
+            expected_session_version,
+        ) {
+            Ok((s, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, s)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn report_content_issue(
+pub async fn report_content_issue(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
@@ -1595,29 +1691,32 @@ pub fn report_content_issue(
     item_id: Option<String>,
     skip_current: bool,
     time_context: Option<crate::app_services::learning_service::ReportTimeContext>,
-) -> IpcResult<Id> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.learning.report_content_issue_with_time(
-        &request_id,
-        generation.as_deref(),
-        &entity_id,
-        &reason_code,
-        &note,
-        session_id.as_deref(),
-        item_id.as_deref(),
-        skip_current,
-        time_context.as_ref(),
-    ) {
-        Ok((iid, evs)) => {
-            emit_all(&app, evs);
-            ok_res(&svc, request_id, &started_in, iid)
+) -> Result<IpcResult<Id>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.learning.report_content_issue_with_time(
+            &request_id,
+            generation.as_deref(),
+            &entity_id,
+            &reason_code,
+            &note,
+            session_id.as_deref(),
+            item_id.as_deref(),
+            skip_current,
+            time_context.as_ref(),
+        ) {
+            Ok((iid, evs)) => {
+                emit_all(&app, evs);
+                ok_res(&svc, request_id, &started_in, iid)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 // =========================================================================
@@ -1625,30 +1724,36 @@ pub fn report_content_issue(
 // =========================================================================
 
 #[tauri::command]
-pub fn get_settings_snapshot(
+pub async fn get_settings_snapshot(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.settings.settings_versioned_snapshot(generation.as_deref()) {
-        Ok((meta,m)) => ok_res_at(&svc, request_id, meta, m),
-        Err(e) => err_res(&svc, request_id, e),
-    }
+) -> Result<IpcResult<crate::app_services::settings_service::SettingsSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.settings.settings_versioned_snapshot(generation.as_deref()) {
+            Ok((meta,m)) => ok_res_at(&svc, request_id, meta, m),
+            Err(e) => err_res(&svc, request_id, e),
+        }
+    }).await
 }
 
 #[tauri::command]
-pub fn update_settings(
+pub async fn update_settings(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     patch: BTreeMap<String, Value>,
-) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
+) -> Result<IpcResult<crate::app_services::settings_service::SettingsSnapshot>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1662,55 +1767,63 @@ pub fn update_settings(
         }
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_shortcut(
+pub async fn save_shortcut(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
     action_id: String,
     keys: String,
-) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc
-        .settings
-        .save_shortcut(&request_id, generation.as_deref(), &action_id, &keys)
-    {
-        Ok((full, evs)) => {
-            emit_all(&app, evs);
-            emit_settings_sync(&app, &started_in, json!(&full.values));
-            ok_res(&svc, request_id, &started_in, full)
+) -> Result<IpcResult<crate::app_services::settings_service::SettingsSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc
+            .settings
+            .save_shortcut(&request_id, generation.as_deref(), &action_id, &keys)
+        {
+            Ok((full, evs)) => {
+                emit_all(&app, evs);
+                emit_settings_sync(&app, &started_in, json!(&full.values));
+                ok_res(&svc, request_id, &started_in, full)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
-pub fn reset_settings(
+pub async fn reset_settings(
     app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<crate::app_services::settings_service::SettingsSnapshot> {
-    let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let generation = Some(started_in.clone());
-    match svc.settings.reset_settings(&request_id, generation.as_deref()) {
-        Ok((full, evs)) => {
-            emit_all(&app, evs);
-            emit_settings_sync(&app, &started_in, json!(&full.values));
-            ok_res(&svc, request_id, &started_in, full)
+) -> Result<IpcResult<crate::app_services::settings_service::SettingsSnapshot>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let generation = Some(started_in.clone());
+        match svc.settings.reset_settings(&request_id, generation.as_deref()) {
+            Ok((full, evs)) => {
+                emit_all(&app, evs);
+                emit_settings_sync(&app, &started_in, json!(&full.values));
+                ok_res(&svc, request_id, &started_in, full)
+            }
+            Err(e) => err_res(&svc, request_id, e),
         }
-        Err(e) => err_res(&svc, request_id, e),
-    }
+    }).await
 }
 
 #[tauri::command]
@@ -1903,11 +2016,14 @@ pub async fn restore_backup(
 }
 
 #[tauri::command]
-pub fn get_delete_knowledge_impact(
+pub async fn get_delete_knowledge_impact(
     svc: State<'_, AppServices>,
     request_id: String,
     generation: Option<String>,
-) -> IpcResult<DeleteAllImpact> {
+) -> Result<IpcResult<DeleteAllImpact>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, generation.as_deref()) {
         Ok(id) => id,
         Err(result) => return result,
@@ -1917,6 +2033,8 @@ pub fn get_delete_knowledge_impact(
         Ok((meta,imp)) => ok_res_at(&svc, request_id, meta, imp),
         Err(e) => err_res(&svc, request_id, e),
     }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2002,11 +2120,11 @@ pub async fn start_model_download(
     let Some(entry) = find_model_manifest(&model_id) else {
         return err_res(&svc, request_id, DomainError::invalid_input("model_id", "unknown model"));
     };
-    let _cleanup_guard = svc
-        .dl_cleanup_lock
+    let _cleanup_guard = svc.boot
+        .download_model
         .lock()
         .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "download lock poisoned", true));
-    let Ok(_cleanup_guard) = _cleanup_guard else {
+    let Ok(mut cleanup_guard) = _cleanup_guard else {
         return err_res(&svc, request_id, DomainError::new("INTERNAL_LOCK_ERROR", "download lock poisoned", true));
     };
     if svc.dl_busy.swap(true, Ordering::SeqCst) {
@@ -2022,7 +2140,6 @@ pub async fn start_model_download(
     }
     svc.dl_pause.store(false, Ordering::SeqCst);
     svc.dl_cancel.store(false, Ordering::SeqCst);
-    drop(_cleanup_guard);
 
     let start_now = chrono::Utc::now().timestamp_millis();
     if let Err(e) = svc.boot.db.with_write(
@@ -2038,14 +2155,18 @@ pub async fn start_model_download(
         return err_res(&svc, request_id, e);
     }
 
+    *cleanup_guard = Some(entry.id);
+    drop(cleanup_guard);
+
     let models_dir = svc.boot.data_dir.join("models");
     let downloads_dir = svc.boot.data_dir.join("downloads");
     let boot = svc.boot.clone();
     let pause = svc.dl_pause.clone();
     let cancel = svc.dl_cancel.clone();
     let app_clone = app.clone();
-    let cleanup_lock = svc.dl_cleanup_lock.clone();
+    let cleanup_lock = svc.boot.download_model.clone();
 
+    let download_generation = started_in.clone();
     tauri::async_runtime::spawn(async move {
         let _busy_guard = busy_guard;
         let _model_guard = model_guard;
@@ -2054,9 +2175,19 @@ pub async fn start_model_download(
             .await
             .ok()
             .flatten();
-        let gen_id = cached_meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default();
+        let gen_id = download_generation;
         let data_rev = cached_meta.as_ref().map(|m| m.data_revision).unwrap_or(0);
-        let res = download_and_verify_model(
+        // A previous download may have moved the verified file before a DB write failed.
+        let retry_dir = boot.data_dir.clone();
+        let existing = tokio::task::spawn_blocking(move || {
+            crate::infra::ai::downloader::verify_installed_model(&retry_dir, entry).ok()
+        }).await.ok().flatten();
+        let res = if cancel.load(Ordering::SeqCst) {
+            Err(DomainError::new("CANCELLED", "model download cancelled", false))
+        } else if let Some(path) = existing {
+            Ok(path)
+        } else {
+        download_and_verify_model(
             &models_dir,
             &downloads_dir,
             entry,
@@ -2083,76 +2214,52 @@ pub async fn start_model_download(
                 );
             },
         )
-        .await;
+        .await
+        };
 
         let db_boot = boot.clone();
         let (db_events, end_meta, err_code_out) = tokio::task::spawn_blocking(move || {
-            let _cleanup = cleanup_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut active_model = cleanup_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // Keep cancellation, result persistence and releasing busy in one critical section.
             let res = crate::infra::ai::downloader::settle_download(res,cancel.load(Ordering::SeqCst),&downloads_dir,entry);
-            let err_info = res.err().map(|e| (e.code,e.message_key));
-            let err_code_out = err_info.as_ref().map(|(code,_)| code.clone());
+            let err_info = res.err();
+            let mut err_code_out = err_info.as_ref().map(|error| error.code.clone());
             let now = chrono::Utc::now().timestamp_millis();
             let evs = match err_info {
                 None => {
-                    let write_res = db_boot.db.with_write(
-                        "",
-                        Some(&gen_id),
-                        "model_download_complete",
-                        &json!({ "model_id": entry.id }),
-                        |ctx| {
-                            record_download(&ctx.tx,entry,DownloadState::Complete,now)?;
-                            // First verified model selected automatically, keeping ai.enabled = false (Spec F §8.2)
-                            let cur_sel: Option<String> = ctx
-                                .tx
-                                .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get(0))
-                                .ok();
-                            if cur_sel.as_deref() == Some("null") || cur_sel.is_none() {
-                                let encoded = serde_json::to_string(entry.id)
-                                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
-                                ctx.tx
-                                    .execute(
-                                        "UPDATE settings SET value_json = ?1, field_rev = field_rev + 1, updated_at = ?2 WHERE key = 'ai.selected_model_id'",
-                                        rusqlite::params![encoded, now],
-                                    )
-                                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                                ctx.emit_event("settings.changed", json!({ "keys": ["ai.selected_model_id"] }));
-                            }
-                            ctx.emit_event("data.storage_changed", json!({ "model_id": entry.id }));
-                            Ok(())
-                        },
-                    );
-                    write_res.map(|(_, _, evs)| evs).unwrap_or_default()
+                    let write_res = commit_model_download(&db_boot, &gen_id, entry, now);
+                    match write_res {
+                        Ok((_, _, events)) => events,
+                        Err(error) => {
+                            err_code_out = Some(error.code.clone());
+                            // Record the failure while SQLite is still writable so the catalog and the
+                            // model row report it before the next reconcile derives it from the worker.
+                            let code = error.code;
+                            let recorded = db_boot.db.with_write(
+                                "",
+                                Some(&gen_id),
+                                "model_download_error",
+                                &json!({ "model_id": entry.id, "state": "failed" }),
+                                |ctx| {
+                                    record_download(&ctx.tx, entry, DownloadState::Failed {
+                                        transfer: "failed", integrity: None, compatibility: None,
+                                        durable: read_checkpoint_durable_bytes(&db_boot.data_dir.join("downloads"), entry),
+                                        error: &code,
+                                    }, now)?;
+                                    Ok(())
+                                },
+                            );
+                            recorded.map(|(_, _, events)| events).unwrap_or_default()
+                        }
+                    }
                 }
-                Some((code, msg)) => {
-                    let (st, integ, compat) = match code.as_str() {
-                        "PAUSED" => ("paused", None, None),
-                        "CANCELLED" => ("cancelled", None, None),
-                        "MODEL_HASH_MISMATCH" => ("failed", Some("invalid"), None),
-                        "MODEL_INCOMPATIBLE" => ("failed", None, Some("incompatible")),
-                        _ => ("network_error", None, None),
-                    };
-                    let durable_bytes = if st == "cancelled" {
-                        0u64
-                    } else {
-                        read_checkpoint_durable_bytes(&db_boot.data_dir.join("downloads"), entry)
-                    };
-                    let _ = db_boot.db.with_write(
-                        "",
-                        Some(&gen_id),
-                        "model_download_error",
-                        &json!({ "model_id": entry.id, "state": st }),
-                        |ctx| {
-                            record_download(&ctx.tx,entry,DownloadState::Failed {
-                                transfer:st,integrity:integ,compatibility:compat,durable:durable_bytes,error:&msg,
-                            },now)?;
-                            Ok(())
-                        },
-                    );
+                Some(error) => {
+                    let _ = record_model_download_failure(&db_boot, &gen_id, entry, &error, now);
                     Vec::new()
                 }
             };
             let meta = db_boot.db.current_meta().ok();
+            *active_model = None;
             drop(_model_guard);
             drop(_busy_guard);
             (evs, meta, err_code_out)
@@ -2185,20 +2292,97 @@ pub async fn start_model_download(
     }).await
 }
 
+fn record_model_download_failure(
+    boot: &AppBootstrap,
+    generation: &str,
+    entry: &crate::infra::ai::manifest::ModelManifestEntry,
+    error: &DomainError,
+    now: i64,
+) -> Result<(), DomainError> {
+    let (transfer, integrity, compatibility) = match error.code.as_str() {
+        "PAUSED" => ("paused", None, None),
+        "CANCELLED" => ("cancelled", None, None),
+        "MODEL_HASH_MISMATCH" => ("failed", Some("invalid"), None),
+        "MODEL_INCOMPATIBLE" => ("failed", None, Some("incompatible")),
+        _ => ("network_error", None, None),
+    };
+    let durable = if transfer == "cancelled" {
+        0
+    } else {
+        read_checkpoint_durable_bytes(&boot.data_dir.join("downloads"), entry)
+    };
+    boot.db.with_write(
+        "",
+        Some(generation),
+        "model_download_error",
+        &json!({ "model_id": entry.id, "state": transfer }),
+        |ctx| record_download(
+            &ctx.tx, entry,
+            DownloadState::Failed {
+                transfer, integrity, compatibility, durable, error: &error.code,
+            },
+            now,
+        ),
+    )?;
+    Ok(())
+}
+
+fn commit_model_download(
+    boot: &AppBootstrap,
+    generation: &str,
+    entry: &crate::infra::ai::manifest::ModelManifestEntry,
+    now: i64,
+) -> Result<(crate::infra::db::DbMeta, (), Vec<EventEnvelope<Value>>), DomainError> {
+    boot.db.with_write(
+        "",
+        Some(generation),
+        "model_download_complete",
+        &json!({ "model_id": entry.id }),
+        |ctx| {
+            record_download(&ctx.tx,entry,DownloadState::Complete,now)?;
+            // First verified model selected automatically, keeping ai.enabled = false (Spec F §8.2)
+            let cur_sel: Option<String> = ctx
+                .tx
+                .query_row("SELECT value_json FROM settings WHERE key = 'ai.selected_model_id'", [], |r| r.get(0))
+                .ok();
+            if cur_sel.as_deref() == Some("null") || cur_sel.is_none() {
+                let encoded = serde_json::to_string(entry.id)
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), false))?;
+                ctx.tx
+                    .execute(
+                        "UPDATE settings SET value_json = ?1, field_rev = field_rev + 1, updated_at = ?2 WHERE key = 'ai.selected_model_id'",
+                        rusqlite::params![encoded, now],
+                    )
+                    .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                ctx.emit_event("settings.changed", json!({ "keys": ["ai.selected_model_id"] }));
+            }
+            ctx.emit_event("data.storage_changed", json!({ "model_id": entry.id }));
+            Ok(())
+        },
+    )
+}
+
 #[tauri::command]
-pub fn pause_model_download(svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
+pub async fn pause_model_download(svc: State<'_, AppServices>, request_id: String) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    let req_err = request_id.clone();
+    run_blocking(req_err, move || {
     let started_in = match bind_generation(&svc, &request_id, None) {
         Ok(id) => id,
         Err(result) => return result,
     };
     svc.dl_pause.store(true, Ordering::SeqCst);
     ok_res(&svc, request_id, &started_in, true)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn cancel_model_download(
+    app: AppHandle,
     svc: State<'_, AppServices>,
     request_id: String,
+    model_id: String,
 ) -> Result<IpcResult<bool>, String> {
     let svc = svc.inner().clone();
     let req_err = request_id.clone();
@@ -2207,43 +2391,92 @@ pub async fn cancel_model_download(
             Ok(id) => id,
             Err(result) => return result,
         };
-        let _cleanup_guard = svc.dl_cleanup_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match cancel_model_download_for(&svc, &started_in, &model_id) {
+            Ok(events) => {
+                emit_all(&app, events);
+                ok_res(&svc, request_id, &started_in, true)
+            }
+            Err(error) => err_res(&svc, request_id, error),
+        }
+    }).await
+}
+
+fn cancel_model_download_for(
+    svc: &AppServices,
+    generation: &str,
+    model_id: &str,
+) -> Result<Vec<EventEnvelope<Value>>, DomainError> {
+    let entry = find_model_manifest(model_id)
+        .ok_or_else(|| DomainError::invalid_input("model_id", "unknown model"))?;
+    let active_model = svc.boot.download_model.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    svc.boot.require_ready_for_mutation()?;
+    let downloading = svc.dl_busy.load(Ordering::SeqCst);
+    if downloading && *active_model == Some(entry.id) {
+        // The worker owns the final state and reports it through task.finished.
         svc.dl_cancel.store(true, Ordering::SeqCst);
-        // When cancelling a paused/errored/idle download, immediately clean up leftover .part/.ckpt.json files (H-19)
-        if !svc.dl_busy.load(Ordering::SeqCst) {
-            let downloads_dir = svc.boot.data_dir.join("downloads");
-            if let Ok(entries) = std::fs::read_dir(&downloads_dir) {
-                for ent in entries.flatten() {
-                    let p = ent.path();
-                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                        if name.ends_with(".part") || name.ends_with(".ckpt.json") {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
+        return Ok(Vec::new());
+    }
+    // A worker for another model may hold the model lease, so a stale partial or a verified file
+    // left by a failed install can only be cleaned under that lease. Lock order: download ->
+    // model access -> DB.
+    let _model_lease = if downloading { None } else { Some(svc.boot.try_acquire_model_guard()?) };
+    let holds_model_lease = _model_lease.is_some();
+    let downloads = svc.boot.data_dir.join("downloads");
+    let final_path = svc.boot.data_dir.join("models").join(entry.id).join(entry.filename);
+    let (_, _, events) = svc.boot.db.with_write(
+        "",
+        Some(generation),
+        "model_download_cancel",
+        &json!({ "model_id": entry.id }),
+        |ctx| {
+            let installed: bool = match ctx.tx.query_row(
+                "SELECT installation_state = 'present' FROM model_installations WHERE model_id = ?1",
+                [entry.id],
+                |r| r.get(0),
+            ) {
+                Ok(value) => value,
+                Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                Err(error) => return Err(DomainError::new("READ_FAILED", error.to_string(), true)),
+            };
+            // Another model holds the lease, so this cancel can clean nothing yet. Rejecting before
+            // any delete or update keeps the failed row, the files and the outbox untouched.
+            if !installed && !holds_model_lease && final_path.is_file() {
+                return Err(DomainError::new(
+                    "ACTIVE_JOB_CONFLICT",
+                    "Model khác đang được sử dụng. Vui lòng thử lại.",
+                    true,
+                ));
+            }
+            let mut removed_partials = false;
+            for ext in ["part", "ckpt.json"] {
+                match std::fs::remove_file(downloads.join(format!("{}.{}", entry.filename, ext))) {
+                    Ok(()) => removed_partials = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(DomainError::new("STORAGE_UNAVAILABLE", error.to_string(), true)),
                 }
             }
-            let _ = svc.boot.db.with_write(
-                "",
-                Some(&started_in),
-                "model_download_cancel",
-                &json!({}),
-                |ctx| {
-                    let now = chrono::Utc::now().timestamp_millis();
-                    ctx.tx
-                        .execute(
-                            "UPDATE model_installations
-                             SET transfer_state = 'absent', durable_bytes = 0, last_error = NULL, updated_at = ?1
-                             WHERE transfer_state IN ('paused', 'downloading', 'failed', 'network_error', 'cancelled') AND installation_state != 'present'",
-                            rusqlite::params![now],
-                        )
-                        .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                    Ok(())
-                },
-            );
-        }
-        ok_res(&svc, request_id, &started_in, true)
-    })
-    .await
+            let mut removed_final = false;
+            if holds_model_lease && !installed {
+                // A verified file left behind by a failed install is not a valid installation.
+                match std::fs::remove_file(&final_path) {
+                    Ok(()) => removed_final = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(DomainError::new("STORAGE_UNAVAILABLE", error.to_string(), true)),
+                }
+            }
+            ctx.tx.execute(
+                "UPDATE model_installations SET transfer_state='absent', integrity_state='unchecked',
+                        compatibility_state='unknown', durable_bytes=0, last_error=NULL, updated_at=?1
+                 WHERE model_id=?2 AND installation_state!='present'",
+                rusqlite::params![chrono::Utc::now().timestamp_millis(), entry.id],
+            ).map_err(|error| DomainError::new("COMMIT_FAILED", error.to_string(), true))?;
+            if removed_partials || removed_final {
+                ctx.emit_event("data.storage_changed", json!({ "category": "models" }));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(events)
 }
 
 #[tauri::command]
@@ -2363,5 +2596,282 @@ mod antigravity_envelope_tests {
         let expected=body.data_revision;
         let reply=ok_res_at(&svc,"read".into(),meta,body);
         if let IpcResult::Ok{data_revision,..}=reply{assert_eq!(data_revision,expected);}else{panic!("unexpected read error");}
+    }
+}
+
+#[cfg(test)]
+mod scoped_model_download_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_touches_only_selected_model() {
+        let root=tempfile::tempdir().unwrap();
+        let svc=AppServices::new(Arc::new(AppBootstrap::start(
+            &root.path().join("data"), &root.path().join("cache"),
+        ).unwrap()));
+        let generation=svc.boot.db.current_meta().unwrap().generation_id;
+        let downloads=svc.boot.data_dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let a=find_model_manifest("qwen3-0.6b").unwrap();
+        let b=find_model_manifest("qwen3-1.7b").unwrap();
+        for entry in [a,b] {
+            for ext in ["part","ckpt.json"] {
+                std::fs::write(downloads.join(format!("{}.{}",entry.filename,ext)),b"test").unwrap();
+            }
+        }
+        assert_eq!(cancel_model_download_for(&svc,&generation,"unknown").unwrap_err().code, "INVALID_INPUT");
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(),4);
+        svc.dl_busy.store(true,Ordering::SeqCst);
+        *svc.boot.download_model.lock().unwrap()=Some(b.id);
+        cancel_model_download_for(&svc,&generation,a.id).unwrap();
+        assert!(!svc.dl_cancel.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(),2);
+        cancel_model_download_for(&svc,&generation,b.id).unwrap();
+        assert!(svc.dl_cancel.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(),2);
+        svc.dl_busy.store(false,Ordering::SeqCst);
+        cancel_model_download_for(&svc,&generation,b.id).unwrap();
+        cancel_model_download_for(&svc,&generation,b.id).unwrap();
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(),0);
+    }
+
+    #[test]
+    fn model_download_failure_persists_the_error_code() {
+        let root = tempfile::tempdir().unwrap();
+        let boot = AppBootstrap::start(&root.path().join("data"), &root.path().join("cache")).unwrap();
+        let generation = boot.db.current_meta().unwrap().generation_id;
+        let entry = find_model_manifest("qwen3-0.6b").unwrap();
+        let error = DomainError::new("MODEL_HASH_MISMATCH", "download_checksum_detail", false);
+
+        record_model_download_failure(&boot, &generation, entry, &error, 1).unwrap();
+
+        let conn = boot.db.lock_writer().unwrap();
+        let row: (String, String, String) = conn.query_row(
+            "SELECT transfer_state, integrity_state, last_error FROM model_installations WHERE model_id = ?1",
+            [entry.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, ("failed".into(), "invalid".into(), error.code));
+    }
+
+    #[test]
+    fn catalogue_keeps_an_interrupted_model_failed_while_another_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(
+            &root.path().join("data"), &root.path().join("cache"),
+        ).unwrap());
+        let settings = SettingsService::new(boot.clone(), Arc::new(LocalAiRuntime::new()));
+        let a = find_model_manifest("qwen3-0.6b").unwrap();
+        let b = find_model_manifest("qwen3-1.7b").unwrap();
+        boot.db.with_write("", None, "qa_seed_downloads", &json!({}), |ctx| {
+            record_download(&ctx.tx, a, DownloadState::Downloading, 1)?;
+            record_download(&ctx.tx, b, DownloadState::Downloading, 2)?;
+            Ok(())
+        }).unwrap();
+        boot.dl_busy.store(true, Ordering::SeqCst);
+        *boot.download_model.lock().unwrap() = Some(b.id);
+
+        let models = settings.get_model_catalog(None).unwrap();
+        let failed = models.iter().find(|model| model.id == a.id).unwrap();
+        assert_eq!(failed.transfer_state, "failed");
+        assert_eq!(failed.last_error.as_deref(), Some("COMMIT_FAILED"));
+        assert_eq!(models.iter().find(|model| model.id == b.id).unwrap().transfer_state, "downloading");
+    }
+
+    #[test]
+    fn completion_propagates_the_database_failure_and_retries_cleanly() {
+        let root=tempfile::tempdir().unwrap();
+        let boot=AppBootstrap::start(&root.path().join("data"),&root.path().join("cache")).unwrap();
+        let generation=boot.db.current_meta().unwrap().generation_id;
+        let entry=find_model_manifest("qwen3-0.6b").unwrap();
+        boot.db.lock_writer().unwrap().execute_batch(
+            "CREATE TRIGGER qa_commit_failure BEFORE INSERT ON model_installations
+             BEGIN SELECT RAISE(ABORT,'injected QA failure'); END;"
+        ).unwrap();
+        assert_eq!(commit_model_download(&boot,&generation,entry,1).unwrap_err().code,"COMMIT_FAILED");
+        boot.db.lock_writer().unwrap().execute_batch("DROP TRIGGER qa_commit_failure").unwrap();
+        let (_, _, events)=commit_model_download(&boot,&generation,entry,2).unwrap();
+        assert!(events.iter().any(|e|e.event_type=="data.storage_changed"));
+        let c=boot.db.lock_writer().unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM model_installations WHERE model_id=?1 AND installation_state='present'",
+            [entry.id],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn cancel_removes_an_unregistered_final_file_and_reports_storage_once() {
+        let root = tempfile::tempdir().unwrap();
+        let svc = AppServices::new(Arc::new(AppBootstrap::start(
+            &root.path().join("data"), &root.path().join("cache"),
+        ).unwrap()));
+        let generation = svc.boot.db.current_meta().unwrap().generation_id;
+        let a = find_model_manifest("qwen3-0.6b").unwrap();
+        let model_dir = svc.boot.data_dir.join("models").join(a.id);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join(a.filename), b"orphan after a failed install").unwrap();
+        svc.boot.db.with_write("", None, "qa_seed_failed_install", &json!({}), |ctx| {
+            record_download(&ctx.tx, a, DownloadState::Failed {
+                transfer: "failed", integrity: None, compatibility: None, durable: 0, error: "COMMIT_FAILED",
+            }, 1)?;
+            Ok(())
+        }).unwrap();
+
+        let events = cancel_model_download_for(&svc, &generation, a.id).unwrap();
+        assert!(!model_dir.join(a.filename).exists(), "the unregistered file must be removed");
+        assert!(events.iter().filter(|e| e.event_type == "data.storage_changed").count() == 1);
+        let (transfer, error): (String, Option<String>) = svc.boot.db.with_read(None, |conn, _| {
+            Ok(conn.query_row(
+                "SELECT transfer_state, last_error FROM model_installations WHERE model_id = ?1",
+                [a.id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?)
+        }).unwrap().1;
+        assert_eq!(transfer, "absent");
+        assert_eq!(error, None);
+
+        let repeated = cancel_model_download_for(&svc, &generation, a.id).unwrap();
+        assert!(repeated.is_empty(), "repeating the cancel must not report a second storage change");
+    }
+
+    #[test]
+    fn cancel_keeps_an_installed_model_and_its_file() {
+        let root = tempfile::tempdir().unwrap();
+        let svc = AppServices::new(Arc::new(AppBootstrap::start(
+            &root.path().join("data"), &root.path().join("cache"),
+        ).unwrap()));
+        let generation = svc.boot.db.current_meta().unwrap().generation_id;
+        let a = find_model_manifest("qwen3-0.6b").unwrap();
+        let model_dir = svc.boot.data_dir.join("models").join(a.id);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join(a.filename), b"installed model bytes").unwrap();
+        svc.boot.db.with_write("", None, "qa_seed_installed", &json!({}), |ctx| {
+            record_download(&ctx.tx, a, DownloadState::Downloading, 1)?;
+            ctx.tx.execute(
+                "UPDATE model_installations SET transfer_state='complete', installation_state='present',
+                        integrity_state='valid', compatibility_state='compatible', durable_bytes=expected_bytes
+                 WHERE model_id=?1",
+                [a.id],
+            ).map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+            Ok(())
+        }).unwrap();
+
+        let events = cancel_model_download_for(&svc, &generation, a.id).unwrap();
+        assert!(model_dir.join(a.filename).exists(), "an installed model file must survive cancel");
+        assert!(events.is_empty());
+        let (transfer, installation): (String, String) = svc.boot.db.with_read(None, |conn, _| {
+            Ok(conn.query_row(
+                "SELECT transfer_state, installation_state FROM model_installations WHERE model_id = ?1",
+                [a.id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?)
+        }).unwrap().1;
+        assert_eq!(transfer, "complete");
+        assert_eq!(installation, "present");
+    }
+
+    #[test]
+    fn cancel_rejects_a_busy_lease_and_preserves_the_failed_model() {
+        let root = tempfile::tempdir().unwrap();
+        let svc = AppServices::new(Arc::new(AppBootstrap::start(
+            &root.path().join("data"), &root.path().join("cache"),
+        ).unwrap()));
+        let settings = SettingsService::new(svc.boot.clone(), Arc::new(LocalAiRuntime::new()));
+        let generation = svc.boot.db.current_meta().unwrap().generation_id;
+        let a = find_model_manifest("qwen3-0.6b").unwrap();
+        let b = find_model_manifest("qwen3-1.7b").unwrap();
+        let final_path = svc.boot.data_dir.join("models").join(a.id).join(a.filename);
+        let downloads = svc.boot.data_dir.join("downloads");
+        let partial = downloads.join(format!("{}.part", a.filename));
+        let checkpoint = downloads.join(format!("{}.ckpt.json", a.filename));
+        std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(&final_path, b"orphan after a failed install").unwrap();
+        std::fs::write(&partial, b"partial download").unwrap();
+        std::fs::write(&checkpoint, b"{}").unwrap();
+        svc.boot.db.with_write("", None, "qa_seed_busy_cancel", &json!({}), |ctx| {
+            record_download(&ctx.tx, a, DownloadState::Failed {
+                transfer: "failed", integrity: None, compatibility: None, durable: 0, error: "COMMIT_FAILED",
+            }, 1)?;
+            record_download(&ctx.tx, b, DownloadState::Downloading, 2)?;
+            Ok(())
+        }).unwrap();
+
+        // Another model holds the app-wide model lease while its own worker downloads it.
+        let lease = svc.boot.try_acquire_model_guard().unwrap();
+        svc.dl_busy.store(true, Ordering::SeqCst);
+        *svc.boot.download_model.lock().unwrap() = Some(b.id);
+
+        let error = cancel_model_download_for(&svc, &generation, a.id).unwrap_err();
+        assert_eq!(error.code, "ACTIVE_JOB_CONFLICT");
+        assert!(final_path.is_file(), "a rejected cancel must keep the unregistered file");
+        assert!(partial.is_file(), "a rejected cancel must keep the partial download");
+        assert!(checkpoint.is_file(), "a rejected cancel must keep the download checkpoint");
+        let (transfer, last_error): (String, Option<String>) = svc.boot.db.with_read(None, |conn, _| {
+            Ok(conn.query_row(
+                "SELECT transfer_state, last_error FROM model_installations WHERE model_id = ?1",
+                [a.id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?)
+        }).unwrap().1;
+        assert_eq!(transfer, "failed");
+        assert_eq!(last_error.as_deref(), Some("COMMIT_FAILED"));
+        let outbox: i64 = svc.boot.db.with_read(None, |conn, _| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM event_outbox WHERE event_type = 'data.storage_changed'",
+                [], |r| r.get(0),
+            ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?)
+        }).unwrap().1;
+        assert_eq!(outbox, 0, "a rejected cancel must not record a storage event");
+        let models = settings.get_model_catalog(Some(&generation)).unwrap();
+        assert_eq!(models.iter().find(|m| m.id == a.id).unwrap().transfer_state, "failed");
+        assert_eq!(models.iter().find(|m| m.id == b.id).unwrap().transfer_state, "downloading");
+        assert!(!svc.dl_cancel.load(Ordering::SeqCst), "the worker for B must keep running");
+
+        // Once B releases the lease the same cancel cleans A and reports one storage change.
+        *svc.boot.download_model.lock().unwrap() = None;
+        svc.dl_busy.store(false, Ordering::SeqCst);
+        drop(lease);
+        let events = cancel_model_download_for(&svc, &generation, a.id).unwrap();
+        assert_eq!(events.iter().filter(|e| e.event_type == "data.storage_changed").count(), 1);
+        assert!(!final_path.exists());
+        assert!(!partial.exists());
+        assert!(!checkpoint.exists());
+        let (transfer, last_error): (String, Option<String>) = svc.boot.db.with_read(None, |conn, _| {
+            Ok(conn.query_row(
+                "SELECT transfer_state, last_error FROM model_installations WHERE model_id = ?1",
+                [a.id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?)
+        }).unwrap().1;
+        assert_eq!(transfer, "absent");
+        assert_eq!(last_error, None);
+        let repeated = cancel_model_download_for(&svc, &generation, a.id).unwrap();
+        assert!(repeated.is_empty(), "repeating the cancel must not report a second storage change");
+    }
+
+    #[test]
+    fn a_failed_commit_records_a_retryable_error_row() {
+        let root = tempfile::tempdir().unwrap();
+        let boot = Arc::new(AppBootstrap::start(
+            &root.path().join("data"), &root.path().join("cache"),
+        ).unwrap());
+        let entry = find_model_manifest("qwen3-0.6b").unwrap();
+        boot.db.with_write("", None, "qa_seed_downloading", &json!({}), |ctx| {
+            record_download(&ctx.tx, entry, DownloadState::Downloading, 1)?;
+            Ok(())
+        }).unwrap();
+        boot.db.with_write("", None, "qa_record_failure", &json!({}), |ctx| {
+            record_download(&ctx.tx, entry, DownloadState::Failed {
+                transfer: "failed", integrity: None, compatibility: None, durable: 0, error: "COMMIT_FAILED",
+            }, 2)?;
+            Ok(())
+        }).unwrap();
+        let (transfer, error): (String, Option<String>) = boot.db.with_read(None, |conn, _| {
+            Ok(conn.query_row(
+                "SELECT transfer_state, last_error FROM model_installations WHERE model_id = ?1",
+                [entry.id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?)
+        }).unwrap().1;
+        assert_eq!(transfer, "failed");
+        assert_eq!(error.as_deref(), Some("COMMIT_FAILED"));
+        let settings = SettingsService::new(boot.clone(), Arc::new(LocalAiRuntime::new()));
+        let row = settings.get_model_catalog(None).unwrap().into_iter().find(|m| m.id == entry.id).unwrap();
+        assert_eq!(row.transfer_state, "failed");
+        assert_eq!(row.last_error.as_deref(), Some("COMMIT_FAILED"));
     }
 }

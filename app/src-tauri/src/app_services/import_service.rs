@@ -130,7 +130,7 @@ impl ImportService {
                 (
                     "unknown".to_string(),
                     0,
-                    Some("Không thể nhập tệp nội bộ nằm trong thư mục dữ liệu ứng dụng.".into()),
+                    Some("IMPORT_PATH_FORBIDDEN".into()),
                 )
             } else {
                 match fs::symlink_metadata(p) {
@@ -1479,32 +1479,26 @@ impl ImportService {
                     matches.retain(|(_, (entity, _, _))| by_entity.get(entity) == Some(&1));
                     matches
                 } else {
-                    // Retain the existing ordering rules for the other import formats.
-                    let load_slides = |filter_sv: Option<&str>| -> Result<Vec<(String, Option<String>, String)>, DomainError> {
-                        let mut st = ctx.tx.prepare(
-                            "SELECT e.id, e.current_revision_id, COALESCE(cr.payload_json, '{}')
-                             FROM entities e
-                             LEFT JOIN entities les ON les.id = e.parent_id
-                             LEFT JOIN entities ch ON ch.id = les.parent_id
-                             LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
-                             WHERE e.topic_id = ?1 AND e.kind = 'slide' AND e.deleted_at IS NULL
-                               AND (
-                                 ?2 IS NULL OR EXISTS (
-                                   SELECT 1 FROM source_references sr
-                                   WHERE sr.source_version_id = ?2
-                                     AND instr(COALESCE(cr.source_ref_ids_json, ''), sr.id) > 0
-                                 )
-                               )
-                             ORDER BY COALESCE(ch.sort_order, 0) ASC, COALESCE(les.sort_order, 0) ASC, e.sort_order ASC, e.id ASC",
-                        ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-                        let rows = st.query_map(params![topic_id, filter_sv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-                        Ok(rows.filter_map(Result::ok).collect())
-                    };
-                    let mut slides = load_slides(Some(&sv_id))?;
-                    if slides.is_empty() {
-                        slides = load_slides(None)?;
-                    }
+                    // Keep document order within the chosen source. Match actual revision references.
+                    let mut stmt = ctx.tx.prepare(
+                        "SELECT e.id, e.current_revision_id, cr.payload_json
+                         FROM entities e
+                         LEFT JOIN entities les ON les.id = e.parent_id
+                         LEFT JOIN entities ch ON ch.id = les.parent_id
+                         JOIN content_revisions cr ON cr.id = e.current_revision_id AND cr.entity_id = e.id
+                         WHERE e.topic_id = ?1 AND e.kind = 'slide' AND e.deleted_at IS NULL
+                           AND EXISTS (
+                               SELECT 1
+                               FROM json_each(CASE WHEN json_valid(cr.source_ref_ids_json) THEN cr.source_ref_ids_json ELSE '[]' END) ref
+                               JOIN source_references sr ON sr.id = ref.value
+                               WHERE sr.source_version_id = ?2 AND sr.availability = 'available'
+                           )
+                         ORDER BY COALESCE(ch.sort_order, 0), COALESCE(les.sort_order, 0), e.sort_order, e.id",
+                    ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let slides = stmt.query_map(params![topic_id, &sv_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
                     candidates.into_iter().zip(slides).collect()
                 };
 

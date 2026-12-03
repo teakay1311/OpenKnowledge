@@ -156,7 +156,7 @@ impl SettingsService {
                     self.boot.ensure_outside_app_dirs(
                         Path::new(folder_str),
                         "Không thể chọn thư mục bên trong vùng dữ liệu ứng dụng.",
-                    )?;
+                    ).map_err(|mut error| { error.code = "INVALID_BACKUP_DESTINATION".into(); error })?;
                 }
             }
         }
@@ -369,7 +369,7 @@ impl SettingsService {
         self.boot.ensure_outside_app_dirs(
             folder,
             "Không thể chọn thư mục bên trong dữ liệu ứng dụng làm nơi sao lưu.",
-        )?;
+        ).map_err(|mut error| { error.code = "INVALID_BACKUP_DESTINATION".into(); error })?;
         if !folder.is_dir() {
             return Err(DomainError::new("PERMISSION_DENIED", "Thư mục không tồn tại.", false));
         }
@@ -731,6 +731,8 @@ impl SettingsService {
 
     pub fn get_model_catalog_versioned(&self, generation: Option<&str>) -> Result<(DbMeta,Vec<ModelRowSnapshot>), DomainError> {
         let rt_state = self.ai_runtime.runtime_state();
+        let active_model = self.boot.download_model.lock()
+            .map_err(|_| DomainError::new("INTERNAL_LOCK_ERROR", "download lock poisoned", true))?;
         self.boot.db.with_read(generation, |conn, _| {
             let selected_id: Option<String> = conn.query_row("SELECT json_extract(value_json,'$') FROM settings WHERE key='ai.selected_model_id'",
                 [], |r| r.get(0)).optional().map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?.flatten();
@@ -748,7 +750,7 @@ impl SettingsService {
                 let model_file = self.boot.data_dir.join("models").join(entry.id).join(entry.filename);
                 let file_present = model_file.is_file();
 
-                let (transfer, integrity, installation, compat, durable, err) = match rec {
+                let (mut transfer, integrity, installation, compat, durable, mut err) = match rec {
                     Some(r) => (r.0, r.1, if file_present { r.2 } else { "absent".into() }, r.3, r.4 as u64, r.5),
                     None => (
                         "absent".into(),
@@ -760,6 +762,12 @@ impl SettingsService {
                     ),
                 };
 
+                if *active_model != Some(entry.id)
+                    && matches!(transfer.as_str(), "downloading" | "verifying")
+                {
+                    transfer = "failed".into();
+                    err = Some("COMMIT_FAILED".into());
+                }
                 let is_selected = selected_id.as_deref() == Some(entry.id);
                 out.push(ModelRowSnapshot {
                     id: entry.id.into(),
@@ -958,7 +966,7 @@ impl SettingsService {
             let locale = settings.get("appearance.locale").and_then(|v| v.as_str()).unwrap_or("vi");
             if !verify_delete_all_confirmation(typed_confirmation, locale) {
                 return Err(DomainError::new(
-                    "INVALID_INPUT",
+                    "INVALID_CONFIRMATION",
                     "Chuỗi xác nhận không khớp (nhập đúng XÓA / DELETE).",
                     false,
                 ));
@@ -1294,6 +1302,12 @@ mod tests {
     }
 
     #[test]
+    fn build_metadata_uses_the_released_version() {
+        // About (menu.rs) and the backup manifest both read CARGO_PKG_VERSION.
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.3");
+    }
+
+    #[test]
     fn delete_all_preserves_models_and_backup_receipts_and_blocks_internal_backup_dest() {
         let dir = tempdir().unwrap();
         let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
@@ -1304,8 +1318,14 @@ mod tests {
         fs::create_dir_all(&inside).unwrap();
         assert_eq!(
             set_svc.validate_backup_folder(&inside).unwrap_err().code,
-            "INVALID_INPUT"
+            "INVALID_BACKUP_DESTINATION"
         );
+        let blocked_archive = inside.join("nested.knowledgebackup");
+        assert_eq!(
+            set_svc.start_backup(&blocked_archive, "manual", false).unwrap_err().code,
+            "INVALID_BACKUP_DESTINATION"
+        );
+        assert!(!blocked_archive.exists(), "a rejected destination must not receive an archive");
 
         // Seed model installation + backup receipt then delete_all_knowledge (H4)
         let now_ms = WriteContext::now_ms();

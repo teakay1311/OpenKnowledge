@@ -3,7 +3,7 @@ use crate::infra::blob_store::BlobStore;
 use crate::infra::db::{reconcile_interrupted_runtime_state, DbManager, DbMeta};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub struct BackupBusyGuard<'a>(&'a AtomicBool);
 
@@ -25,6 +25,7 @@ pub struct AppBootstrap {
     pub blobs: Arc<RwLock<BlobStore>>,
     pub lifecycle: Arc<RwLock<AppLifecycleState>>,
     pub dl_busy: Arc<AtomicBool>,
+    pub download_model: Arc<Mutex<Option<&'static str>>>,
     pub model_busy: Arc<AtomicBool>,
     pub backup_busy: Arc<AtomicBool>,
     pub remember_window: Arc<AtomicBool>,
@@ -110,6 +111,7 @@ impl AppBootstrap {
             blobs,
             lifecycle,
             dl_busy: Arc::new(AtomicBool::new(false)),
+            download_model: Arc::new(Mutex::new(None)),
             model_busy: Arc::new(AtomicBool::new(false)),
             backup_busy: Arc::new(AtomicBool::new(false)),
             remember_window: Arc::new(AtomicBool::new(remember_window_initial)),

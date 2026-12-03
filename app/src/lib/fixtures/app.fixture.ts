@@ -324,7 +324,7 @@ export const FIXTURE_TOPICS: TopicItem[] = [
         flashcardStatus: 'locked',
         qaCount: 10,
         qaStatus: 'locked',
-        gameCount: 3,
+        gameCount: 2,
         gameStatus: 'locked',
         lessons: [
           {
@@ -385,7 +385,7 @@ export const FIXTURE_TOPICS: TopicItem[] = [
         flashcardStatus: 'locked',
         qaCount: 8,
         qaStatus: 'locked',
-        gameCount: 2,
+        gameCount: 1,
         gameStatus: 'locked',
         lessons: [
           { id: 'les-2-1', chapterId: 'ch-2', order: 1, title: 'Bài 1. Few-shot và cấu trúc', slideCount: 4, completed: false, slides: [] },
@@ -405,7 +405,7 @@ export const FIXTURE_TOPICS: TopicItem[] = [
         flashcardStatus: 'locked',
         qaCount: 6,
         qaStatus: 'locked',
-        gameCount: 2,
+        gameCount: 1,
         gameStatus: 'locked',
         lessons: [
           { id: 'les-3-1', chapterId: 'ch-3', order: 1, title: 'Bài 1. Tóm tắt tài liệu dài', slideCount: 4, completed: false, slides: [] },
@@ -416,6 +416,12 @@ export const FIXTURE_TOPICS: TopicItem[] = [
     ],
     flashcards: FIXTURE_FLASHCARDS,
     questions: FIXTURE_QA_ITEMS,
+    games: [
+      { ...FIXTURE_GAMES.matching, entityId: 'fixture-game-matching', chapterId: 'ch-1', practiceEligible: false },
+      { ...FIXTURE_GAMES.order, entityId: 'fixture-game-order', chapterId: 'ch-1', practiceEligible: false },
+      { ...FIXTURE_GAMES.find, entityId: 'fixture-game-find', chapterId: 'ch-2', practiceEligible: false },
+      { ...FIXTURE_GAMES.complete, entityId: 'fixture-game-complete', chapterId: 'ch-3', practiceEligible: false },
+    ],
     issues: [
       {
         id: 'iss-1',
@@ -593,7 +599,7 @@ export const FIXTURE_MODELS: AiModelEntry[] = [
     quantization: 'Q4_K_M',
     repo: 'bartowski/Qwen_Qwen3-0.6B-GGUF',
     filename: 'Qwen_Qwen3-0.6B-Q4_K_M.gguf',
-    revision: '7bcae0bc7b0606f1e948f8cdb31b98a2c10635db',
+    revision: '60b85c0e3d8fe0f6474f406922a26d12aca4550d',
     sha256: '9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14',
     license: 'Apache-2.0 (model gốc Qwen; bản GGUF chuyển đổi bên thứ ba)',
     state: 'not_installed',
@@ -606,7 +612,7 @@ export const FIXTURE_MODELS: AiModelEntry[] = [
     quantization: 'Q4_K_M',
     repo: 'bartowski/Qwen_Qwen3-1.7B-GGUF',
     filename: 'Qwen_Qwen3-1.7B-Q4_K_M.gguf',
-    revision: '822702a8257cf1b05a27d73f775d8606cf2e33a4',
+    revision: 'dcb19155b962dbb6389f4691a982043a8e651022',
     sha256: '72c5c3cb38fa32d5256e2fe30d03e7a64c6c79e668ad84057e3bd66e250b24fb',
     license: 'Apache-2.0 (model gốc Qwen; bản GGUF chuyển đổi bên thứ ba)',
     state: 'not_installed',

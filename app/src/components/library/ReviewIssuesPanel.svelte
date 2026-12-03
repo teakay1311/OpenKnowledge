@@ -29,10 +29,10 @@
   $effect(() => {
     if (!initialized) {
       initialized = true;
-      selectedIds = issues.filter((i) => i.selected).map((i) => i.id);
+      selectedIds = issues.filter((i) => i.selected && i.kind === 'proposal').map((i) => i.id);
       comparingId = filtered.find((i) => i.kind === 'proposal')?.id ?? null;
     } else {
-      const visibleIds = new Set(filtered.map((i) => i.id));
+      const visibleIds = new Set(filtered.filter((i) => i.kind === 'proposal').map((i) => i.id));
       const current = untrack(() => selectedIds);
       const pruned = current.filter((id) => visibleIds.has(id));
       if (pruned.length !== current.length) {
@@ -46,7 +46,14 @@
   const filtered = $derived(
     issues.filter((i) => {
       if (typeFilter !== 'all' && i.kind !== typeFilter) return false;
-      if (reasonFilter === 'ocr') return i.reason.toLowerCase().includes('ocr') || i.reason.toLowerCase().includes('trích');
+      if (reasonFilter === 'ocr') {
+        const code = i.reasonCode ?? '';
+        return code.startsWith('low_ocr_confidence_')
+          || code === 'unreadable_scan_page'
+          || code === 'markdown_table_limit'
+          || i.reason.toLowerCase().includes('ocr')
+          || i.reason.toLowerCase().includes('trích');
+      }
       if (reasonFilter === 'conflict') return i.kind === 'proposal' || i.reason.toLowerCase().includes('mâu thuẫn');
       return true;
     }),
@@ -105,11 +112,13 @@
   <div class="rv-list">
     {#each filtered as issue (issue.id)}
       <div class="rv-row">
-        <Checkbox
-          checked={selectedIds.includes(issue.id)}
-          ariaLabel="{t("Chọn")} {issue.title}"
-          onchange={() => toggleSelect(issue.id)}
-        />
+        {#if issue.kind === 'proposal'}
+          <Checkbox
+            checked={selectedIds.includes(issue.id)}
+            ariaLabel="{t("Chọn")} {issue.title}"
+            onchange={() => toggleSelect(issue.id)}
+          />
+        {/if}
         <div class="rv-row__body">
           <span class="rv-row__title">{issue.title}</span>
           <span class="t-caption">{issue.reason}</span>

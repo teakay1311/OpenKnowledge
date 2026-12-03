@@ -16,7 +16,7 @@ function fixtureEntity(
     completed: false, status: 'valid', current_revision_id: `${id}-revision` };
 }
 
-async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-long' | 'matching' | 'protected' | 'two-chapters' = 'default') {
+async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-long' | 'matching' | 'protected' | 'two-chapters' | 'compact' = 'default') {
   const slides = ['Slide dài', 'Slide giữa', 'Slide cuối'].map((title, index) =>
     fixtureEntity(`slide-${index}`, 'lesson', 'slide', title, index, 'S-T02', {
       title,
@@ -65,10 +65,13 @@ async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-l
     editor.entities = editor.entities.filter(entity => entity.kind !== 'slide' || entity.id === 'slide-2');
     editor.entities.find(entity => entity.id === 'slide-2')!.payload.definition = 'Nội dung dài cần đọc. '.repeat(300);
   }
-  await page.addInitScript((topic) => {
+  await page.addInitScript(({ topic, compact }) => {
     // The public projection has the same locked-answer fields as the Rust detail.
     const publicTopic = structuredClone(topic);
     delete publicTopic.entities.find((entity) => entity.id === 'card')?.payload.definition;
+    const otherTopicId = 'compact-topic';
+    const otherTopic = { ...structuredClone(publicTopic), id: otherTopicId, title: 'Chủ đề chi tiết' };
+    let remainingFailures = 1;
     const calls: Array<[string, Record<string, unknown>]> = [];
     const callbacks:Record<number,(event:unknown)=>void>={};
     const listeners:Record<string,number>={};let callbackId=0;
@@ -87,11 +90,17 @@ async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-l
             const target = topic.entities.find((entity) => entity.id === args.entityId);
             if (target) target.payload = args.payload as Record<string, unknown>;
           }
+          if (compact && command === 'get_topic_detail' && args.topicId === otherTopicId && remainingFailures > 0) {
+            remainingFailures--;
+            return { status: 'error', error: { code: 'READ_FAILED', message_key: 'READ_FAILED', retryable: true } };
+          }
           const values: Record<string, unknown> = {
             bootstrap_app: { database_generation_id: 'fixture', data_revision: 1, data_dir: '/fixture' },
             get_settings_snapshot: { values: {}, data_revision: 1 },
-            get_library_snapshot: [publicTopic],
-            get_topic_detail: args.forEditor === true ? topic : publicTopic,
+            get_library_snapshot: compact
+              ? [publicTopic, { ...otherTopic, catalogue_only: true, entities: [] }]
+              : [publicTopic],
+            get_topic_detail: args.topicId === otherTopicId ? otherTopic : args.forEditor === true ? topic : publicTopic,
             get_dashboard_snapshot: {active_topic_count:1,valid_lessons:topic.valid_lessons,completed_lessons:0,progress_percent:0,due_count:0,due_topic_count:0,reviewed_today_unique:0,daily_review:{action:'none',waiting_only:false},resume:{action:'start_lesson',topic_id:topic.id},recent_topics:[publicTopic],new_topics:[],chapter_flashcard_review:{}},
             get_task_snapshot: [],
             get_search_page: {items:[],next_cursor:null},
@@ -108,11 +117,11 @@ async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-l
       },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
-  }, editor);
+  }, { topic: editor, compact: variant === "compact" });
   await page.setViewportSize({ width: 1280, height: 650 });
   await page.goto('/index.html');
   await page.getByRole('button', { name: 'Thư viện', exact: true }).click();
-  await page.getByRole('button', { name: /^Chủ đề hồi quy/ }).click();
+  await page.getByRole('button', { name: variant === 'compact' ? /^Chủ đề chi tiết/ : /^Chủ đề hồi quy/ }).click();
 }
 
 async function callsFor(page: Page, command: string): Promise<Record<string, unknown>[]> {
@@ -863,4 +872,169 @@ test('REG-B11 resolves a newly added slide when its first detail snapshot is del
   await expect.poll(() => callsFor(page, 'save_content_draft')).toMatchObject([
     { entityId: 'new-slide', expectedRevisionId: 'new-slide-first' },
   ]);
+});
+
+test('P2-09 compare, apply, then save draft in the same editor',async({page})=>{
+ await openTopic(page,'two-chapters');
+ await page.evaluate(async()=>{
+   const w=window as any;
+   for(const dto of [w.postfixFixture.publicTopic,w.postfixFixture.editor]){
+     dto.issues=[{id:'qa-proposal',target_entity_id:'summary-a',topic_id:dto.id,kind:'proposal',reason_code:'reprocess_proposal',title:'Đề xuất thử',detail:'QA',state:'open',old_text:'Old',proposed_text:'New'}];
+     dto.open_issue_count=1;
+     dto.entities.find((e:any)=>e.id==='summary-a').payload.key_points=[{id:'point',text:'Bản ban đầu',dependency_refs:[]}];
+   }
+   const invoke=w.__TAURI_INTERNALS__.invoke;
+   w.__TAURI_INTERNALS__.invoke=async(name:string,args:Record<string,unknown>)=>{
+     const reply=await invoke(name,args);
+     if(name==='resolve_review_issue'){
+       for(const dto of [w.postfixFixture.publicTopic,w.postfixFixture.editor]){
+         const summary=dto.entities.find((e:any)=>e.id==='summary-a');
+         summary.current_revision_id='summary-after-apply';
+         summary.payload.key_points=[{id:'point',text:'Bản vừa áp dụng',dependency_refs:[]}];
+         dto.issues=[];dto.open_issue_count=0;
+       }
+       reply.data=true;
+     }
+     return reply;
+   };
+   const path='/src/lib/stores/app-state.svelte.ts';
+   const {appStore}=await import(/* @vite-ignore */ path);
+   await appStore.refreshTopicDetail('postfix-topic');
+   appStore.libraryEditorLessonId='summary-a';
+ });
+ const input=page.getByRole('textbox',{name:'Nội dung / Markdown'});
+ await expect(input).toHaveValue(/Bản ban đầu/);
+ await input.fill('Nội dung từng thử ở bản cũ');
+ await page.getByRole('button', { name: 'Hoàn tác soạn thảo' }).click();
+ await expect(input).toHaveValue(/Bản ban đầu/);
+ const redo = page.getByRole('button', { name: 'Làm lại soạn thảo' });
+ await expect(redo).toBeEnabled();
+ await page.getByRole('button',{name:'So sánh phiên bản',exact:true}).click();
+ const review=page.getByRole('complementary',{name:'Phần cần kiểm tra'});
+ await review.getByRole('checkbox',{name:'Chọn Đề xuất thử',exact:true}).click();
+ await review.getByRole('button',{name:'Áp dụng mục hợp lệ',exact:true}).click();
+ await expect.poll(()=>callsFor(page,'resolve_review_issue')).toMatchObject([{issueId:'qa-proposal',action:'apply'}]);
+ await expect(page.getByText('Đã áp dụng 1 đề xuất',{exact:true})).toBeVisible();
+ await expect(input).toHaveValue(/Bản vừa áp dụng/);
+ await expect(redo).toBeDisabled();
+ await input.fill('- Chỉnh tiếp sau khi áp dụng');
+ await page.getByRole('button',{name:'Lưu nháp',exact:true}).click();
+ await expect.poll(()=>callsFor(page,'save_content_draft')).toMatchObject([{entityId:'summary-a',expectedRevisionId:'summary-after-apply'}]);
+ await expect(input).toHaveValue('- Chỉnh tiếp sau khi áp dụng');
+
+});
+
+test('P2-13 snapshot after double Undo keeps the next card on its back',async({page})=>{
+ const {readFileSync}=await import('node:fs');
+ const fixture = process.env.QA_FLASHCARD_DTO;
+ const dto = fixture ? JSON.parse(readFileSync(fixture,'utf8')) : null;
+ await openTopic(page,'two-chapters');
+ await page.evaluate(async(dto)=>{
+   const runtime=window as any;
+   const invoke=runtime.__TAURI_INTERNALS__.invoke;
+   const projection = dto ?? {
+     undone: {id:'double-undo',session_key:'topic:postfix-topic:all:flashcard:new',scope_kind:'topic',
+       topic_id:'postfix-topic',chapter_id:null,mode:'flashcard',submode:'new',status:'active',
+       session_version:6,lease_id:'lease',cursor_index:0,planned_count:2,active_duration_ms:0,items:[
+         {id:'a',ordinal:0,entity_id:'card',revision_id:'card-revision',item_kind:'F-T02',phase:'back',
+           assisted:false,skip_count:0,first_revealed:true,public_payload:{term:'A',definition:'First'}},
+         {id:'b',ordinal:1,entity_id:'card-b',revision_id:'card-b-revision',item_kind:'F-T02',phase:'back',
+           assisted:false,skip_count:0,first_revealed:true,public_payload:{term:'B',definition:'Second'}},
+       ]},
+     graded: null,
+   };
+   if (!projection.graded) projection.graded={...projection.undone,cursor_index:1,session_version:7,
+     items:projection.undone.items.map((item:any,index:number)=>index===0?{...item,phase:'resolved'}:item)};
+   runtime.__TAURI_INTERNALS__.invoke=async(name:string,args:any)=>{
+     const reply=await invoke(name,args);
+     if(name==='start_or_resume_session') reply.data=projection.undone;
+     if(name==='grade_flashcard') reply.data=projection.graded;
+     if(name==='get_dashboard_snapshot') reply.data.resume={action:'resume_session',topic_id:'postfix-topic',session_id:projection.undone.id,mode:'flashcard'};
+     return reply;
+   };
+   const path='/src/lib/stores/app-state.svelte.ts';
+   const {appStore}=await import(/* @vite-ignore */ path);
+   await appStore.hydrateAll();
+ },dto);
+ await page.getByRole('button',{name:'Tổng quan',exact:true}).click();
+ await page.getByRole('button',{name:'Tiếp tục ôn →',exact:true}).click();
+ await expect(page.getByTestId('flashcard-session-view')).toBeVisible();
+ await expect(page.getByRole('button',{name:'Xem câu hỏi mặt trước'})).toBeVisible();
+ await page.getByRole('button',{name:/^Tốt/}).click();
+ await expect.poll(()=>callsFor(page,'grade_flashcard')).toHaveLength(1);
+ await expect(page.getByRole('button',{name:'Xem câu hỏi mặt trước'})).toBeVisible();
+ if (dto) expect(dto.graded.items[dto.graded.cursor_index].phase).toBe('back');
+ // Hold the undo reply until a newer snapshot for the same session has arrived.
+ await page.evaluate(async () => {
+   const runtime = window as any;
+   const path = '/src/lib/stores/app-state.svelte.ts';
+   const { appStore } = await import(/* @vite-ignore */ path);
+   const active = appStore.activeSession!;
+   appStore.activeSession = { ...active, result_summary: { ...active.result_summary, can_undo_last: true } };
+   const invoke = runtime.__TAURI_INTERNALS__.invoke;
+   runtime.__TAURI_INTERNALS__.invoke = async (name: string, args: Record<string, unknown>) => {
+     const reply = await invoke(name, args);
+     if (name === 'undo_flashcard_grade') {
+       const old = { ...appStore.activeSession!, session_version: 8, cursor_index: 0 };
+       await new Promise<void>((resolve) => { runtime.releaseOldUndo = resolve; });
+       reply.data = old;
+     }
+     return reply;
+   };
+ });
+ const undo = page.getByRole('button', { name: 'Hoàn tác', exact: true });
+ await undo.click();
+ await expect.poll(() => page.evaluate(() => typeof (window as any).releaseOldUndo)).toBe('function');
+ await page.evaluate(async () => {
+   const path = '/src/lib/stores/app-state.svelte.ts';
+   const { appStore } = await import(/* @vite-ignore */ path);
+   appStore.activeSession = { ...appStore.activeSession!, session_version: 9, cursor_index: 1 };
+   (window as any).releaseOldUndo();
+ });
+ await expect(undo).toBeEnabled();
+ const current = await page.evaluate(async () => {
+   const path = '/src/lib/stores/app-state.svelte.ts';
+   const { appStore } = await import(/* @vite-ignore */ path);
+   return [appStore.activeSession?.session_version, appStore.activeSession?.cursor_index];
+ });
+ expect(current).toEqual([9, 1]);
+});
+
+test('P2-15: a failed compact topic read offers a retry and recovers the detail', async ({ page }) => {
+  await openTopic(page, 'compact');
+  await expect(page.getByRole('heading', { name: 'Không thể đọc dữ liệu' })).toBeVisible();
+  await page.getByRole('button', { name: 'Thử lại', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Chủ đề chi tiết' })).toBeVisible();
+  const reads = (await callsFor(page, 'get_topic_detail')).filter(call => call.topicId === 'compact-topic');
+  expect(reads).toHaveLength(2);
+});
+
+test('P2-14 stacked dialogs close from the top when Escape is pressed', async ({ page }) => {
+  await openTopic(page);
+  await page.keyboard.press('Control+k');
+  const search = page.getByPlaceholder(/Tìm trong kiến thức/);
+  await expect(search).toBeVisible();
+  // Stack the browser-only settings dialog above the search overlay through the app's own store
+  // instance, so the flagged layer and the modal layer are both live.
+  await page.evaluate(async () => {
+    const w = window as any;
+    w.__TAURI_INTERNALS_SAVED__ = w.__TAURI_INTERNALS__;
+    w.__TAURI_INTERNALS__ = undefined;
+    const loaded = performance.getEntriesByType('resource').map(entry => entry.name)
+      .find(name => name.includes('/stores/app-state.svelte'));
+    const path = loaded ?? '/src/lib/stores/app-state.svelte.ts';
+    const { appStore } = await import(/* @vite-ignore */ path);
+    appStore.fallbackSettingsOpen = true;
+  });
+  const settings = page.getByRole('dialog', { name: 'Cài đặt' });
+  await expect(settings).toBeVisible();
+  await page.waitForTimeout(200);
+  console.log('P2-14 popIds ' + JSON.stringify(await page.evaluate(() =>
+    [...document.querySelectorAll('[role="dialog"]')].map(d => d.getAttribute('data-pop-id')))));
+  await page.keyboard.press('Escape');
+  console.log('P2-14 first Escape: settings=' + (await settings.count()) + ' search=' + (await search.count()));
+  await expect(settings).toHaveCount(0);
+  await expect(search).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(search).toHaveCount(0);
 });

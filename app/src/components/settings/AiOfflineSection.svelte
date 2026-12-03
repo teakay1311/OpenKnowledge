@@ -4,6 +4,7 @@
   import ProgressBar from '../primitives/ProgressBar.svelte';
   import Toggle from '../primitives/Toggle.svelte';
   import { formatBytesLabel, type ModelRowSnapshot } from '../../lib/ipc/commands';
+  import { formatDomainError } from '../../lib/ipc/client';
   import { settingsStore } from '../../lib/stores/settings.svelte';
   import type { ModelDownloadProgress } from '../../lib/stores/ai.svelte';
 
@@ -95,6 +96,18 @@
   });
 
   const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
+
+  // Stored codes such as COMMIT_FAILED are translated; older free-form text stays as it is.
+  function localizedModelError(model: ModelRowSnapshot, fallback: string): string {
+    const raw = (model.last_error ?? '').trim();
+    if (!raw) return fallback;
+    if (!/^[A-Z][A-Z0-9_]*$/.test(raw)) return raw;
+    return formatDomainError(
+      { code: raw, message_key: raw, retryable: true },
+      fallback,
+      settingsStore.values['appearance.locale'],
+    );
+  }
 
   const catalogUnavailable = $derived(catalogState !== undefined && (catalogState !== 'ready' || models.length === 0));
   const activeModelLabel = $derived.by(() => {
@@ -218,7 +231,7 @@
           {@const isActiveDl = activeDownload?.modelId === m.id}
           {@const transferState = isActiveDl ? activeDownload?.phase : m.transfer_state}
           {@const isDownloading = transferState === 'downloading'}
-          {@const isVerifying = transferState === 'verifying'}
+          {@const isVerifying = transferState === 'verifying' || transferState === 'installing'}
           {@const isPaused = transferState === 'paused'}
           {@const isIncompatible = m.compatibility_state === 'incompatible'}
           {@const isError = !isIncompatible && (m.transfer_state === 'network_error' || m.transfer_state === 'failed')}
@@ -336,7 +349,7 @@
             {:else if isError}
               <div class="model-expand">
                 <div class="model-subrow">
-                  <span class="t-caption ai-err-text">{m.last_error || (isEn ? 'Connection lost · partial kept' : 'Mất kết nối · giữ phần đã tải')}</span>
+                  <span class="t-caption ai-err-text">{localizedModelError(m, isEn ? 'Connection lost · partial kept' : 'Mất kết nối · giữ phần đã tải')}</span>
                   <div class="model-subactions">
                     <Button variant="ghost" size="sm" onclick={() => onCancelDownload?.(mid, m.name)}>{isEn ? 'Cancel download' : 'Hủy tải'}</Button>
                     <Button variant="secondary" size="sm" onclick={() => onStartDownload?.(mid)}>{isEn ? 'Retry' : 'Thử lại'}</Button>
@@ -346,7 +359,7 @@
             {:else if isIncompatible}
               <div class="model-expand">
                 <p class="t-caption ai-warn-text model-note">
-                  {m.last_error || (isEn ? 'Unable to load this model on your device. Check details or delete the file.' : 'Không thể nạp model trên thiết bị này. Xem nguyên nhân hoặc xóa file.')}
+                  {localizedModelError(m, isEn ? 'Unable to load this model on your device. Check details or delete the file.' : 'Không thể nạp model trên thiết bị này. Xem nguyên nhân hoặc xóa file.')}
                 </p>
                 <div class="model-expand__foot">
                   <Button variant="ghost" size="sm" onclick={() => onDeleteModel?.(m.name)}>{isEn ? 'Delete model' : 'Xóa model'}</Button>

@@ -64,6 +64,24 @@ export function generateRequestId(): string {
 }
 
 const ERROR_MESSAGES_VI: Record<string, string> = {
+  SESSION_LEASE_CONFLICT: "Phiên học đang được mở ở nơi khác.",
+  SESSION_VERSION_CONFLICT: "Phiên học đã thay đổi. Vui lòng tải lại.",
+  SESSION_NOT_FOUND: "Không tìm thấy phiên học.",
+  JOB_NOT_FOUND: "Không tìm thấy tác vụ.",
+  SETTINGS_SAVE_FAILED: "Không thể lưu cài đặt.",
+  SEARCH_CURSOR_STALE: "Kết quả đã thay đổi. Vui lòng tìm lại.",
+  INVALID_DRAFT: "Bản nháp không đúng định dạng.",
+  INVALID_LOCATOR: "Vị trí trong nguồn không hợp lệ.",
+  IDEMPOTENCY_CONFLICT: "Yêu cầu này đã được dùng với nội dung khác.",
+  CONFLICT: "Dữ liệu đã thay đổi. Vui lòng tải lại.",
+  DATA_CONSISTENCY_ERROR: "Dữ liệu liên kết chưa nhất quán. Vui lòng tải lại.",
+  SCHEDULER_ERROR: "Không thể tính lịch ôn.",
+  SOURCE_CHANGED_DURING_COPY: "Tệp nguồn thay đổi trong lúc sao chép. Vui lòng thử lại.",
+  DUPLICATE_SOURCE: "Tệp này đã có trong thư viện vì nội dung trùng với một tài liệu đã nhập.",
+  CANCELLED: "Tác vụ đã được hủy.",
+  PAUSED: "Tác vụ đã được tạm dừng.",
+  RESTORE_RECOVERY_REQUIRED: "Cần khôi phục dữ liệu trước khi tiếp tục.",
+  EXPORT_PATH_FORBIDDEN: "Hãy chọn nơi xuất bên ngoài thư mục dữ liệu ứng dụng.",
   INTERNAL_ERROR: 'Không thể liên lạc với ứng dụng. Vui lòng thử lại.',
   STALE_GENERATION: 'Dữ liệu vừa được khôi phục hoặc đặt lại. Đang đồng bộ lại giao diện.',
   DATABASE_GENERATION_CHANGED: 'Dữ liệu vừa được khôi phục hoặc đặt lại. Đang đồng bộ lại giao diện.',
@@ -135,6 +153,24 @@ const ERROR_MESSAGES_VI: Record<string, string> = {
 };
 
 const ERROR_MESSAGES_EN: Record<string, string> = {
+  SESSION_LEASE_CONFLICT: "This session is open elsewhere.",
+  SESSION_VERSION_CONFLICT: "The session changed. Reload and try again.",
+  SESSION_NOT_FOUND: "The study session was not found.",
+  JOB_NOT_FOUND: "The task was not found.",
+  SETTINGS_SAVE_FAILED: "Could not save settings.",
+  SEARCH_CURSOR_STALE: "Results changed. Search again.",
+  INVALID_DRAFT: "The draft is invalid.",
+  INVALID_LOCATOR: "The location in the source is invalid.",
+  IDEMPOTENCY_CONFLICT: "This request was already used with different data.",
+  CONFLICT: "The data changed. Reload and try again.",
+  DATA_CONSISTENCY_ERROR: "Linked data is inconsistent. Reload and try again.",
+  SCHEDULER_ERROR: "Could not calculate the review schedule.",
+  SOURCE_CHANGED_DURING_COPY: "The source file changed while copying. Try again.",
+  DUPLICATE_SOURCE: "This file is already in your library because its content matches an imported document.",
+  CANCELLED: "The task was cancelled.",
+  PAUSED: "The task was paused.",
+  RESTORE_RECOVERY_REQUIRED: "Restore your data before continuing.",
+  EXPORT_PATH_FORBIDDEN: "Choose an export location outside the application data folder.",
   INTERNAL_ERROR: 'Could not communicate with the application. Please try again.',
   INVALID_BACKUP_DESTINATION: "Choose a backup folder outside the application data folder.",
   "STALE_GENERATION": "Data was restored or reset. Synchronizing the interface.",
@@ -227,9 +263,7 @@ export function formatDomainError(err: DomainError | null | undefined, fallback 
   if (ERROR_MESSAGES_VI[err.code]) {
     return ERROR_MESSAGES_VI[err.code];
   }
-  if (msg && !/^[A-Z0-9_]+$/.test(msg) && msg.length > 3) {
-    return msg;
-  }
+  if (msg && looksVietnameseOrLocalized(msg)) return msg;
   return fallback;
 }
 

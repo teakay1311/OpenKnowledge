@@ -66,7 +66,7 @@
     window.addEventListener('keydown', onWindowEscape, true);
     const previousFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const releaseModal = backdropEl ? registerModal(backdropEl) : () => {};
+    const releaseModal = backdropEl ? registerModal(backdropEl, popId) : () => {};
     const firstInput = dialogEl?.querySelector<HTMLElement>(
       'input:not([disabled]), textarea:not([disabled])',
     );

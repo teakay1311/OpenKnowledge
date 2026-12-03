@@ -19,6 +19,7 @@
   interface Props {
     entityId?: string | null;
     templateId?: SlideTemplateId;
+    revisionId?: string | null;
     chapterLabel?: string;
     initialTitle?: string;
     initialMarkdown?: string;
@@ -43,6 +44,7 @@
   let {
     entityId = null,
     templateId = 'S-T03',
+    revisionId = null,
     chapterLabel = '',
     initialTitle = '',
     initialMarkdown = '',
@@ -82,16 +84,21 @@
   let compareModalOpen = $state(false);
   let lastLoadedKey = '';
   let lastDraftKey = '';
+  let lastLoadedRevision: string | null = null;
   let lastLoadedTitle = $state('');
   let lastLoadedMarkdown = $state('');
   let lastLoadedKeywords = $state('');
 
   $effect(() => {
     const key = `${entityId ?? ''}::${chapterLabel}`;
+    const revision = revisionId ?? null;
     const dirtyNow = untrack(
       () => title !== lastLoadedTitle || markdown !== lastLoadedMarkdown || keywords !== lastLoadedKeywords,
     );
     const entityChanged = key !== lastLoadedKey;
+    // Applying a proposal keeps the same entity but moves it to a new revision, so reload then.
+    const revisionAdvanced = !entityChanged && !dirtyNow && lastLoadedRevision !== null
+      && revision !== null && revision !== lastLoadedRevision;
     const draftArrived = !entityChanged && draftKey !== '' && draftKey !== lastDraftKey && !dirtyNow;
     const initialEmptySync =
       !entityChanged &&
@@ -100,9 +107,10 @@
       lastLoadedMarkdown === '' &&
       lastLoadedKeywords === '' &&
       (initialTitle !== '' || initialMarkdown !== '' || initialKeywords !== '');
-    if (entityChanged || draftArrived || initialEmptySync) {
+    if (entityChanged || revisionAdvanced || draftArrived || initialEmptySync) {
       lastLoadedKey = key;
       lastDraftKey = draftKey;
+      lastLoadedRevision = revision;
       title = initialTitle;
       markdown = initialMarkdown;
       keywords = initialKeywords;
@@ -110,10 +118,15 @@
       lastLoadedMarkdown = initialMarkdown;
       lastLoadedKeywords = initialKeywords;
       compactPane = initialCompactPane;
-      if (entityChanged) {
+      if (entityChanged || revisionAdvanced) {
         undoStack = [];
         redoStack = [];
-        lastEditAt = 0; beforeEdit = null; composing = false;
+        beforeEdit = null;
+        inputKind = '';
+        lastEditAt = 0;
+        expectedCaret = -1;
+        composing = false;
+        compositionRecorded = false;
       }
     }
   });

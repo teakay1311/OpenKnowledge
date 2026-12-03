@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi as localText } from "../../lib/i18n";
+  import { settingsStore as localeSettings } from "../../lib/stores/settings.svelte";
   import Icon, { type IconName } from '../primitives/Icon.svelte';
   import Tooltip from '../primitives/Tooltip.svelte';
   import { getMessages } from '../../lib/i18n';
@@ -37,7 +39,7 @@
   class="k-sidebar"
   class:k-sidebar--collapsed={collapsed && !overlay}
   class:k-sidebar--overlay={overlay}
-  aria-label="Điều hướng chính"
+  aria-label={localText('Điều hướng chính', localeSettings.values['appearance.locale'])}
   data-ui-id="UI-001"
 >
   <div class="k-sidebar__top" data-tauri-drag-region>
@@ -50,7 +52,7 @@
       {/if}
     </div>
     {#if overlay && onCloseOverlay}
-      <button type="button" class="k-overlay-close" aria-label="Đóng thanh bên" onclick={onCloseOverlay}>
+      <button type="button" class="k-overlay-close" aria-label={localText('Đóng thanh bên', localeSettings.values['appearance.locale'])} onclick={onCloseOverlay}>
         <Icon name="x" size={16} />
       </button>
     {/if}
@@ -62,7 +64,7 @@
         <button
           type="button"
           class="k-search-trigger k-search-trigger--icon"
-          aria-label="Tìm kiếm toàn ứng dụng"
+          aria-label={localText('Tìm kiếm toàn ứng dụng', localeSettings.values['appearance.locale'])}
           data-action-id="UI-001.search"
           onclick={onOpenSearch}
         >
@@ -83,7 +85,7 @@
     {/if}
   </div>
 
-  <nav class="k-sidebar__nav" aria-label="Mục chính">
+  <nav class="k-sidebar__nav" aria-label={localText('Mục chính', localeSettings.values['appearance.locale'])}>
     {#each NAV_ITEMS as item (item.id)}
       {#if collapsed && !overlay}
         <Tooltip text={item.label} shortcut={item.shortcut}>

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi as localText } from "../../lib/i18n";
+  import { settingsStore as localeSettings } from "../../lib/stores/settings.svelte";
   import { isTauriRuntime } from "../../lib/adapters/tauri-native";
   import Button from '../primitives/Button.svelte';
   import ProgressBar from '../primitives/ProgressBar.svelte';
@@ -296,7 +298,7 @@
           <h3 class="dsh__study-title">{studyCardData.title}</h3>
           <p class="dsh__study-sub">{studyCardData.subtitle}</p>
           <div class="dsh__study-bar">
-            <ProgressBar value={studyCardData.progress} height={5} ariaLabel="Tiến độ chủ đề" />
+            <ProgressBar value={studyCardData.progress} height={5} ariaLabel={localText('Tiến độ chủ đề', localeSettings.values['appearance.locale'])} />
           </div>
           <div class="dsh__card-cta">
             <Button
@@ -380,7 +382,7 @@
               {overallPercent == null ? '—' : `${overallPercent}%`}
             </span>
           </div>
-          <ProgressBar value={overallPercent ?? 0} height={5} ariaLabel="Tiến độ bài hoàn thành" />
+          <ProgressBar value={overallPercent ?? 0} height={5} ariaLabel={localText('Tiến độ bài hoàn thành', localeSettings.values['appearance.locale'])} />
         </div>
       </div>
     </section>

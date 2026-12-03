@@ -163,11 +163,17 @@
         },
         onTaskFinished: (ev) => {
           if (ev.payload?.kind === 'model_download') {
-            aiStore.clearDownloadProgress();
+            aiStore.clearDownloadProgress(String(ev.payload.model_id ?? ''));
             void aiStore.refresh();
             void dataStore.refreshStorage();
             if (ev.payload?.ok === true) {
               playSoundCue('task');
+            } else if (ev.payload.error_code === 'CANCELLED') {
+              toastStore.push({ title: uiText('Đã hủy tải model'), variant: 'info' });
+            } else if (ev.payload.error_code && ev.payload.error_code !== 'PAUSED') {
+              notifyError(new IpcCallError({
+                code: String(ev.payload.error_code), message_key: '', retryable: true,
+              }), uiText('Không thể tải model.'));
             }
           }
         },
@@ -283,9 +289,10 @@
         toastStore.push({ title: uiText('Không thể đặt lại phím tắt mặc định.'), variant: 'error' });
       }
     } else if (current === 'POP-35') {
+      let workerOwnsCancel = false;
       if (isTauriRuntime()) {
         try {
-          await aiStore.cancelDownload();
+          workerOwnsCancel = await aiStore.cancelDownload(popupModelId);
           if (epoch !== popupEpoch) return;
         } catch (err) {
           succeeded = false;
@@ -294,7 +301,7 @@
         }
       }
       aiScenario = 'default';
-      toastStore.push({ title: uiText('Đã hủy tải model'), variant: 'info' });
+      toastStore.push({ title: uiText(workerOwnsCancel ? 'Đang hủy tải model…' : 'Đã hủy tải model'), variant: 'info' });
     } else if (current === 'POP-36') {
       if (isTauriRuntime()) {
         const mode = payload === 'safe-cancel' ? 'safe_cancel' : 'finish_then_off';
@@ -526,6 +533,7 @@
           }
         }}
         onCancelDownload={(modelId, modelName) => {
+          if (!modelId && isTauriRuntime()) return;
           if (modelId) popupModelId = modelId;
           if (modelName) popupModelName = modelName;
           activePopup = 'POP-35';

@@ -5,7 +5,7 @@ export interface ModelDownloadProgress {
   modelId: string;
   downloadedBytes: number;
   expectedBytes: number;
-  phase: 'downloading' | 'verifying' | 'paused' | 'error';
+  phase: 'downloading' | 'verifying' | 'installing' | 'paused' | 'error';
 }
 
 function createAiStore() {
@@ -21,13 +21,18 @@ function createAiStore() {
     if (!isTauriRuntime()) return;
     const seq = ++refreshSeq;
     const progressAtRead = progressSeq;
-    loading = true; catalogState = 'loading'; catalogError = null;
+    loading = true;
+    // A background refresh must keep the rendered catalog so open model panels stay in place.
+    if (models.length === 0 || catalogState === 'error') catalogState = 'loading';
+    catalogError = null;
     try {
       const catalog = await ipcCommands.getModelCatalog();
       if (seq !== refreshSeq) return;
       models = catalog; catalogState = 'ready';
       if (progressAtRead === progressSeq) {
-        const row = catalog.find((m) => ['downloading', 'verifying', 'paused'].includes(m.transfer_state));
+        const row = catalog.find(m => ['downloading', 'verifying'].includes(m.transfer_state))
+          ?? catalog.find(m => m.transfer_state === 'paused');
+        if (row?.id === activeDownload?.modelId && activeDownload?.phase === 'installing') return;
         activeDownload = row ? {modelId: row.id, downloadedBytes: row.durable_bytes, expectedBytes: row.expected_bytes,
           phase: row.transfer_state as ModelDownloadProgress['phase']} : null;
       }
@@ -49,7 +54,8 @@ function createAiStore() {
     activeDownload = { modelId, downloadedBytes, expectedBytes, phase };
   }
 
-  function clearDownloadProgress(): void {
+  function clearDownloadProgress(modelId?: string): void {
+    if (modelId && activeDownload?.modelId !== modelId) return;
     progressSeq++; activeDownload = null;
   }
 
@@ -64,11 +70,16 @@ function createAiStore() {
     await ipcCommands.pauseModelDownload();
   }
 
-  async function cancelDownload(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await ipcCommands.cancelModelDownload();
-    activeDownload = null;
+  /** Returns true when the worker still owns the final state and reports it via task.finished. */
+  async function cancelDownload(modelId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    const workerOwnsFinalState = activeDownload?.modelId === modelId
+      && ['downloading', 'verifying', 'installing'].includes(activeDownload.phase);
+    await ipcCommands.cancelModelDownload(modelId);
+    if (workerOwnsFinalState) return true;
+    clearDownloadProgress(modelId);
     await refresh();
+    return false;
   }
 
   async function deleteModel(modelId: string): Promise<void> {

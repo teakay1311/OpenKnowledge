@@ -40,7 +40,9 @@ function createDataStore() {
   async function refreshStorage(): Promise<void> {
     if (!isTauriRuntime()) return;
     const seq = ++storageSeq;
-    storageState = 'loading'; storageError = null;
+    // A background refresh must keep the rendered snapshot so the storage panel stays in place.
+    if (!storage || storageState === 'error') storageState = 'loading';
+    storageError = null;
     try {
       const next = await ipcCommands.getStorageSnapshot();
       if (seq !== storageSeq) return;

@@ -193,7 +193,7 @@ pub fn create_backup_archive(
         boot.ensure_outside_app_dirs(
             dest_path,
             "Không thể lưu bản sao lưu vào bên trong thư mục dữ liệu ứng dụng.",
-        )?;
+        ).map_err(|mut error| { error.code = "INVALID_BACKUP_DESTINATION".into(); error })?;
     }
 
     let backup_id = Uuid::new_v4().to_string();

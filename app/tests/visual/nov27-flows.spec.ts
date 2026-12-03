@@ -32,6 +32,8 @@ test('source search stays local and Escape closes only the top drawer',async({pa
  const viewer=page.getByLabel('Xem tài liệu nguồn',{exact:true});await expect(viewer).toBeVisible();
  await page.keyboard.press('Control+f');await expect(page.getByPlaceholder(/Tìm văn bản trong nguồn/)).toBeFocused();
  await expect(page.getByPlaceholder(/Tìm trong kiến thức/)).toHaveCount(0);
+ // The find bar is the top layer, so the first Escape closes it and leaves the viewer open.
+ await page.keyboard.press('Escape');await expect(page.getByPlaceholder(/Tìm văn bản trong nguồn/)).toHaveCount(0);await expect(viewer).toBeVisible();
  await page.keyboard.press('Escape');await expect(viewer).toHaveCount(0);await expect(issues).toBeVisible();
  await page.keyboard.press('Escape');await expect(issues).toHaveCount(0);
 });

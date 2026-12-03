@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi as localText } from "../../lib/i18n";
+  import { settingsStore as localeSettings } from "../../lib/stores/settings.svelte";
   import ProgressBar from '../primitives/ProgressBar.svelte';
   import StatusBadge from '../primitives/StatusBadge.svelte';
   import { settingsStore } from '../../lib/stores/settings.svelte';
@@ -54,7 +56,7 @@
   <section
     class="tp-card"
     class:tp-card--floating={!inlinePreview}
-    aria-label="Panel tác vụ toàn ứng dụng"
+    aria-label={localText('Panel tác vụ toàn ứng dụng', localeSettings.values['appearance.locale'])}
     data-ui-id="UI-004"
   >
     <div class="tp-header">

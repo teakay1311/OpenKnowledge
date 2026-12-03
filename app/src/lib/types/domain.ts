@@ -26,6 +26,7 @@ export type TopicKind = 'structured' | 'standalone_practice';
 
 export interface FolderItem {
   id: FolderId;
+  metadataRev?: number;
   name: string;
   topicCount: number;
   isSystem: boolean;
@@ -278,6 +279,7 @@ export interface ReviewIssueItem {
   kind: 'lesson' | 'qa' | 'flashcard' | 'game' | 'proposal' | 'source';
   title: string;
   reason: string;
+  reasonCode?: string;
   selected?: boolean;
   oldText?: string;
   newText?: string;
@@ -286,6 +288,8 @@ export interface ReviewIssueItem {
 
 export interface TopicItem {
   id: TopicId;
+  catalogueOnly?: boolean;
+  metadataRev?: number;
   folderId: FolderId;
   folderName: string;
   title: string;

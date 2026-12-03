@@ -118,8 +118,20 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
             if matches!(ev, Event::End(TagEnd::Table)) { skipped_table = None; }
             continue;
         }
+        if matches!(ev, Event::Text(_) | Event::SoftBreak | Event::HardBreak)
+            && rejected.range(..=range.start).next_back().is_some_and(|(_, masked)| {
+                range.start < masked.end && range.end <= masked.end
+            })
+        {
+            continue;
+        }
         let oversized = match &ev {
-            Event::Start(Tag::Paragraph) => rejected.get(&range.start).cloned(),
+            // A masked table can begin in the middle of a paragraph when the preceding text line
+            // has no blank separator, so match the overlap instead of the exact start offset.
+            Event::Start(Tag::Paragraph) => rejected
+                .values()
+                .find(|masked| masked.start >= range.start && masked.start < range.end)
+                .cloned(),
             Event::Start(Tag::Table(cols)) => {
                 let rows = raw[range.clone()].lines().count().saturating_sub(1);
                 if let Some(cost) = table_cost(cols.len(), rows, remaining) {
@@ -133,6 +145,20 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
             _ => None,
         };
         if let Some(source) = oversized {
+            // Inside a list, the text events below already append this prefix to the item.
+            let leading = raw[range.start..source.start].trim();
+            if !in_list_item && !leading.is_empty() {
+                let id = format!("md-b{}", order);
+                let norm: String = leading.nfc().collect();
+                blocks.push(ExtractedBlock {
+                    id: id.clone(), order, kind: BlockKind::Paragraph, level: None, ordered_list: false,
+                    raw_text: norm.clone(), normalized_text: norm, list_items: Vec::new(),
+                    table_columns: Vec::new(), table_rows: Vec::new(), confidence: 1.0, ocr_derived: false,
+                    locator: SourceLocator::TextBlock { block_id: id, start_byte: range.start, end_byte: source.start },
+                    unresolved_reason: None,
+                });
+                order += 1;
+            }
             let id = format!("md-b{}", order);
             let reason = "markdown_table_limit";
             warnings.push(format!("{id}: {reason}"));

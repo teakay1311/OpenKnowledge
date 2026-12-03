@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi } from "../../lib/i18n";
+  import { settingsStore } from "../../lib/stores/settings.svelte";
   export interface BarSegment {
     label: string;
     percent: number;
@@ -12,7 +14,7 @@
     ariaLabel?: string;
   }
 
-  let { value = 0, height = 5, segments, ariaLabel = 'Tiến độ' }: Props = $props();
+  let { value = 0, height = 5, segments, ariaLabel }: Props = $props();
 
   const clamped = $derived(value === null ? null : Math.min(100, Math.max(0, value)));
 </script>
@@ -20,7 +22,7 @@
 <div
   class="k-progress"
   role="progressbar"
-  aria-label={ariaLabel}
+  aria-label={ariaLabel ?? translateUi('Tiến độ', settingsStore.values['appearance.locale'])}
   aria-valuemin={0}
   aria-valuemax={100}
   aria-valuenow={clamped ?? undefined}

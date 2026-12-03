@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi as localText } from "../../lib/i18n";
+  import { settingsStore as localeSettings } from "../../lib/stores/settings.svelte";
   import Icon, { type IconName } from './Icon.svelte';
 
   interface Props {
@@ -95,7 +97,7 @@
       <button
         type="button"
         class="k-input-wrap__trail"
-        aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+        aria-label={localText(showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu', localeSettings.values['appearance.locale'])}
         onclick={() => (showPassword = !showPassword)}
       >
         <Icon name={showPassword ? 'eye-off' : 'eye'} size={16} />
@@ -104,7 +106,7 @@
       <button
         type="button"
         class="k-input-wrap__trail"
-        aria-label="Xóa từ khóa"
+        aria-label={localText('Xóa từ khóa', localeSettings.values['appearance.locale'])}
         data-action-id={clearActionId}
         onclick={handleClear}
       >

@@ -346,11 +346,12 @@ impl LearningService {
             }
             let due_topics = due_topics_set.len();
 
+            let next_summaries = first_incomplete_summary_chapters(conn)?;
             let mut resume_topics = Vec::with_capacity(topic_ids.len());
             for tid in &topic_ids {
                 let valid_l = *topic_valid_lessons.get(tid).unwrap_or(&0);
                 let next_lesson = topic_next_lesson.get(tid).cloned();
-                let next_summary = find_first_incomplete_summary_chapter_cached(conn, tid, &mut gate_cache.chapters);
+                let next_summary = next_summaries.get(tid).cloned();
                 let (fc_cnt, qa_cnt, gm_cnt) = *topic_practice_modes.get(tid).unwrap_or(&(0, 0, 0));
                 let has_eligible_practice = fc_cnt + qa_cnt + gm_cnt > 0;
                 let next_practice_mode = if fc_cnt > 0 {
@@ -3669,29 +3670,36 @@ fn load_chapter_gate_snapshot(conn: &Connection, chapter_id: &str) -> Result<Cha
     })
 }
 
-fn find_first_incomplete_summary_chapter_cached(
-    conn: &Connection,
-    topic_id: &str,
-    chapter_cache: &mut HashMap<Id, ChapterGateSnapshot>,
-) -> Option<Id> {
-    let mut stmt = conn
-        .prepare("SELECT id FROM entities WHERE topic_id = ?1 AND kind = 'chapter' AND deleted_at IS NULL ORDER BY sort_order ASC, id ASC")
-        .ok()?;
-    let ch_ids: Vec<String> = stmt.query_map([topic_id], |r| r.get(0)).ok()?.filter_map(Result::ok).collect();
-    for cid in ch_ids {
-        let snap = if let Some(cached) = chapter_cache.get(&cid) {
-            cached.clone()
-        } else if let Ok(loaded) = load_chapter_gate_snapshot(conn, &cid) {
-            chapter_cache.insert(cid.clone(), loaded.clone());
-            loaded
-        } else {
-            continue;
-        };
-        if snap.summary_id.is_some() && snap.missing_lesson_ids.is_empty() && snap.summary_missing && !snap.summary_unavailable {
-            return Some(cid);
+fn first_incomplete_summary_chapters(conn: &Connection) -> Result<HashMap<Id, Id>, DomainError> {
+    let mut stmt = conn.prepare(
+        "SELECT ch.topic_id,ch.id
+         FROM entities ch JOIN topics t ON t.id=ch.topic_id AND t.deleted_at IS NULL
+         JOIN entities s ON s.id=(
+             SELECT id FROM entities WHERE parent_id=ch.id AND kind='summary' AND deleted_at IS NULL LIMIT 1
+         )
+         WHERE ch.kind='chapter' AND ch.deleted_at IS NULL
+           AND s.status='valid' AND s.current_revision_id IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM entities e
+               WHERE e.parent_id=ch.id AND e.kind='lesson' AND e.status='valid' AND e.deleted_at IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM lesson_progress lp WHERE lp.lesson_id=e.id
+                         AND lp.completed_revision_id=e.current_revision_id
+                 )
+           )
+         ORDER BY ch.topic_id,ch.sort_order,ch.id",
+    ).map_err(read_failed)?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Id>(1)?)))
+        .map_err(read_failed)?.collect::<rusqlite::Result<Vec<_>>>().map_err(read_failed)?;
+    let ids: Vec<_> = rows.iter().map(|(_, id)| id.as_str()).collect();
+    let completed = completed_summary_chapters(conn, &ids)?;
+    let mut next = HashMap::new();
+    for (topic_id, chapter_id) in rows {
+        if !completed.contains(&chapter_id) {
+            next.entry(topic_id).or_insert(chapter_id);
         }
     }
-    None
+    Ok(next)
 }
 
 fn is_scheduled_candidate(schedule: Option<&FlashcardSchedule>, now: i64) -> bool {

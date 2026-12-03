@@ -2,7 +2,7 @@
   import { translateUi } from '../../lib/i18n';
   import { settingsStore } from '../../lib/stores/settings.svelte';
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
-  import { tick, onMount, untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import ImportDialogs from '../common/ImportDialogs.svelte';
   import { IpcCallError } from '../../lib/ipc/client';
   import IconButton from '../primitives/IconButton.svelte';
@@ -24,6 +24,7 @@
     onContentReady?: (sourceId: string) => Promise<boolean>;
     onSourceUnavailable?: (sourceId: string) => boolean;
     closeDisabled?: boolean;
+    handlesGlobalFind?: boolean;
   }
 
   let {
@@ -39,6 +40,7 @@
     onContentReady,
     onSourceUnavailable,
     closeDisabled = false,
+    handlesGlobalFind = false,
   }: Props = $props();
 
   let currentPage = $state(1);
@@ -46,13 +48,31 @@
   let renderZoom = $state(100);
   let contentApproved = $state(false);
   let findInput = $state<HTMLInputElement | undefined>();
-  onMount(() => {
+  $effect(() => {
+    if (!handlesGlobalFind) return;
     const openFind = async () => { showFind = true; await tick(); findInput?.focus(); findInput?.select(); };
+    // The app-level Escape handler runs first, so it asks the viewer to close only the find bar.
+    const closeFind = () => {
+      if (!showFind) return;
+      findText = '';
+      showFind = false;
+    };
     window.addEventListener('knowledge:source-find', openFind);
-    return () => window.removeEventListener('knowledge:source-find', openFind);
+    window.addEventListener('knowledge:source-close-find', closeFind);
+    return () => {
+      window.removeEventListener('knowledge:source-find', openFind);
+      window.removeEventListener('knowledge:source-close-find', closeFind);
+      window.dispatchEvent(new CustomEvent('knowledge:source-find-state', { detail: { open: false } }));
+    };
   });
   let showFind = $state(false);
   let findText = $state('');
+  // The app-level Escape handler runs first, so publish whether the find bar is the top layer.
+  $effect(() => {
+    if (!handlesGlobalFind) return;
+    const open = showFind;
+    window.dispatchEvent(new CustomEvent('knowledge:source-find-state', { detail: { open } }));
+  });
   let debouncedFind = $state('');
   let rendered = $state<SourcePageRender | null>(null);
   let lastSourceVersionId: string | null = null;

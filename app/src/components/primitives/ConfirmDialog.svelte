@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { translateUi } from '../../lib/i18n';
+  import { settingsStore } from '../../lib/stores/settings.svelte';
   import ModalDialog from './ModalDialog.svelte';
   import Button from './Button.svelte';
   import Input from './Input.svelte';
@@ -29,7 +31,7 @@
     description,
     impactItems = [],
     confirmLabel,
-    cancelLabel = 'Hủy',
+    cancelLabel,
     destructive = false,
     requireTextMatch,
     requireTextLabel,
@@ -66,7 +68,8 @@
   {#if requireTextMatch}
     <Input
       bind:value={typedText}
-      label={requireTextLabel ?? `Nhập "${requireTextMatch}" để xác nhận`}
+      label={requireTextLabel ?? (settingsStore.values['appearance.locale'] === 'en'
+        ? `Enter "${requireTextMatch}" to confirm` : `Nhập "${requireTextMatch}" để xác nhận`)}
       placeholder={requireTextMatch}
       actionId={popId ? `${popId}.confirm-input` : undefined}
     />
@@ -79,7 +82,7 @@
       actionId={popId ? `${popId}.cancel` : undefined}
       onclick={onCancel}
     >
-      {cancelLabel}
+      {cancelLabel ?? translateUi('Hủy', settingsStore.values['appearance.locale'])}
     </Button>
     <Button
       variant={destructive ? 'destructive' : 'primary'}

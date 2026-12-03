@@ -577,6 +577,19 @@ mod wave6_resume_tests {
  fn fixture_entry()->(ModelManifestEntry,Vec<u8>) {
   let bytes=b"GGUF\x03\0\0\0fixture!".to_vec();let mut e=crate::infra::ai::manifest::MODEL_CATALOG[0].clone();e.expected_bytes=bytes.len() as u64;e.sha256=Box::leak(hex::encode(Sha256::digest(&bytes)).into_boxed_str());(e,bytes)
  }
+ #[test]
+ fn wave6_a_verified_file_is_reused_and_a_changed_file_is_rejected() {
+  let d=tempfile::tempdir().unwrap();let(entry,bytes)=fixture_entry();
+  let target=d.path().join("models").join(entry.id).join(entry.filename);
+  std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+  std::fs::write(&target,&bytes).unwrap();
+  // Retry reuses the verified file, so start_model_download issues no new transfer.
+  assert_eq!(verify_installed_model(d.path(),&entry).unwrap(),target);
+  let mut tampered=bytes.clone();tampered[8]^=0xFF;
+  std::fs::write(&target,tampered).unwrap();
+  assert_eq!(verify_installed_model(d.path(),&entry).unwrap_err().code,"MODEL_HASH_MISMATCH");
+ }
+
  #[tokio::test]
  async fn wave6_resume_preparation_preserves_tail_cleanup_cancel_and_hash_checks() {
   for case in 0..4 {

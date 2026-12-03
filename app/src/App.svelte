@@ -57,6 +57,7 @@
   import AppShell from './components/common/AppShell.svelte';
   import Button from './components/primitives/Button.svelte';
   import GlobalSearch, { type SearchResultRow } from './components/common/GlobalSearch.svelte';
+  import { hasOpenModalLayer, resolveEscapeOwner, topModalOwner } from './lib/ui/modal-stack';
   import SmartImportModal, { type PendingImportFile } from './components/common/SmartImportModal.svelte';
   import ImportDialogs, { type ImportDialogKind } from './components/common/ImportDialogs.svelte';
   import DropOverlay from './components/common/DropOverlay.svelte';
@@ -113,6 +114,7 @@
 
   let popupTargetTopic = $state<TopicItem | null>(null);
   let popupTargetFolderId = $state<string | null>(null);
+  let popupFolderMetadataRev = $state<number | undefined>();
   let popupTargetEntityId = $state<string | null>(null);
   let bulkTargetTopicIds = $state<string[]>([]);
   type LessonDraft = { title: string; markdown: string; keywords: string };
@@ -155,6 +157,7 @@
   let popupEditorProjection = $state<TopicProjection | null>(null);
   let editorRefreshSeq = $state(0);
   let sourceRefreshSeq = $state(0);
+  let sourceFindOpen = $state(false);
   let reviewSourceOrigin = $state<{ topicId: string; sourceId: string } | null>(null);
   $effect(() => {
     if (reviewSourceOrigin && (!appStore.sourceViewerOpen || appStore.selectedTopicId !== reviewSourceOrigin.topicId
@@ -196,6 +199,9 @@
       clearLibraryPopupTargets();
     }
   });
+  const popupPracticeRevision = $derived(popupEditorProjection?.entities.find(
+    entity => entity.id === popupTargetEntityId,
+  )?.current_revision_id ?? undefined);
   let popupDraftValues = $state<Record<string, unknown> | null>(null);
   const editorDraftSlide = $derived(
     editorDraftPayload
@@ -489,6 +495,7 @@
     popupEditorProjection = null;
     popupTargetEntityId = null;
     popupTargetFolderId = null;
+    popupFolderMetadataRev = undefined;
     popupTargetTopic = null;
     bulkTargetTopicIds = [];
     pendingLessonDraft = null;
@@ -724,10 +731,16 @@
 
   const msg = $derived(getMessages(settingsStore.values['appearance.locale']));
   let mappedLocale = settingsStore.values['appearance.locale'];
+  let mappedPreferResume = settingsStore.values['advanced.prefer_resume'];
   $effect(() => {
     const locale = settingsStore.values['appearance.locale'];
-    if (locale === mappedLocale) return;
+    // The saved `advanced.prefer_resume` value decides the dashboard resume card.
+    const preferResume = settingsStore.values['advanced.prefer_resume'];
+    const localeChanged = locale !== mappedLocale;
+    const preferResumeChanged = preferResume !== mappedPreferResume;
+    if (!localeChanged && !preferResumeChanged) return;
     mappedLocale = locale;
+    mappedPreferResume = preferResume;
     if (isTauriRuntime() && appStore.hydrated) void appStore.hydrateAll();
   });
 
@@ -1062,12 +1075,14 @@
         id: h.handle_id,
         name: h.display_name,
         sizeLabel: formatBytesLabel(h.byte_length, settingsStore.values['appearance.locale']),
-        error: h.error ?? undefined,
+        error: h.error === 'IMPORT_PATH_FORBIDDEN' ? uiText('Không thể nhập tệp nội bộ nằm trong thư mục dữ liệu ứng dụng.') : h.error ?? undefined,
       }));
       const prev = stagedImportFiles ?? [];
       const merged = [...prev];
       for (const item of mapped) {
-        if (!merged.some((x) => x.id === item.id)) merged.push(item);
+        // Re-probing a fixed file reuses its handle id, so refresh that row in place.
+        const index = merged.findIndex((x) => x.id === item.id);
+        if (index >= 0) merged[index] = item; else merged.push(item);
       }
       stagedImportFiles = merged;
       importOpen = true;
@@ -1092,10 +1107,19 @@
     }
   }
 
-  function startSmartContinue(topicOverride?: TopicItem | null) {
-    beginNavigationIntent();
-    const t = topicOverride ?? activeTopic;
+  async function startSmartContinue(topicOverride?: TopicItem | null) {
+    const intent = beginNavigationIntent();
+    let t: TopicItem | null = topicOverride ?? activeTopic;
     if (!t) return;
+    if (t.catalogueOnly) {
+      try {
+        t = await appStore.refreshTopicDetailForNavigation(t.id, () => isCurrentNavigation(intent));
+      } catch (error) {
+        if (isCurrentNavigation(intent)) notifyError(error, uiText('Không thể đọc dữ liệu lúc này. Vui lòng thử lại.'));
+        return;
+      }
+      if (!t || !isCurrentNavigation(intent)) return;
+    }
     if (t.validLessons === 0) {
       appStore.learningTopicId = t.id;
       const kind = t.flashcards.some(c => !c.locked) ? 'flashcard' : t.questions.some(q => !q.locked) ? 'qa' : (t.games?.length ?? 0) > 0 ? 'game' : null;
@@ -1230,7 +1254,7 @@
     const topicId = snapshot.topic_id;
     const chapterId = snapshot.chapter_id;
     let topic = appStore.topics.find(candidate => candidate.id === topicId);
-    if (topicId && (!topic || (chapterId && !topic.chapters.some(chapter => chapter.id === chapterId)))) {
+    if (topicId && (!topic || topic.catalogueOnly || (chapterId && !topic.chapters.some(chapter => chapter.id === chapterId)))) {
       topic = await appStore.refreshTopicDetailForNavigation(topicId, () => isCurrentNavigation(intent)) ?? undefined;
     }
     if (!isCurrentNavigation(intent)) return;
@@ -1492,6 +1516,16 @@
     return [...document.querySelectorAll<HTMLElement>('[role="menu"]')].some(menu =>
       !menu.closest('[inert]') && menu.getClientRects().length > 0);
   }
+  // Layer this Escape handler owns, in the same order it closes them below.
+  // Search, the topic picker and the side panels are not modal layers.
+  function currentOverlayPopId(): string | null {
+    if (searchOpen || topicPickerOpen || appStore.sourceViewerOpen || appStore.reviewPanelOpen || appStore.folderManagerOpen) return null;
+    if (importOpen) return 'POP-02';
+    if (libraryPopup) return libraryPopup;
+    if (learningPopup) return learningPopup;
+    if (appStore.fallbackSettingsOpen) return 'POP-40';
+    return null;
+  }
 
   function hasBlockingModalOpen(ignoreIdleImport = false) {
     return Boolean((importOpen && !ignoreIdleImport) || topicPickerOpen || libraryPopup || learningPopup || activeImportPrompt || reprocessPassword || appStore.fallbackSettingsOpen || hasVisibleChildModal(ignoreIdleImport ? 'POP-02' : undefined));
@@ -1506,7 +1540,7 @@
     if (!reviewSourceOrigin || reviewSourceOrigin.sourceId !== sourceId
       || reviewSourceOrigin.topicId !== appStore.selectedTopicId || appStore.activeSourceVersionId !== sourceId) return false;
     closeSourceViewer();
-    appStore.reviewPanelOpen = true;
+    appStore.reviewPanelOpen = appStore.activeTab === 'library' && !appStore.selectedTopic?.catalogueOnly;
     toastStore.push({ title: uiText('Nguồn không khả dụng'), variant: 'error' });
     return true;
   }
@@ -1527,7 +1561,7 @@
       const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
       const topDialog = dialogs[dialogs.length - 1];
       if (topDialog?.dataset.closeDisabled === 'true') { e.preventDefault(); e.stopImmediatePropagation(); return; }
-      if (topDialog && !libraryPopup && !learningPopup && !importOpen && !topicPickerOpen && !searchOpen) return;
+      if (resolveEscapeOwner(topModalOwner(), currentOverlayPopId(), hasOpenModalLayer()) === 'modal') return;
       if (libraryPopupSubmitting) return;
       if (activeImportPrompt) return;
       const ownedOverlay = searchOpen || importOpen || topicPickerOpen || libraryPopup || learningPopup || appStore.sourceViewerOpen || appStore.reviewPanelOpen || appStore.folderManagerOpen || appStore.fallbackSettingsOpen;
@@ -1551,7 +1585,11 @@
         return;
       }
       if (learningPopup) { if (!pendingFinish && !pendingReport) { learningPopup = null; pendingLockedChapter = null; newQaFromResult = false; } return; }
-      if (appStore.sourceViewerOpen) { closeSourceViewer(); return; }
+      if (appStore.sourceViewerOpen) {
+        // The find bar sits inside the viewer, so it must close before the viewer itself.
+        if (sourceFindOpen) { window.dispatchEvent(new CustomEvent('knowledge:source-close-find')); return; }
+        closeSourceViewer(); return;
+      }
       if (appStore.reviewPanelOpen) { appStore.reviewPanelOpen = false; return; }
       if (appStore.folderManagerOpen) { appStore.folderManagerOpen = false; return; }
       if (appStore.fallbackSettingsOpen) { appStore.fallbackSettingsOpen = false; return; }
@@ -1663,6 +1701,11 @@
     updateSize();
     window.addEventListener('resize', updateSize);
     window.addEventListener('keydown', handleGlobalKeydown, true);
+
+    const handleSourceFindState = (event: Event) => {
+      sourceFindOpen = Boolean((event as CustomEvent<{ open?: boolean }>).detail?.open);
+    };
+    window.addEventListener('knowledge:source-find-state', handleSourceFindState);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -1818,6 +1861,7 @@
       window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('resize', updateSize);
       window.removeEventListener('keydown', handleGlobalKeydown, true);
+      window.removeEventListener('knowledge:source-find-state', handleSourceFindState);
       unlistenMenu();
       unlistenSync();
       unlistenEvents();
@@ -2095,9 +2139,11 @@
     popupDraftValues = null;
     if (!popup || !entityId || !isTauriRuntime()) return;
     if (!popup.startsWith('POP-14') && !popup.startsWith('POP-15')) return;
+    const revision = popupPracticeRevision;
+    if (!revision) return;
     let cancelled = false;
     void ipcCommands
-      .loadContentDraft(entityId)
+      .loadContentDraft(entityId, revision)
       .then((payload) => {
         if (!cancelled && seq === popupDraftSeq && appStore.generationSeq === genSnap && payload) {
           popupDraftValues = {
@@ -2130,7 +2176,8 @@
     const topic = appStore.activeTab === 'library' ? appStore.selectedTopic : null;
     const targetId = appStore.libraryEditorLessonId;
     const existing = lessonEditorSession;
-    if (!topic || !targetId) {
+    // A catalogue-only projection has no chapters yet, so it must not seed an editor session.
+    if (!topic || !targetId || topic.catalogueOnly) {
       if (existing) lessonEditorSession = null;
       return;
     }
@@ -2210,6 +2257,11 @@
     const targetTopic = popupTargetTopic ?? appStore.selectedTopic;
     const targetIds = bulkTargetTopicIds.length > 0 ? [...bulkTargetTopicIds] : targetTopic ? [targetTopic.id] : [];
     if (!spec || libraryPopupSubmitting) return;
+    const practiceRevision = popupPracticeRevision;
+    if (isTauriRuntime() && popupTargetEntityId && /^POP-1[456](?:$|-)/.test(spec) && !practiceRevision) {
+      toastStore.push({ title: uiText('Nội dung biên tập chưa sẵn sàng.'), variant: 'warning' });
+      return;
+    }
 
     const epoch = libraryPopupEpoch;
     const closePopup = () => {
@@ -2260,7 +2312,7 @@
           toastStore.push({ title: uiText('Vui lòng nhập tên thư mục.'), variant: 'warning' });
           return;
         }
-        await ipcCommands.renameFolder(popupTargetFolderId, name);
+        await ipcCommands.renameFolder(popupTargetFolderId, name, popupFolderMetadataRev);
         closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: uiText('Đã đổi tên thư mục'), variant: 'success' });
@@ -2271,7 +2323,7 @@
           toastStore.push({ title: uiText('Tên chủ đề không được để trống.'), variant: 'warning' });
           return;
         }
-        await ipcCommands.updateTopicMetadata(targetTopic.id, title, desc);
+        await ipcCommands.updateTopicMetadata(targetTopic.id, title, desc, targetTopic.metadataRev);
         closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: uiText('Đã cập nhật thông tin chủ đề'), variant: 'success' });
@@ -2360,13 +2412,13 @@
             toastStore.push({ title: uiText('Chưa thể lưu nháp cho Flashcard mới.'), variant: 'warning' });
             return;
           }
-          await ipcCommands.saveContentDraft(existing.id, entityPayload);
+          await ipcCommands.saveContentDraft(existing.id, entityPayload, practiceRevision);
           closePopup();
           toastStore.push({ title: uiText('Đã lưu bản nháp Flashcard'), variant: 'success' });
           return;
         }
         if (existing) {
-          await ipcCommands.publishContentRevision(existing.id, front || existing.frontPrompt, entityPayload);
+          await ipcCommands.publishContentRevision(existing.id, front || existing.frontPrompt, entityPayload, practiceRevision);
           toastStore.push({ title: uiText('Đã cập nhật Flashcard'), variant: 'success' });
         } else {
           await ipcCommands.createPracticeEntity(targetTopic.id, targetTopic.chapters[0]?.lessons[0]?.id ?? null, front, entityPayload);
@@ -2407,13 +2459,13 @@
             toastStore.push({ title: uiText('Chưa thể lưu nháp cho câu hỏi mới.'), variant: 'warning' });
             return;
           }
-          await ipcCommands.saveContentDraft(existing.id, entityPayload);
+          await ipcCommands.saveContentDraft(existing.id, entityPayload, practiceRevision);
           closePopup();
           toastStore.push({ title: uiText('Đã lưu bản nháp câu hỏi Q&A'), variant: 'success' });
           return;
         }
         if (existing) {
-          await ipcCommands.publishContentRevision(existing.id, qText || existing.question, entityPayload);
+          await ipcCommands.publishContentRevision(existing.id, qText || existing.question, entityPayload, practiceRevision);
           toastStore.push({ title: uiText('Đã cập nhật câu hỏi Q&A'), variant: 'success' });
         } else {
           await ipcCommands.createPracticeEntity(targetTopic.id, targetTopic.chapters[0]?.lessons[0]?.id ?? null, qText, entityPayload);
@@ -2441,7 +2493,7 @@
             if (validLines.length < 2) validationError = 'Cần tối thiểu 2 dòng phân tách bằng dấu “|”.';
           }
           if (validationError) {
-            toastStore.push({ title: validationError, variant: 'warning' });
+            toastStore.push({ title: uiText(validationError), variant: 'warning' });
             return;
           }
         }
@@ -2452,7 +2504,7 @@
         }
         const entityPayload = unchanged && original ? original.payload : buildGamePayload(tplId, raw);
         if (existing) {
-          await ipcCommands.publishContentRevision(existing.entityId ?? '', original?.title ?? existing.roundLabel, entityPayload);
+          await ipcCommands.publishContentRevision(existing.entityId ?? '', original?.title ?? existing.roundLabel, entityPayload, practiceRevision);
           toastStore.push({ title: uiText('Đã cập nhật dữ liệu Mini Game'), variant: 'success' });
         } else {
           await ipcCommands.createPracticeEntity(
@@ -2631,13 +2683,13 @@
         resetForegroundSegment(next.active_duration_ms);
         appStore.activeSession = next;
         playSoundCue(rating === 'again' ? 'wrong' : 'correct');
-        fcFlipped = false;
         if (isSessionTerminal(next.status)) {
           playSoundCue('complete');
           openSessionResult('flash');
           return;
         }
         fcIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, next.items.length - 1));
+        fcFlipped = next.items[fcIndex]?.phase === 'back';
       } catch (err) {
         if (operationSeq !== practiceStartSeq || operationGeneration !== getDatabaseGenerationId()) return;
         if (err instanceof IpcCallError && (err.code === 'QUOTE_EXPIRED' || err.code === 'QUOTE_STALE_REVISION')) {
@@ -2676,7 +2728,10 @@
       fcBusy = true;
       try {
         const prev = await ipcCommands.undoFlashcardGrade(sessionId, leaseId, sessionVersion);
-        if (operationSeq !== practiceStartSeq || operationGeneration !== getDatabaseGenerationId() || appStore.activeSession?.id !== sessionId) return false;
+        const current = appStore.activeSession;
+        if (operationSeq !== practiceStartSeq || operationGeneration !== getDatabaseGenerationId()
+          || current?.id !== sessionId || (current.lease_id ?? null) !== leaseId
+          || prev.session_version < current.session_version) return false;
         resetForegroundSegment(prev.active_duration_ms);
         appStore.activeSession = prev;
         fcIndex = Math.min(Math.max(0, prev.cursor_index), Math.max(0, prev.items.length - 1));
@@ -3046,7 +3101,6 @@
                     appStore.activeSession.session_version,
                   );
                   if (operationSeq !== practiceStartSeq || operationGeneration !== getDatabaseGenerationId() || appStore.activeSession?.id !== sessionId) return;
-                  fcFlipped = false;
                   resetForegroundSegment(next.active_duration_ms);
                   appStore.activeSession = next;
                   if (isSessionTerminal(next.status)) {
@@ -3054,6 +3108,7 @@
                     return;
                   }
                   fcIndex = Math.min(Math.max(0, next.cursor_index), Math.max(0, next.items.length - 1));
+                  fcFlipped = next.items[fcIndex]?.phase === 'back';
                   return;
                 } catch (err) {
         if (operationSeq !== practiceStartSeq || operationGeneration !== getDatabaseGenerationId()) return;
@@ -3534,8 +3589,8 @@
             stagedImportFiles = isTauriRuntime() ? [] : undefined;
             importOpen = true;
           }}
-          onContinueStudy={(topicId, kind) => {
-            beginNavigationIntent();
+          onContinueStudy={async (topicId, kind) => {
+            const intent = beginNavigationIntent();
             if (kind === 'OpenLibrary') {
               appStore.setTab('library');
               return;
@@ -3551,7 +3606,16 @@
               importOpen = true;
               return;
             }
-            const target = appStore.topics.find((t) => t.id === topicId);
+            let target = appStore.topics.find((t) => t.id === topicId);
+            if (target?.catalogueOnly) {
+              try {
+                target = await appStore.refreshTopicDetailForNavigation(topicId, () => isCurrentNavigation(intent)) ?? undefined;
+              } catch (error) {
+                if (isCurrentNavigation(intent)) notifyError(error, uiText('Không thể đọc dữ liệu lúc này. Vui lòng thử lại.'));
+                return;
+              }
+              if (!target || !isCurrentNavigation(intent)) return;
+            }
             const resume = appStore.dashboardSnapshot?.resume;
 
             if (kind === 'TotalReview') {
@@ -3657,7 +3721,7 @@
             description={appStore.hydrateError}
             onPrimary={() => void retryBootstrap()}
           />
-        {:else if lessonEditorSession && isCurrentLessonEditor(lessonEditorSession)}
+        {:else if lessonEditorSession && isCurrentLessonEditor(lessonEditorSession) && !appStore.selectedTopic?.catalogueOnly}
           {@const edTarget = lessonEditorSession}
           {@const published = resolveEditorSlideEntity(appStore.selectedTopic, edTarget.entityId)}
           <LessonEditorPage
@@ -3665,6 +3729,7 @@
             bind:toolbar={lessonEditorToolbar}
             entityId={edTarget.entityId}
             templateId={edTarget.templateId as SlideTemplateId}
+            revisionId={edTarget.revisionId ?? null}
             layout={appStore.layout}
             chapterLabel={edTarget.chapterLabel}
             initialTitle={String(editorDraftPayload?.title ?? edTarget.title)}
@@ -3731,6 +3796,17 @@
               return false;
             }}
           />
+        {:else if appStore.selectedTopic?.catalogueOnly}
+          {#if appStore.selectedTopicDetailFailed}
+            <StateView
+              variant="error"
+              secondaryLabel={uiText('← Quay lại')}
+              onPrimary={appStore.loadSelectedTopicDetail}
+              onSecondary={() => navigate(() => appStore.backToLibraryList())}
+            />
+          {:else}
+            <StateView variant="loading" />
+          {/if}
         {:else if appStore.selectedTopic}
           <TopicDetailPage
             topic={editorTopic ?? appStore.selectedTopic}
@@ -3930,6 +4006,7 @@
   {#if appStore.sourceViewerOpen}
     <div class="overlay-drawer">
       <SourceViewer
+        handlesGlobalFind
         refreshKey={sourceRefreshSeq}
         sourceVersionId={appStore.activeSourceVersionId}
         filename={appStore.activeSourceFilename}
@@ -3958,7 +4035,7 @@
     </div>
   {/if}
 
-  {#if appStore.reviewPanelOpen && appStore.selectedTopic}
+  {#if appStore.activeTab === 'library' && appStore.reviewPanelOpen && appStore.selectedTopic && !appStore.selectedTopic.catalogueOnly}
     <div
       class="overlay-backdrop"
       role="presentation"
@@ -4031,31 +4108,62 @@
               if (current()) notifyError(error, uiText('Không thể bỏ đề xuất.'));
             }
           } : undefined}
-          onApplySelected={async (selectedIds) => {
-            const topicId = appStore.selectedTopic?.id;
+          onApplySelected={async (selection) => {
+            const topic = appStore.selectedTopic;
+            const topicId = topic?.id;
+            const selectedIds = selection.filter(id => topic?.issues.some(
+              issue => issue.id === id && issue.kind === 'proposal',
+            ));
+            if (!selectedIds.length) return;
             appStore.reviewPanelOpen = false;
             if (isTauriRuntime() && topicId) {
+              const editor = lessonEditorSession;
+              const generation = getDatabaseGenerationId();
+              const canRebase = () => editor && isCurrentLessonEditor(editor) && !lessonEditorDirty &&
+                !lessonEditorWrites.has(lessonEditorWriteKey(editor)) &&
+                !dispatchedLessonEditorWrites.has(lessonEditorWriteKey(editor));
+              const rebaseCleanEditor = canRebase();
+              let appliedToEditor = false;
               let applied = 0;
               const failures: string[] = [];
               for (const id of selectedIds) {
                 try {
-                  await ipcCommands.resolveReviewIssue(id, 'apply');
-                  applied += 1;
+                  if (await ipcCommands.resolveReviewIssue(id, 'apply')) {
+                    applied += 1;
+                    if (editor && topic.issues.some(issue => issue.id === id && issue.targetEntityId === editor.entityId)) {
+                      appliedToEditor = true;
+                    }
+                  }
                 } catch (err) {
                   const code = err instanceof IpcCallError ? err.code : '';
                   const message = err instanceof Error ? err.message : String(err);
                   failures.push(code ? `${code}: ${message}` : message);
                 }
               }
-              await appStore.refreshTopicDetail(topicId);
-              if (failures.length === 0) {
-                toastStore.push({ title: uiText(`Đã áp dụng ${applied} đề xuất`), variant: 'success' });
-              } else {
+              const refreshed = await appStore.refreshTopicDetail(topicId);
+              if (generation !== getDatabaseGenerationId() || appStore.selectedTopicId !== topicId) return;
+              let rebased = false;
+              if (editor && appliedToEditor && rebaseCleanEditor && canRebase() && refreshed) {
+                const target = resolveEditorSlideEntity(refreshed, editor.entityId);
+                if (target.entityId === editor.entityId && target.revisionId && target.revisionId !== editor.revisionId) {
+                  lessonEditorSession = { ...editor, ...target };
+                  rebased = true;
+                }
+              }
+              if (failures.length > 0) {
                 toastStore.push({
                   title: uiText(`Đã áp dụng ${applied}/${selectedIds.length} đề xuất`),
                   description: failures[0],
                   variant: 'warning',
                 });
+              } else if (appliedToEditor && !rebased && !refreshed) {
+                // The editor keeps its previous revision, so the revision check blocks a stale save.
+                toastStore.push({
+                  title: uiText('Đã áp dụng đề xuất nhưng chưa tải lại được nội dung bài học. Hãy thử lại.'),
+                  variant: 'warning',
+                });
+              } else {
+                toastStore.push({ title: uiText(`Đã áp dụng ${applied} đề xuất`), variant: 'success' });
               }
             } else {
               toastStore.push({ title: uiText('Đã áp dụng đề xuất đã chọn (UI preview)'), variant: 'success' });
@@ -4083,6 +4191,7 @@
           onAddFolder={() => { libraryPopup = 'POP-06-folder'; }}
           onRenameFolder={(folder) => {
             popupTargetFolderId = folder.id;
+            popupFolderMetadataRev = folder.metadataRev;
             libraryPopup = 'POP-08-folder';
           }}
           onDeleteFolder={(folder) => {
@@ -4215,9 +4324,17 @@
     open={topicPickerOpen}
     topics={appStore.topics}
     selectedTopicId={appStore.learningTopicId}
-    onSelect={(id) => {
-      beginNavigationIntent();
+    onSelect={async (id) => {
+      const intent = beginNavigationIntent();
       const fromDashboard = topicPickerFromDashboard;
+      if (appStore.topics.some(topic => topic.id === id && topic.catalogueOnly)) {
+        try {
+          if (!await appStore.refreshTopicDetailForNavigation(id, () => isCurrentNavigation(intent))) return;
+        } catch (error) {
+          if (isCurrentNavigation(intent)) notifyError(error, uiText('Không thể đọc dữ liệu lúc này. Vui lòng thử lại.'));
+          return;
+        }
+      }
       topicPickerFromDashboard = false;
       appStore.learningTopicId = id;
       appStore.learningChapterIndex = 0;
@@ -4502,6 +4619,7 @@
     <ModalDialog
       title={getMessages(settingsStore.values['appearance.locale']).settings.title}
       width={860}
+      popId="POP-40"
       onClose={() => { appStore.fallbackSettingsOpen = false; }}
     >
       <SettingsRoot initialGroup={appStore.fallbackSettingsGroup} embedded={true} />
