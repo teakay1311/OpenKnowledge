@@ -28,6 +28,8 @@
     mapSessionQaItem,
     mapSlidePayload,
     mapTopicProjectionToTopicItem,
+    type EditorSourceSelection,
+    type ImpactProjection,
     type TopicProjection,
     type EntityNodeProjection,
     type SessionSnapshot,
@@ -106,6 +108,10 @@
   let learningPopupOperation = 0;
   type PendingFinish = {requestId:string;generation:string;sessionId:string;sessionVersion:number;leaseId:string|null;action:string;segmentMs:number;practiceSeq:number};
   let pendingFinish = $state<PendingFinish | null>(null);
+  let deleteImpact = $state<ImpactProjection | null>(null);
+  let deleteImpactLoading = $state(false);
+  let deleteImpactError = $state(false);
+  let deleteImpactEpoch = 0;
   type PendingReport = {requestId:string;generation:string;sessionId:string|null;practiceSeq:number;mode:string;
     args:Parameters<typeof ipcCommands.reportContentIssue>[0];resume:Parameters<typeof ipcCommands.startOrResumeSession>[0]|null;
     segmentMs:number;durationBaseMs:number;needsRefresh:boolean;sourceRevisionId:string|null;sourcePhase:string|null;refreshRequestId:string|null};
@@ -149,10 +155,15 @@
   let editorDraft = $state.raw<{
     editor: LessonEditorSession;
     payload: Record<string, unknown>;
+    sourceRefs: EditorSourceSelection[];
     key: string;
   } | null>(null);
   const editorDraftPayload = $derived(editorDraft?.editor === lessonEditorSession ? editorDraft.payload : null);
   const editorDraftKey = $derived(editorDraft?.editor === lessonEditorSession ? editorDraft.key : '');
+  let pendingEditorRefs = $state.raw<{ editor: LessonEditorSession; refs: EditorSourceSelection[] } | null>(null);
+  const unsavedEditorRefs = $derived(pendingEditorRefs?.editor === lessonEditorSession ? pendingEditorRefs.refs : []);
+  const savedEditorRefs = $derived(editorDraft?.editor === lessonEditorSession ? editorDraft.sourceRefs : []);
+  const lessonSourceRefs = $derived([...savedEditorRefs, ...unsavedEditorRefs]);
   let editorSnapshot = $state<{ generation: number; projection: TopicProjection } | null>(null);
   let popupEditorProjection = $state<TopicProjection | null>(null);
   let editorRefreshSeq = $state(0);
@@ -492,6 +503,8 @@
   }
 
   function clearLibraryPopupTargets() {
+    deleteImpactEpoch += 1;
+    deleteImpact = null; deleteImpactLoading = false; deleteImpactError = false;
     popupEditorProjection = null;
     popupTargetEntityId = null;
     popupTargetFolderId = null;
@@ -499,6 +512,35 @@
     popupTargetTopic = null;
     bulkTargetTopicIds = [];
     pendingLessonDraft = null;
+  }
+
+  function openDeleteTopicsPopup(topicIds: string[], topic: TopicItem | null) {
+    const ids = [...new Set(topicIds)];
+    if (ids.length === 0) return;
+    deleteImpactEpoch += 1;
+    bulkTargetTopicIds = ids;
+    popupTargetTopic = topic;
+    libraryPopup = 'POP-11';
+    deleteImpact = null;
+    deleteImpactError = false;
+    deleteImpactLoading = false;
+    if (isTauriRuntime()) void loadDeleteImpact(ids, deleteImpactEpoch);
+  }
+
+  async function loadDeleteImpact(topicIds: string[], epoch: number) {
+    deleteImpactLoading = true;
+    deleteImpactError = false;
+    try {
+      const impact = await ipcCommands.getDeleteTopicsImpact(topicIds);
+      if (epoch !== deleteImpactEpoch || libraryPopup !== 'POP-11') return;
+      deleteImpact = impact;
+    } catch (error) {
+      if (epoch !== deleteImpactEpoch || libraryPopup !== 'POP-11') return;
+      deleteImpactError = true;
+      notifyError(error, uiText('Không thể kiểm tra dữ liệu sẽ xóa.'));
+    } finally {
+      if (epoch === deleteImpactEpoch) deleteImpactLoading = false;
+    }
   }
 
   function openSessionResult(variant: 'flash' | 'qa' | 'game', partial = false) {
@@ -831,9 +873,18 @@
   const activeChapter = $derived(activeTopic?.chapters[appStore.learningChapterIndex]);
   const popupChapter = $derived(
     learningPopup === 'POP-23'
-      ? activeTopic?.chapters.find(ch => ch.id === pendingLockedChapter) ?? activeChapter
+      ? (pendingLockedChapter ? activeTopic?.chapters.find(ch => ch.id === pendingLockedChapter) ?? null : null)
       : activeChapter,
   );
+  const popupPracticeMode = $derived(newQaFromResult ? 'qa'
+    : appStore.activeSession?.mode === 'flashcard' || appStore.learningMode === 'flashcard'
+      || (appStore.learningMode === 'result-session' && resultVariant === 'flash') ? 'flashcard'
+    : appStore.activeSession?.mode === 'game' || appStore.learningMode.startsWith('game-')
+      || (appStore.learningMode === 'result-session' && resultVariant === 'game') ? 'game' : 'qa');
+  const practiceCaption = $derived(learningPopup === 'POP-26' && appStore.learningMode === 'slide'
+    ? msg.library.tabs.slides : learningPopup === 'POP-26' && appStore.learningMode === 'summary'
+      ? uiText('Tổng kết chương') : popupPracticeMode === 'flashcard' ? msg.library.tabs.flashcards
+      : popupPracticeMode === 'game' ? msg.library.tabs.games : msg.library.tabs.qa);
   const startScopeOptions = $derived.by(() => {
     if (!isTauriRuntime()) return undefined;
     const session = appStore.activeSession;
@@ -941,14 +992,19 @@
     const wrong = s.mode === 'flashcard' ? (flashCounts?.again_hard ?? fallbackAgainHard) : (rs?.independent_wrong ?? 0);
     const detailItems = [...distinct.values()].map((item, index) => {
       const outcome = s.mode === 'game' ? item.first_outcome : item.latest_outcome;
+      const templateLabel = item.item_kind === 'G-T01' ? uiText('Ghép cặp')
+        : item.item_kind === 'G-T02' ? uiText('Sắp xếp quy trình') : null;
       const label = item.public_payload.question ?? item.public_payload.statement ?? item.public_payload.term ??
         item.public_payload.sentence ?? item.public_payload.text ?? item.public_payload.instruction;
+      const fallback = templateLabel ? `${templateLabel} · ${uiText(`Vòng ${item.ordinal + 1}`)}` : uiText(`Mục ${index + 1}`);
       return {
         id: item.entity_id,
-        text: typeof label === 'string' && label.trim() ? label : uiText(`Mục ${index + 1}`),
+        text: typeof label === 'string' && label.trim() ? label : fallback,
         correct: ['correct', 'self_correct', 'good', 'easy'].includes(outcome ?? '') ? true
           : ['wrong', 'self_wrong', 'again', 'hard'].includes(outcome ?? '') ? false : null,
-        status: outcome === 'assisted' || item.assisted ? uiText('Có trợ giúp') : item.phase === 'skipped' ? uiText('Bỏ qua') : undefined,
+        status: outcome === 'assisted' || item.assisted ? uiText('Có trợ giúp')
+          : outcome === 'self_partial' ? uiText('Đúng một phần')
+          : item.phase === 'skipped' ? uiText('Đã bỏ qua') : undefined,
       };
     });
     return {
@@ -979,13 +1035,19 @@
     reprocessPassword?.answer(null);
     reprocessPassword = null;
   }
-  async function reprocessWithPassword(topicId: string, sourceId: string | null, filename: string) {
+  async function reprocessWithPassword(
+    topicId: string,
+    sourceId: string | null,
+    filename: string,
+    includeSlides = true,
+    includePractice = true,
+  ) {
     const context = ++reprocessContext;
     let password: string | null = null;
     for (;;) {
       if (context !== reprocessContext) return null;
       try {
-        const result = await ipcCommands.reprocessDocument(topicId, sourceId, password);
+        const result = await ipcCommands.reprocessDocument(topicId, sourceId, password, includeSlides, includePractice);
         password = null;
         return context === reprocessContext ? result : null;
       } catch (error) {
@@ -1426,6 +1488,7 @@
         return;
       }
       if (err instanceof IpcCallError && (err.code === 'LEARNING_GATE_LOCKED' || err.code === 'GATE_LOCKED')) {
+        pendingLockedChapter = typeof err.raw.details?.chapter_id === 'string' ? err.raw.details.chapter_id : null;
         learningPopup = 'POP-23';
       } else if (
         err instanceof IpcCallError &&
@@ -1893,7 +1956,7 @@
     else if (action === 'move') libraryPopup = 'POP-09';
     else if (action === 'duplicate') libraryPopup = 'POP-10';
     else if (action === 'reprocess') libraryPopup = 'POP-18';
-    else if (action === 'delete') libraryPopup = 'POP-11';
+    else if (action === 'delete') openDeleteTopicsPopup([topic.id], topic);
     else if (action === 'export') void exportTopics([topic.id]);
   }
 
@@ -1919,6 +1982,10 @@
       } else {
         toastStore.push({ title: uiText('Chưa chọn chủ đề để xuất.'), variant: 'warning' });
       }
+      return;
+    }
+    if (popId === 'POP-11' && popupTargetTopic) {
+      openDeleteTopicsPopup([popupTargetTopic.id], popupTargetTopic);
       return;
     }
     const allowed: LibraryPopupSpec[] = [
@@ -1964,8 +2031,10 @@
     return { entityId: null as string | null, title: '', markdown: '', keywords: '', templateId: 'S-T03', chapterLabel: '' };
   }
 
-  async function originalEditorPayload(topicId: string, entityId: string, templateId: string, revisionId?: string) {
-    if (templateId !== 'S-T06' && templateId !== 'S-T08') return undefined;
+  async function originalEditorPayload(
+    topicId: string, entityId: string, templateId: string, revisionId?: string, preservePayload = false,
+  ) {
+    if (!preservePayload && templateId !== 'S-T06' && templateId !== 'S-T08') return undefined;
     const detail = await ipcCommands.getTopicDetail(topicId, { forEditor: true });
     const entity = detail.entities.find(entry => entry.id === entityId);
     if (!entity || (revisionId && entity.current_revision_id !== revisionId)) {
@@ -2195,6 +2264,7 @@
   $effect(() => {
     const editor = lessonEditorSession;
     editorDraft = null;
+    pendingEditorRefs = null;
     const revisionId = editor?.revisionId;
     if (!editor?.entityId || !revisionId || !isTauriRuntime()) return;
     let cancelled = false;
@@ -2202,10 +2272,10 @@
     const pendingWrite = dispatchedLessonEditorWrites.get(lessonEditorWriteKey(editor));
     void Promise.resolve(pendingWrite).catch(() => false).then(() => {
       if (cancelled || !isCurrentLessonEditor(editor)) return null;
-      return ipcCommands.loadContentDraft(entityId, revisionId);
-    }).then((payload) => {
-      if (cancelled || !isCurrentLessonEditor(editor) || !payload || editorDraft?.editor === editor) return;
-      editorDraft = { editor, payload, key: revisionId };
+      return ipcCommands.loadContentEditorDraft(entityId, revisionId);
+    }).then((stored) => {
+      if (cancelled || !isCurrentLessonEditor(editor) || !stored || editorDraft?.editor === editor) return;
+      editorDraft = { editor, payload: stored.payload, sourceRefs: stored.source_refs, key: revisionId };
     }).catch((error) => {
       if (!cancelled && isCurrentLessonEditor(editor) && editorDraft?.editor !== editor) {
         notifyError(error, uiText('Không thể tải bản nháp.'));
@@ -2228,12 +2298,22 @@
     // Keep the read and write together so requests for the same revision commit in click order.
     const operation = Promise.resolve(previous).catch(() => false).then(async () => {
       if (!isCurrentLessonEditor(editor)) return false;
-      const original = await originalEditorPayload(topicId, entityId, templateId, revisionId);
+      const refs = pendingEditorRefs?.editor === editor ? pendingEditorRefs.refs : [];
+      const hasSources = refs.length > 0 || savedEditorRefs.length > 0;
+      // A citation-only edit must not rebuild the template or change its recall target.
+      const originalUntouched = hasSources && title.trim() === editor.title.trim() &&
+        markdown === editor.markdown && keywords === editor.keywords;
+      const savedPayload = editorDraftPayload;
+      const draftUntouched = hasSources && savedPayload && editorDraftSlide &&
+        title.trim() === String(savedPayload.title ?? editor.title).trim() &&
+        markdown === slideMarkdownOf(editorDraftSlide) && keywords === slideKeywordsOf(savedPayload);
+      const original = await originalEditorPayload(topicId, entityId, templateId, revisionId, originalUntouched);
       if (!isCurrentLessonEditor(editor)) return false;
-      const payload = buildSlidePayload(templateId, title, markdown, keywords, original);
+      const payload = (draftUntouched ? savedPayload : originalUntouched ? original : undefined)
+        ?? buildSlidePayload(templateId, title, markdown, keywords, original);
       const write = publish
-        ? ipcCommands.publishContentRevision(entityId, title, payload, revisionId)
-        : ipcCommands.saveContentDraft(entityId, payload, revisionId);
+        ? ipcCommands.publishContentRevision(entityId, title, payload, revisionId, refs)
+        : ipcCommands.saveContentDraft(entityId, payload, revisionId, refs);
       dispatchedLessonEditorWrites.set(key, write);
       try {
         await write;
@@ -2241,7 +2321,12 @@
         if (dispatchedLessonEditorWrites.get(key) === write) dispatchedLessonEditorWrites.delete(key);
       }
       if (!isCurrentLessonEditor(editor)) return false;
-      if (!publish) editorDraft = { editor, payload, key: editorDraftKey };
+      if (!publish) {
+        editorDraft = { editor, payload, sourceRefs: [...savedEditorRefs, ...refs], key: editorDraftKey };
+        if (pendingEditorRefs?.editor === editor) {
+          pendingEditorRefs = { editor, refs: pendingEditorRefs.refs.filter((ref) => !refs.includes(ref)) };
+        }
+      }
       return true;
     });
     lessonEditorWrites.set(key, { editor, task: operation });
@@ -2270,7 +2355,7 @@
       clearLibraryPopupTargets();
     };
 
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() && spec !== 'POP-17') {
       closePopup();
       toastStore.push({ title: uiText('Đã lưu thay đổi (UI preview)'), variant: 'success' });
       return;
@@ -2355,8 +2440,21 @@
         await appStore.hydrateAll();
         toastStore.push({ title: uiText('Đã xóa thư mục'), variant: 'info' });
       } else if (spec === 'POP-11' && targetIds.length > 0) {
-        const impact = await ipcCommands.getDeleteTopicsImpact(targetIds);
-        await ipcCommands.deleteTopics(targetIds, impact.token);
+        if (deleteImpactLoading || !deleteImpact) {
+          toastStore.push({ title: uiText('Đang tải số liệu tác động. Vui lòng chờ.'), variant: 'warning' });
+          return;
+        }
+        try {
+          await ipcCommands.deleteTopics(targetIds, deleteImpact.token);
+        } catch (error) {
+          if (error instanceof IpcCallError && error.code === 'STALE_IMPACT' && epoch === libraryPopupEpoch) {
+            notifyError(error, uiText('Dữ liệu chủ đề vừa thay đổi; vui lòng xác nhận lại thao tác.'));
+            deleteImpact = null;
+            void loadDeleteImpact([...targetIds], deleteImpactEpoch);
+            return;
+          }
+          throw error;
+        }
         closePopup();
         await appStore.hydrateAll();
         toastStore.push({ title: uiText(`Đã xóa ${targetIds.length} chủ đề`), variant: 'info' });
@@ -2519,58 +2617,32 @@
         editorRefreshSeq += 1;
         await appStore.refreshTopicDetail(targetTopic.id);
       } else if (spec === 'POP-17') {
-        const sourceId = String(payload?.sourceId ?? '');
-        const source = targetTopic?.sources.find((item) => item.id === sourceId);
-        if (!source) {
-          toastStore.push({ title: uiText('Không tìm thấy tài liệu nguồn.'), variant: 'warning' });
-          return;
+        const editor = lessonEditorSession;
+        const selection = payload?.selection as EditorSourceSelection | undefined;
+        if (!editor || !isCurrentLessonEditor(editor) || targetTopic?.id !== editor.topicId || !selection) return;
+        if (isTauriRuntime()) await ipcCommands.validateEditorSourceSelection(editor.topicId, selection);
+        if (epoch !== libraryPopupEpoch || !isCurrentLessonEditor(editor)) return;
+        const sameSelection = (ref: EditorSourceSelection) =>
+          ref.source_version_id === selection.source_version_id &&
+          (ref.quote ?? null) === (selection.quote ?? null) &&
+          JSON.stringify(ref.locator) === JSON.stringify(selection.locator);
+        if (!lessonSourceRefs.some(sameSelection)) {
+          pendingEditorRefs = { editor, refs: [...unsavedEditorRefs, selection] };
         }
-        const parsedPage = Number.parseInt(String(payload?.sourceLocation ?? '1'), 10);
-        const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1;
         closePopup();
-        appStore.openSourceDocument(source.id, source.filename, page);
       } else if (spec === 'POP-18' && targetTopic) {
         const sourceId = String(payload?.sourceId ?? popupTargetEntityId ?? targetTopic.sources[0]?.id ?? '') || null;
         const wantSlides = payload?.reprocSlides !== false;
         const wantPractice = payload?.reprocPractice !== false;
-        const proposals = await reprocessWithPassword(targetTopic.id, sourceId, targetTopic.sources.find(source => source.id === sourceId)?.filename ?? 'PDF');
+        const proposals = await reprocessWithPassword(
+          targetTopic.id,
+          sourceId,
+          targetTopic.sources.find(source => source.id === sourceId)?.filename ?? 'PDF',
+          wantSlides,
+          wantPractice,
+        );
         if (proposals === null) return;
-        let keptCount = proposals.length;
-        if ((!wantSlides || !wantPractice) && proposals.length > 0) {
-          await appStore.refreshTopicDetail(targetTopic.id);
-          const refreshed = appStore.topics.find((t) => t.id === targetTopic.id);
-          if (refreshed) {
-            const slideEntityIds = new Set<string>();
-            for (const ch of refreshed.chapters) {
-              slideEntityIds.add(ch.id);
-              for (const l of ch.lessons) {
-                slideEntityIds.add(l.id);
-                for (const s of l.slides) slideEntityIds.add(s.id);
-              }
-            }
-            const practiceEntityIds = new Set<string>([
-              ...refreshed.flashcards.map((f) => f.id),
-              ...refreshed.questions.map((q) => q.id),
-              ...(refreshed.games ?? []).map((g) => g.entityId ?? '').filter(Boolean),
-            ]);
-            const proposalSet = new Set(proposals);
-            for (const issue of refreshed.issues) {
-              if (!proposalSet.has(issue.id)) continue;
-              const targetId = issue.targetEntityId ?? '';
-              const isSlide = slideEntityIds.has(targetId);
-              const isPractice = practiceEntityIds.has(targetId);
-              const outOfScope = (!wantSlides && isSlide) || (!wantPractice && isPractice);
-              if (outOfScope) {
-                try {
-                  await ipcCommands.resolveReviewIssue(issue.id, 'dismiss');
-                  keptCount = Math.max(0, keptCount - 1);
-                } catch {
-                  // non-fatal
-                }
-              }
-            }
-          }
-        }
+        const keptCount = proposals.length;
         closePopup();
         await appStore.refreshTopicDetail(targetTopic.id);
         toastStore.push({
@@ -2841,7 +2913,7 @@
     {@const sessionProgressPercent = (() => {
       if (isTauriRuntime() && appStore.activeSession && ['flashcard', 'qa', 'game-match', 'game-order', 'game-find', 'game-complete'].includes(appStore.learningMode)) {
         const total = Math.max(1, appStore.activeSession.items.length);
-        const done = appStore.activeSession.items.filter((i) => !['front', 'ready', 'self_compare'].includes(i.phase)).length;
+        const done = appStore.activeSession.items.filter((i) => !['front', 'ready', 'self_compare', 'waiting'].includes(i.phase)).length;
         return Math.round((done / total) * 100);
       }
       if (appStore.learningMode === 'slide' && activeSlides.length > 0) {
@@ -3483,7 +3555,10 @@
             const scopeKind = session?.scope_kind === 'retry' ? (session.chapter_id ? 'chapter' : 'topic') : session?.scope_kind;
             const target = { topicId: session?.topic_id, chapterId: session?.chapter_id };
             if (resultVariant === 'flash') {
-              void startRealPracticeSession('flashcard', undefined, { ...target, scopeKind, submode: session?.submode });
+              const submode = scopeKind === 'chapter' && session?.submode === 'scheduled'
+                ? 'chapter_auto'
+                : session?.submode;
+              void startRealPracticeSession('flashcard', undefined, { ...target, scopeKind, submode });
             } else if (resultVariant === 'game') {
               void startRealPracticeSession('game', activeGameId, { ...target, scopeKind });
             } else if (!isTauriRuntime() || (session && (realSessionSummary?.wrong ?? 0) > 0)) {
@@ -3670,7 +3745,7 @@
                 if (mode === 'qa') {
                   void startRealPracticeSession('qa', undefined, { scopeKind: 'topic' });
                 } else if (mode === 'game') {
-                  appStore.startLearningMode('game-select', target.id);
+                  void startRealPracticeSession('game', undefined, { scopeKind: 'topic' });
                 } else {
                   void startRealPracticeSession('flashcard', undefined, { scopeKind: 'topic', submode: 'scheduled' });
                 }
@@ -3738,6 +3813,9 @@
             publishedTitle={published.entityId ? published.title : edTarget.title}
             initialKeywords={editorDraftPayload ? slideKeywordsOf(editorDraftPayload) : edTarget.keywords}
             draftKey={editorDraftKey}
+            sourceRefs={lessonSourceRefs}
+            sourceDocuments={appStore.selectedTopic?.sources}
+            sourceRefsDirty={unsavedEditorRefs.length > 0}
             sourceVersionId={appStore.selectedTopic?.sources[0]?.id ?? null}
             sourceFilename={appStore.selectedTopic?.sources[0]?.filename ?? ''}
             onDirtyChange={(dirty) => { lessonEditorDirty = dirty; }}
@@ -3940,11 +4018,9 @@
             onOpenFolderManager={() => { appStore.folderManagerOpen = true; }}
             onTopicMenuAction={mapTopicMenuAction}
             onBulkAction={(action, selectedIds) => {
-              bulkTargetTopicIds = [...selectedIds];
               const first = appStore.topics.find((t) => selectedIds.includes(t.id)) ?? null;
-              popupTargetTopic = first;
               if (action === 'move') libraryPopup = 'POP-09';
-              else if (action === 'delete') libraryPopup = 'POP-11';
+              else if (action === 'delete') openDeleteTopicsPopup(selectedIds, first);
               else {
                 bulkTargetTopicIds = [];
                 void exportTopics(selectedIds);
@@ -4059,6 +4135,20 @@
                 toastStore.push({ title: uiText('Nguồn không khả dụng'), variant: 'error' });
                 return;
               }
+              if (isTauriRuntime() && context.format === 'docx' && context.locator) {
+                const intent = beginNavigationIntent();
+                try {
+                  await ipcCommands.validateEditorSourceSelection(topic.id, {
+                    source_version_id: source.id, locator: context.locator,
+                  });
+                } catch {
+                  if (isCurrentNavigation(intent) && appStore.selectedTopicId === topic.id && appStore.reviewPanelOpen) {
+                    toastStore.push({ title: uiText('Nguồn không khả dụng'), variant: 'error' });
+                  }
+                  return;
+                }
+                if (!isCurrentNavigation(intent) || appStore.selectedTopicId !== topic.id || !appStore.reviewPanelOpen) return;
+              }
               reviewSourceOrigin = { topicId: topic.id, sourceId: source.id };
               appStore.openSourceDocument(source.id, source.filename, context.page);
               appStore.reviewPanelOpen = false;
@@ -4106,6 +4196,22 @@
               if (current()) toastStore.push({ title: uiText('Đã bỏ đề xuất'), variant: 'success' });
             } catch (error) {
               if (current()) notifyError(error, uiText('Không thể bỏ đề xuất.'));
+            }
+          } : undefined}
+          onResolveIssue={isTauriRuntime() ? async (issue, action) => {
+            const topicId = appStore.selectedTopicId;
+            const generation = getDatabaseGenerationId();
+            const current = () => generation === getDatabaseGenerationId() && topicId === appStore.selectedTopicId;
+            if (!topicId || issue.kind === 'proposal') return;
+            try {
+              await ipcCommands.resolveReviewIssue(issue.id, action);
+              if (!current()) return;
+              await appStore.refreshTopicDetailForNavigation(topicId, current);
+              if (current()) {
+                toastStore.push({ title: uiText(action === 'resolve' ? 'Đã đánh dấu đã xử lý' : 'Đã bỏ qua mục cần kiểm tra'), variant: 'success' });
+              }
+            } catch (error) {
+              if (current()) notifyError(error, uiText('Không thể cập nhật mục cần kiểm tra.'));
             }
           } : undefined}
           onApplySelected={async (selection) => {
@@ -4363,6 +4469,9 @@
       targetFolder={appStore.folders.find((f) => f.id === popupTargetFolderId) ?? null}
       targetSourceId={popupTargetEntityId}
       bulkCount={bulkTargetTopicIds.length}
+      deleteImpactCounts={deleteImpact?.counts ?? null}
+      deleteImpactLoading={deleteImpactLoading}
+      deleteImpactError={deleteImpactError}
       submitting={libraryPopupSubmitting}
       initialValues={popupDraftValues ?? popupInitialValues}
       onClose={() => {
@@ -4436,20 +4545,22 @@
     pendingAction={pendingFinish?.action ?? (pendingReport ? 'retry-report' : null)}
     reportLocked={Boolean(pendingReport)}
     chapterLabel={popupChapter?.title ?? activeTopic?.title ?? uiText('Chủ đề')}
+    lockedTopicLevel={learningPopup === 'POP-23' && !pendingLockedChapter}
     scopeOptions={startScopeOptions}
     topicTitle={activeTopic?.title ?? 'AI & Prompt'}
     lessonChecklist={popupChapter
       ? [
           ...popupChapter.lessons.map((l) => ({ title: l.title, done: l.completed })),
-          { title: 'Tổng kết chương', done: popupChapter.summaryCompleted },
+          ...(popupChapter.summaryEntityId || (!isTauriRuntime() && popupChapter.lessons.length)
+            ? [{ title: uiText('Tổng kết chương'), done: popupChapter.summaryCompleted }] : []),
         ]
-      : isTauriRuntime() ? [] : undefined}
+      : isTauriRuntime() && learningPopup === 'POP-23' ? [] : undefined}
     processedCount={appStore.activeSession
-      ? appStore.activeSession.items.filter((i) => i.phase !== 'front' && i.phase !== 'ready').length
+      ? appStore.activeSession.items.filter((i) => !['front', 'ready', 'self_compare', 'waiting'].includes(i.phase)).length
       : 0}
     totalCount={appStore.activeSession?.items.length ?? 0}
-    contextLabel={`${activeChapter?.title ?? 'Chương 1'} · ${appStore.learningMode.toUpperCase()}`}
-    sessionMode={appStore.learningMode === 'flashcard' ? 'flashcard' : appStore.learningMode.startsWith('game-') ? 'game' : 'qa'}
+    contextLabel={`${sessionChapterLabel} · ${practiceCaption}`}
+    sessionMode={popupPracticeMode}
     onReport={(payload) => {
       lastReportPayload = payload;
     }}
@@ -4460,9 +4571,7 @@
         : opts.scope;
       if (startScopeOptions && !startScopeOptions.some(scope => scope.value === sc)) return;
       const maxCount = opts.count === '5' ? 5 : opts.count === '20' ? 20 : 10;
-      const mode = newQaFromResult ? 'qa'
-        : appStore.learningMode === 'flashcard' ? 'flashcard'
-        : appStore.learningMode.startsWith('game-') ? 'game' : 'qa';
+      const mode = popupPracticeMode;
       const templateFilter = mode === 'qa'
         ? ({ mcq: 'Q-T01', tf: 'Q-T02', free: 'Q-T03', cloze: 'Q-T04' }[opts.type] as string | undefined)
         : mode === 'game' ? activeGameId : undefined;
@@ -4489,6 +4598,7 @@
         retrySourceSessionId: sc === 'retry' ? session?.id : undefined,
         maxCount,
         forceNew: true,
+        submode: mode === 'flashcard' ? session?.submode : undefined,
       });
     }}
     onClose={() => {
@@ -4605,12 +4715,29 @@
         }
         appStore.exitLearningSession();
       } else if (action === 'continue') {
-        const target = pendingLockedChapter; pendingLockedChapter = null;
-        const pause = leaveActivePracticeSession(false); const seq = practiceStartSeq;
-        await pause; if (seq !== practiceStartSeq) return;
-        const index = activeTopic?.chapters.findIndex(ch => ch.id === target) ?? -1;
-        if (index >= 0) { appStore.learningChapterIndex = index; appStore.learningLessonIndex = 0; slideIndex = 0; }
-        appStore.startLearningMode('slide');
+        const lockedChapterId = pendingLockedChapter;
+        pendingLockedChapter = null;
+        const topicId = activeTopic?.id;
+        const findStudyTarget = () => {
+          if (!activeTopic || activeTopic.id !== topicId) return null;
+          const chapters = activeTopic.chapters.flatMap((chapter, index) => {
+            const lessonIndex = chapter.lessons.findIndex(lesson => !lesson.completed && lesson.slides.length > 0);
+            const canOpenSummary = chapter.summaryEntityId && !chapter.summaryCompleted
+              && chapter.lessons.every(lesson => lesson.completed);
+            return lessonIndex >= 0 || canOpenSummary ? [{ chapterId: chapter.id, index, lessonIndex }] : [];
+          });
+          return chapters.find(chapter => chapter.chapterId === lockedChapterId) ?? chapters[0] ?? null;
+        };
+        const unavailable = () => toastStore.push({ title: uiText('Không còn nội dung phù hợp'), variant: 'warning' });
+        if (!findStudyTarget()) { unavailable(); return; }
+        const intent = beginNavigationIntent();
+        if (!pauseMayContinue(await pauseActiveSessionIfOpen()) || !isCurrentNavigation(intent)) return;
+        const target = findStudyTarget();
+        if (!target) { unavailable(); return; }
+        appStore.learningChapterIndex = target.index;
+        appStore.learningLessonIndex = Math.max(target.lessonIndex, 0);
+        slideIndex = 0;
+        appStore.startLearningMode(target.lessonIndex >= 0 ? 'slide' : 'summary');
       }
     }}
   />

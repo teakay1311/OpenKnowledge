@@ -160,7 +160,9 @@ pub fn synthesize_rule_first(doc: &ExtractedDocument) -> SynthesizedTopic {
                         detail: "Nội dung scan/nguồn có độ tin cậy thấp hoặc không đọc được. Giữ nguyên trang nguồn để kiểm tra.".into(),
                         source_locator: match &block.locator {
                             SourceLocator::PdfPage { .. } => Some(block.locator.clone()),
-                            SourceLocator::TextBlock { .. } if reason == "markdown_table_limit" => {
+                            SourceLocator::TextBlock { .. }
+                                if matches!(reason.as_str(), "markdown_table_limit" | "docx_table_grid_inconsistent") =>
+                            {
                                 Some(block.locator.clone())
                             }
                             _ => None,

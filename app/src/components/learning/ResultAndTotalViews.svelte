@@ -484,7 +484,7 @@
               <span>{item.text}</span>
             </div>
             <span class="t-caption" class:res-detail__mark--ok={item.correct} class:res-detail__mark--err={item.correct === false}>
-              {item.correct === null ? ('status' in item ? item.status : null) ?? t('Chưa xử lý') : item.correct ? correctLabel : wrongLabel}
+              {item.correct === null ? t(('status' in item ? item.status : null) ?? t('Chưa xử lý')) : item.correct ? correctLabel : wrongLabel}
             </span>
           </div>
         {/each}

@@ -27,6 +27,7 @@
     reportLocked?: boolean;
     inlinePreview?: boolean;
     chapterLabel?: string;
+    lockedTopicLevel?: boolean;
     topicTitle?: string;
     scopeOptions?: { value: string; label: string }[];
     lessonChecklist?: { title: string; done: boolean }[];
@@ -47,6 +48,7 @@
     reportLocked = false,
     inlinePreview = false,
     chapterLabel = t('Chương 1'),
+    lockedTopicLevel = false,
     topicTitle = 'AI & Prompt',
     lessonChecklist,
     scopeOptions,
@@ -112,26 +114,25 @@
     {#if spec === 'POP-23'}
       <div class="lp-stack" data-testid="popup-pop-23">
         <p class="t-body-sm t-text-muted lp-p">
-          {#if lessonChecklist?.length === 0}
-            {t('Không còn nội dung phù hợp')}
+          {#if !lessonChecklist?.length}
+            {#if lockedTopicLevel}
+              {t('Nhiều chương trong chủ đề này chưa được mở khóa. Hãy hoàn thành bài học và tổng kết chương tương ứng trước khi luyện tập.')}
+            {:else}
+              {t('Không còn nội dung phù hợp')}
+            {/if}
           {:else}
             {t("Bạn cần hoàn thành nội dung")} {chapterLabel.toLowerCase()} {t("trước khi kiểm tra kiến thức.")}
           {/if}
         </p>
-        <div class="lp-checklist">
-          {#if lessonChecklist}
+        {#if lessonChecklist?.length}
+          <div class="lp-checklist">
             {#each lessonChecklist as row}
               <div class="lp-check" class:lp-check--done={row.done}>
                 {row.done ? '✓' : '○'} {row.title}
               </div>
             {/each}
-          {:else}
-            <div class="lp-check lp-check--done">✓ Bài 1. Prompt là gì?</div>
-            <div class="lp-check lp-check--done">✓ Bài 2. Các thành phần</div>
-            <div class="lp-check">○ Bài 3. Nguyên tắc cơ bản</div>
-            <div class="lp-check">○ Tổng kết chương</div>
-          {/if}
-        </div>
+          </div>
+        {/if}
       </div>
     {:else if spec === 'POP-24'}
       <div class="lp-stack" data-testid="popup-pop-24">

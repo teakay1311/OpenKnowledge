@@ -105,7 +105,7 @@ pub fn extract_docx(path: &Path, display_name: &str) -> Result<ExtractedDocument
     let mut table_depth: usize = 0;
     let mut grid_width = 0usize;
     let mut cell_span = 1usize;
-    let mut grid_warning = false;
+    let mut grid_unrepresentable = false;
     let mut padding_remaining = MAX_PADDED_TABLE_CELLS;
     let mut warnings = Vec::new();
     let mut current_table_rows: Vec<Vec<String>> = Vec::new();
@@ -128,14 +128,14 @@ pub fn extract_docx(path: &Path, display_name: &str) -> Result<ExtractedDocument
                 let name = e.name();
                 let local = local_name(name.as_ref());
                 if table_depth == 1 {
-                    read_table_width(e, local, in_cell, &mut grid_width, &mut cell_span, &mut current_row_cells, &mut padding_remaining, &mut grid_warning);
+                    read_table_width(e, local, in_cell, &mut grid_width, &mut cell_span, &mut current_row_cells, &mut padding_remaining, &mut grid_unrepresentable);
                 }
                 match local {
                     b"tbl" => {
                         if table_depth == 0 {
                             current_table_rows.clear();
                             grid_width = 0;
-                            grid_warning = false;
+                            grid_unrepresentable = false;
                         }
                         table_depth += 1;
                     }
@@ -193,7 +193,7 @@ pub fn extract_docx(path: &Path, display_name: &str) -> Result<ExtractedDocument
                 let name = e.name();
                 let local = local_name(name.as_ref());
                 if table_depth == 1 {
-                    read_table_width(e, local, in_cell, &mut grid_width, &mut cell_span, &mut current_row_cells, &mut padding_remaining, &mut grid_warning);
+                    read_table_width(e, local, in_cell, &mut grid_width, &mut cell_span, &mut current_row_cells, &mut padding_remaining, &mut grid_unrepresentable);
                     if local == b"tc" {
                         current_row_cells.push(String::new());
                     }
@@ -240,7 +240,7 @@ pub fn extract_docx(path: &Path, display_name: &str) -> Result<ExtractedDocument
                     b"tc" if in_cell && table_depth == 1 => {
                         current_row_cells.push(cell_buf.trim().nfc().collect());
                         if cell_span > 1 {
-                            grid_warning |= !pad_row(&mut current_row_cells, cell_span - 1, &mut padding_remaining);
+                            grid_unrepresentable |= !pad_row(&mut current_row_cells, cell_span - 1, &mut padding_remaining);
                         }
                         in_cell = false;
                     }
@@ -253,20 +253,23 @@ pub fn extract_docx(path: &Path, display_name: &str) -> Result<ExtractedDocument
                         table_depth -= 1;
                         if table_depth == 0 && !current_table_rows.is_empty() {
                             let used_width = current_table_rows.iter().map(Vec::len).max().unwrap_or(0);
-                            if grid_width > 0 && used_width > grid_width {
-                                grid_warning = true;
-                            }
                             let width = grid_width.max(used_width);
                             let needed = current_table_rows.iter().map(|row| width - row.len()).sum::<usize>();
+                            let row_is_short = current_table_rows.iter().any(|row| row.len() < width);
+                            let grid_padded = row_is_short;
                             if width <= MAX_LOGICAL_COLUMNS && needed <= padding_remaining {
                                 for row in &mut current_table_rows {
                                     let _ = pad_row(row, width - row.len(), &mut padding_remaining);
                                 }
                             } else {
-                                grid_warning = true;
+                                grid_unrepresentable = true;
                             }
-                            if grid_warning {
-                                warnings.push(format!("Bảng {} có lưới cột không nhất quán hoặc vượt giới hạn, đã giữ nội dung đọc được.", order + 1));
+                            if grid_padded || grid_unrepresentable {
+                                warnings.push(if grid_unrepresentable {
+                                    format!("Bảng {} có lưới cột vượt giới hạn an toàn, đã giữ nội dung đọc được.", order + 1)
+                                } else {
+                                    format!("Bảng {} có lưới cột lệch, đã căn lại mà không mất ô nội dung.", order + 1)
+                                });
                             }
                             let mut rows = std::mem::take(&mut current_table_rows).into_iter();
                             let cols = rows.next().unwrap_or_default();
@@ -296,7 +299,7 @@ pub fn extract_docx(path: &Path, display_name: &str) -> Result<ExtractedDocument
                                 },
                                 confidence: 1.0,
                                 ocr_derived: false,
-                                unresolved_reason: grid_warning.then(|| "docx_table_grid_inconsistent".into()),
+                                unresolved_reason: grid_unrepresentable.then(|| "docx_table_grid_inconsistent".into()),
                             });
                             order += 1;
                         }
@@ -465,5 +468,62 @@ mod tests {
         assert_eq!(table.table_columns, ["Reference data", ""]);
         assert_eq!(table.table_rows[0], ["Viet Nam", "Ha Noi"]);
         assert!(table.unresolved_reason.is_none());
+        assert!(result.warnings.is_empty(), "a spanning cell that fits the grid needs no review warning");
+    }
+
+    #[test]
+    fn docx_uneven_rows_are_padded_without_becoming_unresolved() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("uneven.docx");
+        let mut doc = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        doc.start_file("[Content_Types].xml", SimpleFileOptions::default()).unwrap();
+        doc.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#).unwrap();
+        doc.start_file("_rels/.rels", SimpleFileOptions::default()).unwrap();
+        doc.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+        doc.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+        doc.write_all(br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>
+<w:tr><w:tc><w:p><w:r><w:t>Name</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Capital</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>Viet Nam</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl></w:body></w:document>"#).unwrap();
+        doc.finish().unwrap();
+        let result = extract_docx(&path, "uneven.docx").unwrap();
+        let table = &result.blocks[0];
+        assert_eq!(table.table_columns, ["Name", "Capital"]);
+        assert_eq!(table.table_rows[0], ["Viet Nam", ""]);
+        assert!(table.unresolved_reason.is_none());
+        assert!(!result.warnings.is_empty());
+    }
+
+    #[test]
+    fn docx_grid_beyond_safe_limits_is_unresolved() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("oversized.docx");
+        let mut doc = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        doc.start_file("[Content_Types].xml", SimpleFileOptions::default()).unwrap();
+        doc.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#).unwrap();
+        doc.start_file("_rels/.rels", SimpleFileOptions::default()).unwrap();
+        doc.write_all(br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#).unwrap();
+        doc.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+        let header = format!("<w:tr><w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc></w:tr>", "x".repeat(4096));
+        let grid = "<w:gridCol w:w=\"2000\"/>"
+            .repeat(super::MAX_LOGICAL_COLUMNS + 1);
+        let xml = format!(
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>\n<w:tbl><w:tblGrid>{grid}</w:tblGrid>\n{header}\n<w:tr><w:tc><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:tc></w:tr>\n</w:tbl></w:body></w:document>"
+        );
+        doc.write_all(xml.as_bytes()).unwrap();
+        doc.finish().unwrap();
+        let result = extract_docx(&path, "oversized.docx").unwrap();
+        let table = &result.blocks[0];
+        assert_eq!(table.unresolved_reason.as_deref(), Some("docx_table_grid_inconsistent"));
+        assert!(!result.warnings.is_empty());
     }
 }

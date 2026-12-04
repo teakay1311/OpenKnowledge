@@ -107,6 +107,8 @@ async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-l
             list_folders: [],
             record_topic_access: true,
             load_content_draft: null,
+            load_content_editor_draft: null,
+            validate_editor_source_selection: null,
             save_content_draft: 'fixture-draft',
             publish_content_revision: true,
             complete_lesson: true,
@@ -239,12 +241,12 @@ test('B11 opens, saves and publishes the reported summary without reinstating a 
     let delayed = true;
     w.__TAURI_INTERNALS__.invoke = async (name: string, args: Record<string, unknown>) => {
       const response = await invoke(name, args);
-      if (name === 'load_content_draft' && delayed) {
+      if (name === 'load_content_editor_draft' && delayed) {
         delayed = false;
         return new Promise(resolve => {
           w.releaseSummaryDraft = () => resolve({
             ...response,
-            data: { template_id: 'S-T08', title: 'Nháp cũ', key_points: [{ id: 'old', text: 'Nháp đến muộn' }] },
+            data: { payload: { template_id: 'S-T08', title: 'Nháp cũ', key_points: [{ id: 'old', text: 'Nháp đến muộn' }] }, source_refs: [] },
           });
         });
       }
@@ -265,7 +267,7 @@ test('B11 opens, saves and publishes the reported summary without reinstating a 
   await page.getByRole('complementary', { name: 'Phần cần kiểm tra' }).getByRole('button', { name: 'Mở', exact: true }).click();
   const body = page.getByRole('textbox', { name: 'Nội dung / Markdown' });
   await expect(body).toHaveValue(/Điểm đã xuất bản/);
-  await expect.poll(() => callsFor(page, 'load_content_draft')).toMatchObject([
+  await expect.poll(() => callsFor(page, 'load_content_editor_draft')).toMatchObject([
     { entityId: 'summary-a', expectedRevisionId: 'summary-a-revision' },
   ]);
   await body.fill('- Điểm đã xuất bản\n- Ý vừa soạn');
@@ -364,7 +366,7 @@ async function openDraftRegressionSummary(page: Page, failWrite = 0) {
         }
       }
       const response = await invoke(name, args);
-      return name === 'load_content_draft' ? { ...response, data: state.stored } : response;
+      return name === 'load_content_editor_draft' ? { ...response, data: state.stored ? { payload: state.stored, source_refs: [] } : null } : response;
     };
     const path = '/src/lib/stores/app-state.svelte.ts';
     const { appStore } = await import(/* @vite-ignore */ path);
@@ -453,7 +455,7 @@ test('REG-DRAFT-ORDER reopening waits for an in-flight write and skips retired q
   await page.getByRole('dialog').getByRole('button', { name: 'Bỏ', exact: true }).click();
   await reopenDraftRegressionSummary(page);
   await expect(summaryBody(page)).toHaveValue('- Đã công bố');
-  expect(await callsFor(page, 'load_content_draft')).toHaveLength(1);
+  expect(await callsFor(page, 'load_content_editor_draft')).toHaveLength(1);
   await page.evaluate(() => (window as any).draftRegression.releaseWrite());
   await expect(summaryBody(page)).toHaveValue('- Đã công bố\n- Đã gửi lưu');
   expect(await callsFor(page, 'save_content_draft')).toHaveLength(1);
@@ -466,7 +468,7 @@ test('REG-DRAFT-ORDER reopening skips a retired read that never reached IPC writ
   await page.getByRole('button', { name: /Quay lại/ }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Bỏ', exact: true }).click();
   await reopenDraftRegressionSummary(page);
-  await expect.poll(() => callsFor(page, 'load_content_draft')).toHaveLength(2);
+  await expect.poll(() => callsFor(page, 'load_content_editor_draft')).toHaveLength(2);
   await summaryBody(page).fill('- Đã công bố\n- Nháp phiên mới');
   await saveDraft(page).click();
   await expect.poll(() => callsFor(page, 'save_content_draft')).toHaveLength(1);
@@ -876,6 +878,7 @@ test('REG-B11 resolves a newly added slide when its first detail snapshot is del
 
 test('P2-09 compare, apply, then save draft in the same editor',async({page})=>{
  await openTopic(page,'two-chapters');
+ await page.setViewportSize({ width: 840, height: 900 });
  await page.evaluate(async()=>{
    const w=window as any;
    for(const dto of [w.postfixFixture.publicTopic,w.postfixFixture.editor]){
@@ -909,12 +912,16 @@ test('P2-09 compare, apply, then save draft in the same editor',async({page})=>{
  await expect(input).toHaveValue(/Bản ban đầu/);
  const redo = page.getByRole('button', { name: 'Làm lại soạn thảo' });
  await expect(redo).toBeEnabled();
+ const preview = page.getByRole('radio', { name: 'Xem trước', exact: true });
+ await preview.click();
  await page.getByRole('button',{name:'So sánh phiên bản',exact:true}).click();
  const review=page.getByRole('complementary',{name:'Phần cần kiểm tra'});
  await review.getByRole('checkbox',{name:'Chọn Đề xuất thử',exact:true}).click();
  await review.getByRole('button',{name:'Áp dụng mục hợp lệ',exact:true}).click();
  await expect.poll(()=>callsFor(page,'resolve_review_issue')).toMatchObject([{issueId:'qa-proposal',action:'apply'}]);
  await expect(page.getByText('Đã áp dụng 1 đề xuất',{exact:true})).toBeVisible();
+ await expect(preview).toBeChecked();
+ await page.getByRole('radio', { name: 'Soạn', exact: true }).click();
  await expect(input).toHaveValue(/Bản vừa áp dụng/);
  await expect(redo).toBeDisabled();
  await input.fill('- Chỉnh tiếp sau khi áp dụng');
@@ -1037,4 +1044,160 @@ test('P2-14 stacked dialogs close from the top when Escape is pressed', async ({
   await expect(search).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(search).toHaveCount(0);
+});
+
+test('POP-17 keeps the draft on cancel and publishes references only on Apply', async ({ page }) => {
+  test.setTimeout(25_000);
+  page.setDefaultTimeout(6_000);
+  await openTopic(page, 'protected');
+  await page.getByRole('button', { name: /Chỉnh sửa nâng cao/ }).click();
+  await page.getByRole('button', { name: 'Sửa bài', exact: true }).click();
+  const body = page.getByRole('textbox', { name: 'Nội dung / Markdown' });
+  const addReference = page.getByRole('button', { name: '+ Tham chiếu nguồn', exact: true });
+  await expect(body).toBeVisible();
+  const before = await body.inputValue();
+  await addReference.click();
+  let popup = page.getByRole('dialog', { name: 'Tham chiếu nguồn' });
+  const confirm = popup.getByRole('button', { name: 'Chọn tham chiếu', exact: true });
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect(popup).toHaveCount(0);
+  await expect(page.getByText('Protected.pdf · Trang 1', { exact: true })).toBeVisible();
+
+  await addReference.click();
+  popup = page.getByRole('dialog', { name: 'Tham chiếu nguồn' });
+  await popup.getByRole('textbox', { name: 'Đoạn trích (không bắt buộc)' }).fill('Bỏ phần đang nhập');
+  await popup.getByRole('button', { name: 'Hủy', exact: true }).click();
+  await expect(popup).toHaveCount(0);
+  await expect(body).toHaveValue(before);
+  await expect(page.getByText('Protected.pdf · Trang 1', { exact: true })).toBeVisible();
+  await expect(page.getByRole('complementary', { name: 'Xem tài liệu nguồn', exact: true })).toHaveCount(0);
+  expect(await callsFor(page, 'validate_editor_source_selection')).toHaveLength(1);
+  expect(await callsFor(page, 'save_content_draft')).toHaveLength(0);
+  expect(await callsFor(page, 'publish_content_revision')).toHaveLength(0);
+
+  await page.getByRole('button', { name: 'Lưu áp dụng', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Lưu áp dụng', exact: true }).click();
+  await expect.poll(() => callsFor(page, 'publish_content_revision')).toMatchObject([{
+    entityId: 'slide-0',
+    expectedRevisionId: 'slide-0-revision',
+    payload: { explanation: '' },
+    sourceSelections: [{ source_version_id: 'protected-source', locator: { kind: 'pdf_page', page: 1, rects: [] }, quote: null }],
+  }]);
+});
+
+test('audit POP-11 confirms topic deletion in browser preview', async ({ page }) => {
+  await page.goto('/index.html');
+  await page.getByRole('button', { name: 'Thư viện', exact: true }).click();
+  await page.getByText('AI & Prompt', { exact: true }).first().click();
+  await page.getByRole('button', { name: 'Menu chủ đề' }).click();
+  await page.getByRole('menuitem', { name: 'Xóa chủ đề' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Xóa chủ đề?' });
+  await expect(dialog.getByRole('button', { name: 'Xóa chủ đề', exact: true })).toBeEnabled();
+  await dialog.getByRole('button', { name: 'Xóa chủ đề', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText('Đã lưu thay đổi (UI preview)', { exact: true })).toBeVisible();
+});
+
+test('audit POP-23 continues to the first incomplete chapter with real slides', async ({ page }) => {
+  await openTopic(page, 'two-chapters');
+  await page.evaluate(() => {
+    const w = window as any;
+    const invoke = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (command: string, args: Record<string, unknown>) => {
+      if (command === 'start_or_resume_session') {
+        return { status: 'error', error: { code: 'LEARNING_GATE_LOCKED', message_key: 'Locked', retryable: false } };
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.getByRole('tab', { name: 'Q&A', exact: true }).click();
+  await page.getByRole('button', { name: 'Bắt đầu Q&A', exact: true }).click();
+  await expect(page.getByTestId('popup-pop-23').locator('.lp-checklist')).toHaveCount(0);
+  await page.evaluate(async () => {
+    const path = '/src/lib/stores/app-state.svelte.ts';
+    const { appStore } = await import(/* @vite-ignore */ path);
+    appStore.learningChapterIndex = -1;
+  });
+  await page.getByRole('button', { name: 'Tiếp tục học', exact: true }).click();
+  await expect(page.getByTestId('slide-session-view').getByText('Nội dung chương B', { exact: true }).first()).toBeVisible();
+});
+
+test('audit POP-11 requires confirmation with the refreshed impact token', async ({ page }) => {
+  await openTopic(page);
+  await page.evaluate(() => {
+    const w = window as any;
+    const original = w.__TAURI_INTERNALS__.invoke;
+    let impactReads = 0;
+    w.__TAURI_INTERNALS__.invoke = async (command: string, args: Record<string, unknown>) => {
+      const response = await original(command, args);
+      if (command === 'get_delete_topics_impact') {
+        impactReads++;
+        return { ...response, data: {
+          token: `impact-${impactReads}`, affected_ids: ['postfix-topic'],
+          counts: { chapters: 1, lessons: impactReads, flashcards: 1 }, history_policy: 'preserved',
+        } };
+      }
+      if (command === 'delete_topics') {
+        return args.impactToken === 'impact-1'
+          ? { status: 'error', error: { code: 'STALE_IMPACT', message_key: 'STALE_IMPACT', retryable: true } }
+          : { ...response, data: ['postfix-topic'] };
+      }
+      return response;
+    };
+  });
+  await page.getByRole('button', { name: 'Menu chủ đề' }).click();
+  await page.getByRole('menuitem', { name: 'Xóa chủ đề' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Xóa chủ đề?' });
+  const remove = dialog.getByRole('button', { name: 'Xóa chủ đề', exact: true });
+  await expect(dialog.getByText(/1 bài học/)).toBeVisible();
+  await remove.click();
+  await expect(dialog.getByText(/2 bài học/)).toBeVisible();
+  expect(await callsFor(page, 'get_delete_topics_impact')).toHaveLength(2);
+  expect(await callsFor(page, 'delete_topics')).toMatchObject([{ topicIds: ['postfix-topic'], impactToken: 'impact-1' }]);
+  await remove.click();
+  await expect(dialog).toHaveCount(0);
+  expect(await callsFor(page, 'delete_topics')).toMatchObject([
+    { topicIds: ['postfix-topic'], impactToken: 'impact-1' },
+    { topicIds: ['postfix-topic'], impactToken: 'impact-2' },
+  ]);
+});
+
+test('audit POP-28 starts a new Q&A session from results with its original scope', async ({ page }) => {
+  await openTopic(page, 'standalone');
+  await page.evaluate(async () => {
+    const w = window as any;
+    const original = w.__TAURI_INTERNALS__.invoke;
+    const question = w.postfixFixture.publicTopic.entities.find((item: any) => item.id === 'question');
+    question.practice_eligible = true;
+    w.__TAURI_INTERNALS__.invoke = async (command: string, args: Record<string, unknown>) => {
+      const response = await original(command, args);
+      if (command === 'start_or_resume_session') {
+        return { ...response, data: {
+          ...response.data, id: args.forceNew ? 'second-qa' : 'first-qa', mode: 'qa',
+          status: args.forceNew ? 'active' : 'completed_full', submode: 'practice',
+          items: [{ ...response.data.items[0], entity_id: 'question', revision_id: 'question-revision',
+            item_kind: 'Q-T04', phase: args.forceNew ? 'front' : 'resolved', public_payload: question.payload }],
+        } };
+      }
+      return response;
+    };
+    const path = '/src/lib/stores/app-state.svelte.ts';
+    const { appStore } = await import(/* @vite-ignore */ path);
+    await appStore.hydrateAll();
+  });
+  await page.getByRole('tab', { name: 'Q&A', exact: true }).click();
+  await page.getByRole('button', { name: 'Bắt đầu Q&A', exact: true }).click();
+  await page.getByRole('button', { name: 'Bắt đầu phiên mới', exact: true }).click();
+  const popup = page.getByTestId('popup-pop-28');
+  await expect(popup.getByText('Chủ đề hồi quy · Q&A', { exact: true })).toBeVisible();
+  await expect(popup.getByRole('combobox', { name: 'Phạm vi kiến thức' })).toHaveValue('topic');
+  await popup.getByRole('combobox', { name: 'Loại câu hỏi' }).selectOption('cloze');
+  await page.getByRole('button', { name: 'Bắt đầu mới', exact: true }).click();
+  await expect.poll(() => callsFor(page, 'start_or_resume_session')).toMatchObject([
+    { mode: 'qa', topicId: 'postfix-topic' },
+    { mode: 'qa', topicId: 'postfix-topic', scopeKind: 'topic', chapterId: null,
+      gameType: 'Q-T04', forceNew: true },
+  ]);
+  await expect(popup).toHaveCount(0);
 });

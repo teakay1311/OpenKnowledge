@@ -961,3 +961,29 @@ fn cosmetic_linked_question_edit_preserves_public_choices_for_resume() {
     assert_eq!(refreshed.id, initial.id);
     assert_eq!(refreshed.items[0].public_payload["options"], initial.items[0].public_payload["options"]);
 }
+
+#[test]
+fn retry_filters_wrong_questions_from_an_unfiltered_session() {
+    let f = Fixture::new();
+    let expected = f.add("multiple-choice", quiz());
+    f.add("true-false", json!({"template_id":"Q-T02","statement":"The sky is blue.","correct":true}));
+    let source = f.start("qa", "default", None);
+    assert_eq!(source.items.len(), 2);
+    for item in &source.items {
+        let answer = if item.entity_id == expected {
+            let wrong = item.public_payload["options"].as_array().unwrap().iter()
+                .find(|option| option["text"] == "No").unwrap();
+            json!({"option_id":wrong["id"]})
+        } else {
+            json!({"value":false})
+        };
+        f.learn.submit_qa_answer(&format!("wrong-{}", item.id), None, &source.id, &item.id, &answer).unwrap();
+    }
+    let retry = f.learn.start_or_resume_session_with_options(
+        "filtered-retry", None, "retry", Some(&f.topic), None, "qa", "default",
+        Some("Q-T01"), None, None, false, false, Some(&source.id),
+    ).unwrap().0;
+    assert_eq!(retry.items.len(), 1);
+    assert_eq!(retry.items[0].entity_id, expected);
+    assert_ne!(retry.id, source.id);
+}

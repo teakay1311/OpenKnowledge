@@ -5,7 +5,7 @@ use crate::app_services::import_service::{
 use crate::app_services::learning_service::{DashboardSnapshot, LearningService, SeenSlideRevision, SessionSnapshot};
 use crate::app_services::library_service::{
     EntityNodeProjection, FolderProjection, ImpactProjection, LibraryService, SearchHitProjection, SearchCursor, SearchPageProjection,
-    SourcePageRender, TopicProjection,
+    ContentEditorDraft, EditorSourceBlock, EditorSourceSelection, SourcePageRender, TopicProjection,
 };
 use crate::app_services::settings_service::{
     CacheClearResult, DeleteAllImpact, ModelRowSnapshot, SettingsService, StorageSnapshot,
@@ -76,7 +76,7 @@ fn emit_settings_sync(app: &AppHandle, generation: &str, values: Value) {
     );
 }
 
-async fn run_blocking<T: Send + 'static>(
+pub(crate) async fn run_blocking<T: Send + 'static>(
     request_id: String,
     work: impl FnOnce() -> IpcResult<T> + Send + 'static,
 ) -> Result<IpcResult<T>, String> {
@@ -195,25 +195,28 @@ pub struct BootstrapInfo {
 }
 
 #[tauri::command]
-pub fn bootstrap_app(svc: State<'_, AppServices>) -> IpcResult<BootstrapInfo> {
+pub async fn bootstrap_app(svc: State<'_, AppServices>) -> Result<IpcResult<BootstrapInfo>, String> {
+    let svc = svc.inner().clone();
     let req_id = Uuid::new_v4().to_string();
-    match svc.boot.db.current_meta() {
-        Ok(m) => IpcResult::ok(
-            req_id,
-            m.generation_id.clone(),
-            m.data_revision,
-            m.event_sequence,
-            BootstrapInfo {
-                database_generation_id: m.generation_id,
-                schema_version: m.schema_version,
-                data_revision: m.data_revision,
-                sequence: m.event_sequence,
-                lifecycle: format!("{:?}", svc.boot.state()).to_lowercase(),
-                data_dir: svc.boot.data_dir.to_string_lossy().to_string(),
-            },
-        ),
-        Err(e) => IpcResult::err(req_id, String::new(), e),
-    }
+    run_blocking(req_id.clone(), move || {
+        match svc.boot.db.current_meta() {
+            Ok(m) => IpcResult::ok(
+                req_id,
+                m.generation_id.clone(),
+                m.data_revision,
+                m.event_sequence,
+                BootstrapInfo {
+                    database_generation_id: m.generation_id,
+                    schema_version: m.schema_version,
+                    data_revision: m.data_revision,
+                    sequence: m.event_sequence,
+                    lifecycle: format!("{:?}", svc.boot.state()).to_lowercase(),
+                    data_dir: svc.boot.data_dir.to_string_lossy().to_string(),
+                },
+            ),
+            Err(e) => IpcResult::err(req_id, String::new(), e),
+        }
+    }).await
 }
 
 // =========================================================================
@@ -338,17 +341,20 @@ pub async fn register_import_paths(
 }
 
 #[tauri::command]
-pub fn release_import_handles(
+pub async fn release_import_handles(
     svc: State<'_, AppServices>,
     request_id: String,
     handle_ids: Vec<Id>,
-) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    svc.import.release_handles(&handle_ids);
-    ok_res(&svc, request_id, &started_in, true)
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        svc.import.release_handles(&handle_ids);
+        ok_res(&svc, request_id, &started_in, true)
+    }).await
 }
 
 #[tauri::command]
@@ -552,6 +558,8 @@ pub async fn reprocess_document(
     topic_id: String,
     source_version_id: Option<String>,
     password: Option<String>,
+    include_slides: Option<bool>,
+    include_practice: Option<bool>,
 ) -> Result<IpcResult<Vec<Id>>, String> {
     let svc = svc.inner().clone();
     let req_err = request_id.clone();
@@ -563,7 +571,15 @@ pub async fn reprocess_document(
         let generation = Some(started_in.clone());
         match svc
             .import
-            .reprocess_document_with_password(&request_id, generation.as_deref(), &topic_id, source_version_id.as_deref(), password.as_deref())
+            .reprocess_document_with_options(
+                &request_id,
+                generation.as_deref(),
+                &topic_id,
+                source_version_id.as_deref(),
+                password.as_deref(),
+                include_slides.unwrap_or(true),
+                include_practice.unwrap_or(true),
+            )
         {
             Ok((pids, evs)) => {
                 emit_all(&app, evs);
@@ -953,6 +969,69 @@ pub async fn load_content_draft(
 }
 
 #[tauri::command]
+pub async fn load_content_editor_draft(
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    entity_id: Id,
+    expected_revision_id: Id,
+) -> Result<IpcResult<Option<ContentEditorDraft>>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.library.load_content_editor_draft(Some(&started), &entity_id, &expected_revision_id) {
+            Ok((meta, data)) => ok_res_at(&svc, request_id, meta, data),
+            Err(error) => err_res(&svc, request_id, error),
+        }
+    }).await
+}
+
+#[tauri::command]
+pub async fn editor_source_blocks(
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    topic_id: Id,
+    source_version_id: Id,
+) -> Result<IpcResult<Vec<EditorSourceBlock>>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.library.editor_source_blocks(Some(&started), &topic_id, &source_version_id) {
+            Ok((meta, data)) => ok_res_at(&svc, request_id, meta, data),
+            Err(error) => err_res(&svc, request_id, error),
+        }
+    }).await
+}
+
+#[tauri::command]
+pub async fn validate_editor_source_selection(
+    svc: State<'_, AppServices>,
+    request_id: String,
+    generation: Option<String>,
+    topic_id: Id,
+    selection: EditorSourceSelection,
+) -> Result<IpcResult<()>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started = match bind_generation(&svc, &request_id, generation.as_deref()) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        match svc.library.validate_editor_source_selection(Some(&started), &topic_id, &selection) {
+            Ok(meta) => ok_res_at(&svc, request_id, meta, ()),
+            Err(error) => err_res(&svc, request_id, error),
+        }
+    }).await
+}
+
+#[tauri::command]
 pub async fn save_content_draft(
     app: AppHandle,
     svc: State<'_, AppServices>,
@@ -961,6 +1040,7 @@ pub async fn save_content_draft(
     entity_id: String,
     payload: TemplatePayload,
     expected_revision_id: Option<String>,
+    source_selections: Option<Vec<EditorSourceSelection>>,
 ) -> Result<IpcResult<Id>, String> {
     let svc = svc.inner().clone();
     let req_err = request_id.clone();
@@ -972,7 +1052,10 @@ pub async fn save_content_draft(
     let generation = Some(started_in.clone());
     match svc
         .library
-        .save_content_draft_checked(&request_id, generation.as_deref(), &entity_id, &payload,expected_revision_id.as_deref())
+        .save_content_draft_with_sources(
+            &request_id, generation.as_deref(), &entity_id, &payload, expected_revision_id.as_deref(),
+            source_selections.as_deref().unwrap_or_default(),
+        )
     {
         Ok((did, evs)) => {
             emit_all(&app, evs);
@@ -994,6 +1077,7 @@ pub async fn publish_content_revision(
     title: String,
     payload: TemplatePayload,
     expected_revision_id: Option<String>,
+    source_selections: Option<Vec<EditorSourceSelection>>,
 ) -> Result<IpcResult<EntityNodeProjection>, String> {
     let svc=svc.inner().clone();
     run_blocking(request_id.clone(),move|| {
@@ -1005,7 +1089,10 @@ pub async fn publish_content_revision(
     let generation = Some(started_in.clone());
     match svc
         .library
-        .publish_content_revision_checked(&request_id, generation.as_deref(), &entity_id, &title, &payload,expected_revision_id.as_deref())
+        .publish_content_revision_with_sources(
+            &request_id, generation.as_deref(), &entity_id, &title, &payload, expected_revision_id.as_deref(),
+            source_selections.as_deref().unwrap_or_default(),
+        )
     {
         Ok((p, evs)) => {
             emit_all(&app, evs);
@@ -1882,30 +1969,36 @@ pub async fn clear_cache(
 }
 
 #[tauri::command]
-pub fn open_data_folder(app: AppHandle, svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let p = svc.boot.data_dir.to_string_lossy().to_string();
-    match app.opener().open_path(p, None::<&str>) {
-        Ok(()) => ok_res(&svc, request_id, &started_in, true),
-        Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
-    }
+pub async fn open_data_folder(app: AppHandle, svc: State<'_, AppServices>, request_id: String) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let p = svc.boot.data_dir.to_string_lossy().to_string();
+        match app.opener().open_path(p, None::<&str>) {
+            Ok(()) => ok_res(&svc, request_id, &started_in, true),
+            Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
+        }
+    }).await
 }
 
 #[tauri::command]
-pub fn open_model_folder(app: AppHandle, svc: State<'_, AppServices>, request_id: String) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let dir = svc.boot.data_dir.join("models");
-    let _ = std::fs::create_dir_all(&dir);
-    match app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>) {
-        Ok(()) => ok_res(&svc, request_id, &started_in, true),
-        Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
-    }
+pub async fn open_model_folder(app: AppHandle, svc: State<'_, AppServices>, request_id: String) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let dir = svc.boot.data_dir.join("models");
+        let _ = std::fs::create_dir_all(&dir);
+        match app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>) {
+            Ok(()) => ok_res(&svc, request_id, &started_in, true),
+            Err(e) => err_res(&svc, request_id, DomainError::new("PERMISSION_DENIED", e.to_string(), false)),
+        }
+    }).await
 }
 
 #[tauri::command]
@@ -2480,28 +2573,31 @@ fn cancel_model_download_for(
 }
 
 #[tauri::command]
-pub fn request_ai_shutdown(
+pub async fn request_ai_shutdown(
     svc: State<'_, AppServices>,
     request_id: String,
     mode: String, // "finish_then_off" | "safe_cancel"
-) -> IpcResult<bool> {
-    let started_in = match bind_generation(&svc, &request_id, None) {
-        Ok(id) => id,
-        Err(result) => return result,
-    };
-    let next = match mode.as_str() {
-        "safe_cancel" => AiIntent::PendingOffCancel,
-        "finish_then_off" => AiIntent::PendingOffFinish,
-        _ => {
-            return err_res(
-                &svc,
-                request_id,
-                DomainError::invalid_input("mode", "mode phải là 'finish_then_off' hoặc 'safe_cancel'."),
-            );
-        }
-    };
-    svc.ai_runtime.set_intent(next);
-    ok_res(&svc, request_id, &started_in, true)
+) -> Result<IpcResult<bool>, String> {
+    let svc = svc.inner().clone();
+    run_blocking(request_id.clone(), move || {
+        let started_in = match bind_generation(&svc, &request_id, None) {
+            Ok(id) => id,
+            Err(result) => return result,
+        };
+        let next = match mode.as_str() {
+            "safe_cancel" => AiIntent::PendingOffCancel,
+            "finish_then_off" => AiIntent::PendingOffFinish,
+            _ => {
+                return err_res(
+                    &svc,
+                    request_id,
+                    DomainError::invalid_input("mode", "mode phải là 'finish_then_off' hoặc 'safe_cancel'."),
+                );
+            }
+        };
+        svc.ai_runtime.set_intent(next);
+        ok_res(&svc, request_id, &started_in, true)
+    }).await
 }
 
 #[tauri::command]

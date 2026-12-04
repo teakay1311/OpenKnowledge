@@ -558,8 +558,11 @@ pub fn validate_restore_archive(archive_path: &Path) -> Result<RestorePreflightR
                 false,
             ));
         }
-        // Verify every active referenced source blob exists inside archive (skip for safety backup)
-        if manifest.kind != "safety" {
+        // Preflight works on a disposable copy. Older snapshots lack the draft refs column.
+        crate::infra::db::ensure_editor_schema_columns(&check_conn)?;
+        // Safety snapshots mark unpackageable blobs as missing before validation, so the
+        // same reference check applies to every archive kind.
+        {
             let query = format!("SELECT sb.sha256 FROM source_blobs sb WHERE sb.state='ready' AND {}",
                 crate::infra::db::SOURCE_BLOB_IN_USE_PREDICATE);
             let mut st = check_conn.prepare(&query)

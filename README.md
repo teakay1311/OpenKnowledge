@@ -35,7 +35,7 @@ Không cần tài khoản. Dữ liệu học được lưu trên máy; kết n�
 
 ## Cài đặt trên macOS
 
-1. Tải file **OpenKnowledge_0.1.3_aarch64.dmg** trong [Releases](https://github.com/teakay1311/OpenKnowledge/releases/latest).
+1. Tải file **OpenKnowledge_0.1.4_aarch64.dmg** trong [Releases](https://github.com/teakay1311/OpenKnowledge/releases/latest).
 2. Mở DMG, kéo **Knowledge.app** vào **Applications**.
 3. Mở ứng dụng từ Applications.
 

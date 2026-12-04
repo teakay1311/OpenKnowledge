@@ -3,6 +3,7 @@
   import { settingsStore } from '../../lib/stores/settings.svelte';
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import { tick, untrack } from 'svelte';
+  import { toastStore } from '../../lib/stores/toast.svelte';
   import Button from '../primitives/Button.svelte';
   import Input from '../primitives/Input.svelte';
   import ModalDialog from '../primitives/ModalDialog.svelte';
@@ -11,8 +12,8 @@
   import SourceViewer from './SourceViewer.svelte';
   import type { LayoutMetrics } from '../../lib/stores/layout';
   import { buildSlidePayload, ContentValidationError } from '../../lib/content/payloads';
-  import { mapSlidePayload } from '../../lib/ipc/commands';
-  import type { SlidePayload, SlideTemplateId } from '../../lib/types/domain';
+  import { mapSlidePayload, type EditorSourceSelection } from '../../lib/ipc/commands';
+  import type { SlidePayload, SlideTemplateId, SourceDocument } from '../../lib/types/domain';
 
   export type EditorCompactPane = 'soan' | 'preview' | 'source';
 
@@ -27,6 +28,9 @@
     publishedTitle?: string;
     initialKeywords?: string;
     draftKey?: string;
+    sourceRefs?: EditorSourceSelection[];
+    sourceDocuments?: SourceDocument[];
+    sourceRefsDirty?: boolean;
     sourceVersionId?: string | null;
     sourceFilename?: string;
     layout: LayoutMetrics;
@@ -52,6 +56,9 @@
     publishedTitle,
     initialKeywords = '',
     draftKey = '',
+    sourceRefs = [],
+    sourceDocuments = [],
+    sourceRefsDirty = false,
     sourceVersionId = null,
     sourceFilename = '',
     layout,
@@ -117,7 +124,7 @@
       lastLoadedTitle = initialTitle;
       lastLoadedMarkdown = initialMarkdown;
       lastLoadedKeywords = initialKeywords;
-      compactPane = initialCompactPane;
+      if (entityChanged) compactPane = initialCompactPane;
       if (entityChanged || revisionAdvanced) {
         undoStack = [];
         redoStack = [];
@@ -180,7 +187,7 @@
   }
 
   const isDirty = $derived(
-    title !== lastLoadedTitle || markdown !== lastLoadedMarkdown || keywords !== lastLoadedKeywords,
+    sourceRefsDirty || title !== lastLoadedTitle || markdown !== lastLoadedMarkdown || keywords !== lastLoadedKeywords,
   );
 
   $effect(() => {
@@ -189,7 +196,10 @@
   });
 
   export async function saveCurrentDraft(): Promise<boolean> {
-    if (preview.error) return false;
+    if (preview.error) {
+      toastStore.push({ title: t(preview.error), variant: 'error' });
+      return false;
+    }
     const snap = { title, markdown, keywords };
     try {
       const res = await onSaveDraft(snap);
@@ -333,6 +343,18 @@
             <Button variant="secondary" size="sm" actionId="UI-010.add-source-ref" onclick={onOpenSourceRef}>
               {t("+ Tham chiếu nguồn")}
             </Button>
+            {#if sourceRefs.length}
+              <ul class="t-caption">
+                {#each sourceRefs as ref}
+                  <li>
+                    {sourceDocuments.find((source) => source.id === ref.source_version_id)?.filename ?? t("Tài liệu nguồn đã gỡ")}
+                    · {ref.locator.kind === 'pdf_page' ? `${t("Trang")} ${ref.locator.page}`
+                      : ref.locator.kind === 'text_block' ? ref.locator.block_id : ref.locator.pointer || '/'}
+                    {#if ref.quote}<q>{ref.quote}</q>{/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
           </div>
         </section>
       {/if}

@@ -6,14 +6,15 @@ use crate::domain::types::{
     SYSTEM_UNCLASSIFIED_FOLDER_ID,
 };
 use crate::domain::validator::{
-    classify_payload_change, compute_semantic_hash, validate_template_payload,
+    classify_payload_change, compute_semantic_hash, validate_source_locator, validate_template_payload,
 };
 use crate::infra::db::{WriteContext,DbMeta};
 use crate::infra::extractors::json_pkg::{
     KnowledgePackageV1, PackageNode, PackageSourceMeta, PackageSourceRef, PackageTopic,
     KNOWLEDGE_PACKAGE_SCHEMA_VERSION,
 };
-use crate::infra::extractors::docx;
+use crate::infra::blob_store::PinnedSourceBlob;
+use crate::infra::extractors::{docx, extract_file, markdown, text, DocumentFormat};
 use crate::infra::extractors::pdf_vision::{render_pdf_page_png,extract_pdf_page_text};
 use base64::Engine;
 use chrono::Utc;
@@ -45,6 +46,37 @@ fn has_open_blocking_issues(
     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))
 }
 
+fn issue_dependencies_valid(
+    conn: &Connection,
+    topic_id: &str,
+    owner_id: &str,
+    revision_id: Option<&str>,
+) -> Result<bool, DomainError> {
+    conn.query_row(
+        "WITH RECURSIVE reachable(id) AS (
+             SELECT d.target_entity_id FROM entities owner
+             JOIN content_dependencies d ON d.owner_revision_id=COALESCE(?3, owner.current_revision_id)
+             WHERE owner.id=?1 AND owner.topic_id=?2
+             UNION
+             SELECT d.target_entity_id FROM reachable r JOIN entities e ON e.id=r.id
+             JOIN content_dependencies d ON d.owner_revision_id=e.current_revision_id
+             WHERE e.topic_id=?2
+         )
+         SELECT NOT EXISTS(SELECT 1 FROM reachable WHERE id=?1)
+           AND NOT EXISTS(
+               SELECT 1 FROM entities owner
+               JOIN content_dependencies d ON d.owner_revision_id=COALESCE(?3, owner.current_revision_id)
+               LEFT JOIN entities target ON target.id=d.target_entity_id
+               WHERE owner.id=?1 AND owner.topic_id=?2 AND
+                 (target.id IS NULL OR target.topic_id!=?2 OR target.deleted_at IS NOT NULL
+                  OR target.status!='valid'
+                  OR (d.target_revision_id IS NOT target.current_revision_id
+                      AND d.target_revision_id IS NOT target.recall_revision_id))
+           )",
+        params![owner_id, topic_id, revision_id], |row| row.get(0),
+    ).map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))
+}
+
 // Only issue-proven suspensions may be recovered; content and learning history stay immutable.
 fn recover_issue_dependents(ctx: &mut WriteContext<'_>, topic_id: &str, roots: &[String], now: i64) -> Result<Vec<String>, DomainError> {
     let mut queue = std::collections::VecDeque::from(roots.to_vec());
@@ -72,12 +104,7 @@ fn recover_issue_dependents(ctx: &mut WriteContext<'_>, topic_id: &str, roots: &
                 raw.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()).and_then(|v|v.get("statement").and_then(Value::as_str).map(|s|!s.trim().is_empty())).unwrap_or(false)
             } else {raw.as_deref().and_then(|s|serde_json::from_str::<TemplatePayload>(s).ok()).is_some_and(|p|validate_template_payload(&p).valid)};
             if !valid { continue; }
-            let broken:bool=ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM entities owner JOIN content_dependencies d ON d.owner_revision_id=owner.current_revision_id
-              LEFT JOIN entities target ON target.id=d.target_entity_id WHERE owner.id=?1
-              AND (target.id IS NULL OR target.topic_id!=owner.topic_id OR target.deleted_at IS NOT NULL OR target.status!='valid'
-                OR (d.target_revision_id!=target.current_revision_id AND d.target_revision_id!=COALESCE(target.recall_revision_id,''))))",[&id],|r|r.get(0))
-                .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
-            if broken {continue;}
+            if !issue_dependencies_valid(&ctx.tx, topic_id, &id, None)? { continue; }
             ctx.tx.execute("UPDATE entities SET status='valid',updated_at=?1 WHERE id=?2 AND status='suspended'",params![now,&id])
                 .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
             recovered.push(id.clone()); queue.push_back(id);
@@ -171,6 +198,213 @@ pub struct SourceDocProjection {
     pub is_missing: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EditorSourceSelection {
+    pub source_version_id: Id,
+    pub locator: SourceLocator,
+    pub quote: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditorSourceBlock {
+    pub locator: SourceLocator,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContentEditorDraft {
+    pub payload: TemplatePayload,
+    pub source_refs: Vec<EditorSourceSelection>,
+}
+
+struct EditorSource {
+    sha: String,
+    filename: String,
+    format: String,
+    page_count: Option<u32>,
+}
+
+fn read_editor_source(conn: &Connection, topic_id: &str, source_id: &str) -> Result<EditorSource, DomainError> {
+    conn.query_row(
+        "SELECT dv.blob_sha256, dv.filename, dv.format, dv.page_count
+         FROM topic_documents td
+         JOIN document_versions dv ON dv.id = td.source_version_id
+         JOIN source_blobs sb ON sb.sha256 = dv.blob_sha256 AND sb.state = 'ready'
+         JOIN topics t ON t.id = td.topic_id AND t.deleted_at IS NULL
+         WHERE td.topic_id = ?1 AND dv.id = ?2 AND td.detached_at IS NULL AND dv.is_missing = 0",
+        params![topic_id, source_id],
+        |row| Ok(EditorSource { sha: row.get(0)?, filename: row.get(1)?, format: row.get(2)?, page_count: row.get(3)? }),
+    )
+    .optional()
+    .map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?
+    .ok_or_else(editor_source_missing)
+}
+
+fn editor_source_missing() -> DomainError {
+    DomainError::not_found("SOURCE_NOT_FOUND", "Tài liệu nguồn không còn khả dụng trong chủ đề.")
+}
+
+fn invalid_editor_locator() -> DomainError {
+    DomainError::new("INVALID_LOCATOR", "Vị trí hoặc đoạn trích không khớp tài liệu nguồn.", false)
+}
+
+// Markdown and TXT use document offsets, whereas DOCX uses UTF-8 offsets within its extracted block.
+fn editor_text_blocks(
+    source: &EditorSource,
+    path: &Path,
+) -> Result<(crate::infra::extractors::ExtractedDocument, Option<String>), DomainError> {
+    match source.format.as_str() {
+        "markdown" => {
+            let raw = markdown::read_markdown(path)?;
+            let document = markdown::extract_markdown_str(&raw, &source.filename)?;
+            Ok((document, Some(raw)))
+        }
+        "text" => {
+            let raw = text::read_text_for_view(path)?;
+            let document = text::extract_decoded_text(&raw, &source.filename);
+            Ok((document, Some(raw)))
+        }
+        "docx" => Ok((docx::extract_docx(path, &source.filename)?, None)),
+        _ => Err(invalid_editor_locator()),
+    }
+}
+
+fn validate_editor_locator(
+    source: &EditorSource,
+    path: &Path,
+    selection: &EditorSourceSelection,
+) -> Result<(), DomainError> {
+    let quote = selection.quote.as_deref();
+    let matches_quote = |excerpt: &str| quote.is_none_or(|value| !value.is_empty() && excerpt.contains(value));
+    let invalid = invalid_editor_locator;
+    match &selection.locator {
+        SourceLocator::PdfPage { page, block_id, .. } if source.format == "pdf" => {
+            let page_count = source.page_count.ok_or_else(invalid)?;
+            validate_source_locator(&selection.locator, Some(page_count), None)?;
+            if let Some(block_id) = block_id {
+                let pdf = extract_file(path, &source.filename, DocumentFormat::Pdf, None)?;
+                let block = pdf.blocks.iter().find(|block| block.id == *block_id &&
+                    matches!(&block.locator, SourceLocator::PdfPage { page: actual, .. } if actual == page))
+                    .ok_or_else(invalid)?;
+                if !matches_quote(&block.raw_text) { return Err(invalid()); }
+            } else if quote.is_some() && !matches_quote(&extract_pdf_page_text(path, None, *page)?) {
+                return Err(invalid());
+            }
+        }
+        SourceLocator::TextBlock { block_id, start_byte, end_byte }
+            if matches!(source.format.as_str(), "markdown" | "text" | "docx") =>
+        {
+            let (document, raw) = editor_text_blocks(source, path)?;
+            let block = document.blocks.iter().find(|block| block.id == *block_id).ok_or_else(invalid)?;
+            let SourceLocator::TextBlock { start_byte: start, end_byte: end, .. } = block.locator else {
+                return Err(invalid());
+            };
+            let text = raw.as_deref().unwrap_or(&block.raw_text);
+            validate_source_locator(&selection.locator, None, Some(text))?;
+            if *start_byte < start || *end_byte > end || !matches_quote(&text[*start_byte..*end_byte]) {
+                return Err(invalid());
+            }
+        }
+        SourceLocator::JsonPointer { pointer } if source.format == "json" => {
+            validate_source_locator(&selection.locator, None, None)?;
+            if pointer.split('~').skip(1).any(|part| !part.starts_with(['0', '1'])) {
+                return Err(invalid());
+            }
+            const MAX_SOURCE_JSON_BYTES: u64 = 64 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            fs::File::open(path).and_then(|file| file.take(MAX_SOURCE_JSON_BYTES + 1).read_to_end(&mut bytes))
+                .map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?;
+            if bytes.len() as u64 > MAX_SOURCE_JSON_BYTES { return Err(invalid()); }
+            let document: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let value = document.pointer(pointer).ok_or_else(invalid)?;
+            if let Some(quote) = quote {
+                if value.as_str().is_none_or(|text| quote.is_empty() || !text.contains(quote)) {
+                    return Err(invalid());
+                }
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
+fn parse_ref_ids(raw: Option<&str>) -> Vec<Id> {
+    raw.and_then(|value| serde_json::from_str(value).ok()).unwrap_or_default()
+}
+
+fn read_editor_locator(raw: &str) -> Option<SourceLocator> {
+    read_pdf_locator_exact(raw).or_else(|| serde_json::from_str(raw).ok())
+}
+
+fn draft_source_refs(conn: &Connection, ids: &[Id]) -> Result<Vec<EditorSourceSelection>, DomainError> {
+    let mut refs = Vec::new();
+    for id in ids {
+        let row: (Id, String, Option<String>) = conn.query_row(
+            "SELECT source_version_id, locator_json, quote FROM source_references WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|error| DomainError::new("INVALID_DRAFT", error.to_string(), false))?;
+        let locator = read_editor_locator(&row.1).ok_or_else(invalid_editor_locator)?;
+        refs.push(EditorSourceSelection { source_version_id: row.0, locator, quote: row.2 });
+    }
+    Ok(refs)
+}
+
+fn append_distinct_refs(target: &mut Vec<Id>, refs: impl IntoIterator<Item = Id>) {
+    let mut seen: std::collections::HashSet<Id> = target.iter().cloned().collect();
+    target.extend(refs.into_iter().filter(|id| seen.insert(id.clone())));
+}
+
+fn persist_editor_selections(
+    conn: &Connection,
+    topic_id: &str,
+    selections: &[EditorSourceSelection],
+    sources: &[(EditorSource, PinnedSourceBlob)],
+    preferred_ids: &[Id],
+    now: i64,
+) -> Result<Vec<Id>, DomainError> {
+    let mut refs = Vec::new();
+    for (selection, (snapshot, pin)) in selections.iter().zip(sources) {
+        let live = read_editor_source(conn, topic_id, &selection.source_version_id)?;
+        if live.sha != snapshot.sha || live.format != snapshot.format ||
+            live.page_count != snapshot.page_count || !pin.is_current() {
+            return Err(editor_source_missing());
+        }
+        let locator = serde_json::to_string(&selection.locator).map_err(|_| invalid_editor_locator())?;
+        let mut candidates = conn.prepare(
+            "SELECT id, locator_json FROM source_references
+             WHERE source_version_id = ?1 AND availability = 'available' AND quote COLLATE BINARY IS ?2
+             ORDER BY id NOT IN (SELECT value FROM json_each(?3)), created_at, id",
+        ).map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?;
+        let rows = candidates.query_map(
+            params![selection.source_version_id, selection.quote, json!(preferred_ids).to_string()],
+            |row| Ok((row.get::<_, Id>(0)?, row.get::<_, String>(1)?)),
+        ).map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?;
+        let mut existing = None;
+        for row in rows {
+            let (id, stored_locator) = row.map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?;
+            if read_editor_locator(&stored_locator).as_ref() == Some(&selection.locator) {
+                existing = Some(id);
+                break;
+            }
+        }
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO source_references (id, source_version_id, locator_json, quote, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, selection.source_version_id, locator, selection.quote, now],
+            ).map_err(|error| DomainError::new("COMMIT_FAILED", error.to_string(), true))?;
+            id
+        };
+        refs.push(id);
+    }
+    Ok(refs)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntityNodeProjection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +447,9 @@ pub struct ReviewIssueSourceContext {
     pub source_version_id: Id,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<SourceLocator>,
+    /// Needed by clients to open a non-PDF source using the same locator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 fn review_issue_source_context(
@@ -245,6 +482,7 @@ fn review_issue_source_context(
         return Some(ReviewIssueSourceContext {
             source_version_id: context.source_version_id,
             locator: Some(locator),
+            format: None,
         });
     }
     Some(ReviewIssueSourceContext {
@@ -254,6 +492,7 @@ fn review_issue_source_context(
             rects: Vec::new(),
             block_id: Some(block_id.to_owned()),
         }),
+        format: None,
     })
 }
 
@@ -261,8 +500,11 @@ fn read_source_issue_block<'a>(title: &'a str, reason: &str) -> Option<(&'a str,
     let block_id = title.strip_prefix(OCR_ISSUE_TITLE_PREFIX)?.strip_suffix(')')?;
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
         && (value.len() == 1 || !value.starts_with('0'));
-    if reason == "markdown_table_limit" {
-        return block_id.strip_prefix("md-b").is_some_and(digits).then_some((block_id, None));
+    if let Some(suffix) = block_id.strip_prefix("md-b") {
+        return (reason == "markdown_table_limit" && digits(suffix)).then_some((block_id, None));
+    }
+    if let Some(suffix) = block_id.strip_prefix("docx-tbl-") {
+        return (reason == "docx_table_grid_inconsistent" && digits(suffix)).then_some((block_id, None));
     }
     let (page, suffix) = block_id.strip_prefix("pdf-p")?.split_once('-')?;
     let is_ocr_block = reason.starts_with("low_ocr_confidence_")
@@ -1417,6 +1659,76 @@ impl LibraryService {
         Ok((removed, events))
     }
 
+    fn pin_editor_source(
+        &self,
+        conn: &Connection,
+        topic_id: &str,
+        source_id: &str,
+    ) -> Result<(EditorSource, PinnedSourceBlob), DomainError> {
+        let source = read_editor_source(conn, topic_id, source_id)?;
+        let pin = pin_source_for_read(&self.boot, Some(&source.sha))?.ok_or_else(editor_source_missing)?;
+        Ok((source, pin))
+    }
+
+    pub fn editor_source_blocks(
+        &self,
+        generation: Option<&str>,
+        topic_id: &str,
+        source_id: &str,
+    ) -> Result<(DbMeta, Vec<EditorSourceBlock>), DomainError> {
+        let (meta, (source, pin)) = self.boot.db.with_read(generation, |conn, _| {
+            self.pin_editor_source(conn, topic_id, source_id)
+        })?;
+        let (doc, _) = editor_text_blocks(&source, pin.path())?;
+        let blocks = doc.blocks.into_iter().map(|block| EditorSourceBlock {
+            preview: block.raw_text.chars().take(90).collect(),
+            locator: block.locator,
+        }).collect();
+        self.boot.db.with_read(Some(&meta.generation_id), |conn, _| {
+            read_editor_source(conn, topic_id, source_id)?;
+            Ok(())
+        })?;
+        Ok((meta, blocks))
+    }
+
+    pub fn validate_editor_source_selection(
+        &self,
+        generation: Option<&str>,
+        topic_id: &str,
+        selection: &EditorSourceSelection,
+    ) -> Result<DbMeta, DomainError> {
+        let (meta, (source, pin)) = self.boot.db.with_read(generation, |conn, _| {
+            self.pin_editor_source(conn, topic_id, &selection.source_version_id)
+        })?;
+        validate_editor_locator(&source, pin.path(), selection)?;
+        self.boot.db.with_read(Some(&meta.generation_id), |conn, _| {
+            let live = read_editor_source(conn, topic_id, &selection.source_version_id)?;
+            if live.sha != source.sha || !pin.is_current() { return Err(editor_source_missing()); }
+            Ok(())
+        }).map(|(meta, ())| meta)
+    }
+
+    fn prepare_editor_selections(
+        &self,
+        generation: Option<&str>,
+        entity_id: &str,
+        selections: &[EditorSourceSelection],
+    ) -> Result<(Option<Id>, Vec<(EditorSource, PinnedSourceBlob)>), DomainError> {
+        if selections.is_empty() { return Ok((None, Vec::new())); }
+        let (meta, sources) = self.boot.db.with_read(generation, |conn, _| {
+            let topic: Id = conn.query_row(
+                "SELECT topic_id FROM entities WHERE id = ?1 AND deleted_at IS NULL",
+                [entity_id], |row| row.get(0),
+            ).optional().map_err(|error| DomainError::new("READ_FAILED", error.to_string(), true))?
+                .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy nội dung."))?;
+            selections.iter().map(|selection| self.pin_editor_source(conn, &topic, &selection.source_version_id)).collect::<Result<Vec<_>, _>>()
+        })?;
+        for (selection, (source, pin)) in selections.iter().zip(&sources) {
+            validate_editor_locator(source, pin.path(), selection)?;
+        }
+        Ok((Some(meta.generation_id), sources))
+    }
+
     /// Load the private editor draft for an entity, if one exists.
     pub fn load_content_draft(
         &self,
@@ -1432,18 +1744,38 @@ impl LibraryService {
         entity_id: &str,
         expected_revision_id: Option<&str>,
     ) -> Result<(DbMeta, Option<TemplatePayload>), DomainError> {
+        self.read_content_draft(generation, entity_id, expected_revision_id, false)
+            .map(|(meta, draft)| (meta, draft.map(|draft| draft.payload)))
+    }
+
+    pub fn load_content_editor_draft(
+        &self,
+        generation: Option<&str>,
+        entity_id: &str,
+        expected_revision_id: &str,
+    ) -> Result<(DbMeta, Option<ContentEditorDraft>), DomainError> {
+        self.read_content_draft(generation, entity_id, Some(expected_revision_id), true)
+    }
+
+    fn read_content_draft(
+        &self,
+        generation: Option<&str>,
+        entity_id: &str,
+        expected_revision_id: Option<&str>,
+        include_refs: bool,
+    ) -> Result<(DbMeta, Option<ContentEditorDraft>), DomainError> {
         let (meta, payload) = self.boot.db.with_read(generation, |conn, _| {
-            let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = conn
                 .query_row(
-                    "SELECT e.current_revision_id, d.base_revision_id, d.payload_json
+                    "SELECT e.current_revision_id, d.base_revision_id, d.payload_json, d.source_ref_ids_json
                      FROM entities e LEFT JOIN content_drafts d ON d.entity_id = e.id
                      WHERE e.id = ?1 AND e.deleted_at IS NULL",
                     [entity_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-            let Some((current, base, raw)) = row else {
+            let Some((current, base, raw, refs)) = row else {
                 return if expected_revision_id.is_some() {
                     Err(DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy mục nội dung để đọc bản nháp."))
                 } else {
@@ -1455,12 +1787,15 @@ impl LibraryService {
             ) {
                 return Err(DomainError::conflict("REVISION_CONFLICT", "Bản nháp không cùng phiên bản với nội dung đang mở.", None));
             }
-            match raw {
-                Some(json) => serde_json::from_str::<TemplatePayload>(&json)
-                    .map(Some)
-                    .map_err(|e| DomainError::new("INVALID_DRAFT", format!("Bản nháp không hợp lệ: {e}"), false)),
-                None => Ok(None),
-            }
+            let Some(raw) = raw else { return Ok(None); };
+            let payload = serde_json::from_str(&raw)
+                .map_err(|error| DomainError::new("INVALID_DRAFT", error.to_string(), false))?;
+            let source_refs = if include_refs {
+                draft_source_refs(conn, &parse_ref_ids(refs.as_deref()))?
+            } else {
+                Vec::new()
+            };
+            Ok(Some(ContentEditorDraft { payload, source_refs }))
         })?;
         Ok((meta, payload))
     }
@@ -1484,9 +1819,28 @@ impl LibraryService {
         payload: &TemplatePayload,
         expected_revision_id: Option<&str>,
     ) -> Result<(Id, Vec<EventEnvelope<Value>>), DomainError> {
+        self.save_content_draft_with_sources(request_id, generation, entity_id, payload, expected_revision_id, &[])
+    }
+
+    pub fn save_content_draft_with_sources(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        entity_id: &str,
+        payload: &TemplatePayload,
+        expected_revision_id: Option<&str>,
+        selections: &[EditorSourceSelection],
+    ) -> Result<(Id, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
+        if !selections.is_empty() && expected_revision_id.is_none() {
+            return Err(DomainError::invalid_input("expected_revision_id", "Thiếu phiên bản gốc của bản nháp."));
+        }
+        let prepared = self.prepare_editor_selections(generation, entity_id, selections);
+        let prepared_generation = prepared.as_ref().ok().and_then(|(id, _)| id.clone());
+        let generation = prepared_generation.as_deref().or(generation);
         let mut operation_payload=json!({ "entity_id": entity_id, "payload": payload });
         if let Some(expected)=expected_revision_id {operation_payload["expected_revision_id"]=json!(expected);}
+        if !selections.is_empty() { operation_payload["source_selections"] = json!(selections); }
         let (_, draft_id, events) = self.boot.db.with_write(
             request_id,
             generation,
@@ -1494,9 +1848,14 @@ impl LibraryService {
             &operation_payload,
             |ctx| {
                 // Reject soft-deleted or nonexistent entities with CONTENT_NOT_FOUND (M-24)
-                let base_rev: Option<String> = ctx
+                let (topic_id, base_rev, draft_base, existing_refs, published_refs): (Id, Option<Id>, Option<Id>, Option<String>, Option<String>) = ctx
                     .tx
-                    .query_row("SELECT current_revision_id FROM entities WHERE id = ?1 AND deleted_at IS NULL", [entity_id], |r| r.get(0))
+                    .query_row("SELECT e.topic_id, e.current_revision_id, d.base_revision_id, d.source_ref_ids_json, cr.source_ref_ids_json
+                                FROM entities e JOIN topics t ON t.id = e.topic_id AND t.deleted_at IS NULL
+                                LEFT JOIN content_drafts d ON d.entity_id = e.id
+                                LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
+                                WHERE e.id = ?1 AND e.deleted_at IS NULL",
+                        [entity_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                     .ok_or_else(|| DomainError::not_found("CONTENT_NOT_FOUND", "Không tìm thấy mục nội dung để lưu nháp."))?;
@@ -1505,15 +1864,24 @@ impl LibraryService {
                 }
                 let did = Uuid::new_v4().to_string();
                 let now = WriteContext::now_ms();
+                let mut refs = parse_ref_ids(existing_refs.as_deref());
+                if !refs.is_empty() && draft_base != base_rev {
+                    return Err(DomainError::conflict("REVISION_CONFLICT", "Bản nháp có tham chiếu từ phiên bản cũ.", None));
+                }
+                let (_, sources) = prepared?;
+                let mut preferred_ids = parse_ref_ids(published_refs.as_deref());
+                append_distinct_refs(&mut preferred_ids, refs.iter().cloned());
+                let selected = persist_editor_selections(&ctx.tx, &topic_id, selections, &sources, &preferred_ids, now)?;
+                append_distinct_refs(&mut refs, selected);
                 let p_json = serde_json::to_string(payload).unwrap();
                 let persisted_id: String = ctx
                     .tx
                     .query_row(
-                        "INSERT INTO content_drafts (id, entity_id, base_revision_id, payload_json, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(entity_id) DO UPDATE SET base_revision_id = excluded.base_revision_id, payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                        "INSERT INTO content_drafts (id, entity_id, base_revision_id, payload_json, source_ref_ids_json, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(entity_id) DO UPDATE SET base_revision_id = excluded.base_revision_id, payload_json = excluded.payload_json, source_ref_ids_json = excluded.source_ref_ids_json, updated_at = excluded.updated_at
                          RETURNING id",
-                        params![&did, entity_id, base_rev, &p_json, now],
+                        params![&did, entity_id, base_rev, &p_json, json!(refs).to_string(), now],
                         |r| r.get(0),
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
@@ -1546,29 +1914,51 @@ impl LibraryService {
         payload: &TemplatePayload,
         expected_revision_id: Option<&str>,
     ) -> Result<(EntityNodeProjection, Vec<EventEnvelope<Value>>), DomainError> {
+        self.publish_content_revision_with_sources(request_id, generation, entity_id, title, payload, expected_revision_id, &[])
+    }
+
+    pub fn publish_content_revision_with_sources(
+        &self,
+        request_id: &str,
+        generation: Option<&str>,
+        entity_id: &str,
+        title: &str,
+        payload: &TemplatePayload,
+        expected_revision_id: Option<&str>,
+        selections: &[EditorSourceSelection],
+    ) -> Result<(EntityNodeProjection, Vec<EventEnvelope<Value>>), DomainError> {
         self.boot.require_ready_for_mutation()?;
         if title.trim().is_empty() {
             return Err(DomainError::invalid_input("title", "Tiêu đề không được để trống."));
         }
         validate_template_payload(payload).into_domain_error()?;
 
+        if !selections.is_empty() && expected_revision_id.is_none() {
+            return Err(DomainError::invalid_input("expected_revision_id", "Thiếu phiên bản gốc của bản nháp."));
+        }
+        let prepared = self.prepare_editor_selections(generation, entity_id, selections);
+        let prepared_generation = prepared.as_ref().ok().and_then(|(id, _)| id.clone());
+        let generation = prepared_generation.as_deref().or(generation);
         let mut operation_payload=json!({ "entity_id": entity_id, "title": title, "payload": payload });
         if let Some(expected)=expected_revision_id {operation_payload["expected_revision_id"]=json!(expected);}
+        if !selections.is_empty() { operation_payload["source_selections"] = json!(selections); }
         let (_, proj, events) = self.boot.db.with_write(
             request_id,
             generation,
             "publish_content_revision",
             &operation_payload,
             |ctx| {
-                let (topic_id, parent_id, kind, sort_order, cur_rev_opt, old_json_opt): (String, Option<String>, String, i64, Option<String>, Option<String>) = ctx
+                let (topic_id, parent_id, kind, sort_order, cur_rev_opt, old_json_opt, old_refs, draft_base, draft_refs): (String, Option<String>, String, i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) = ctx
                     .tx
                     .query_row(
-                        "SELECT e.topic_id, e.parent_id, e.kind, e.sort_order, e.current_revision_id, cr.payload_json
+                        "SELECT e.topic_id, e.parent_id, e.kind, e.sort_order, e.current_revision_id, cr.payload_json, cr.source_ref_ids_json, d.base_revision_id, d.source_ref_ids_json
                          FROM entities e
                          LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
+                         JOIN topics t ON t.id = e.topic_id AND t.deleted_at IS NULL
+                         LEFT JOIN content_drafts d ON d.entity_id = e.id
                          WHERE e.id = ?1 AND e.deleted_at IS NULL",
                         [entity_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
                     )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
@@ -1598,6 +1988,16 @@ impl LibraryService {
                 let now = WriteContext::now_ms();
                 let p_json = serde_json::to_string(payload).unwrap();
                 let s_hash = compute_semantic_hash(payload);
+                let mut refs = Vec::new();
+                append_distinct_refs(&mut refs, parse_ref_ids(old_refs.as_deref()));
+                let draft_refs = parse_ref_ids(draft_refs.as_deref());
+                if !draft_refs.is_empty() && draft_base != cur_rev_opt {
+                    return Err(DomainError::conflict("REVISION_CONFLICT", "Bản nháp có tham chiếu từ phiên bản cũ.", None));
+                }
+                append_distinct_refs(&mut refs, draft_refs);
+                let (_, sources) = prepared?;
+                let selected = persist_editor_selections(&ctx.tx, &topic_id, selections, &sources, &refs, now)?;
+                append_distinct_refs(&mut refs, selected);
                 let rc_str = match rev_class {
                     RevisionClass::Metadata => "metadata",
                     RevisionClass::Cosmetic => "cosmetic",
@@ -1609,8 +2009,8 @@ impl LibraryService {
                     .execute(
                         "INSERT INTO content_revisions
                          (id, entity_id, base_revision_id, origin, revision_class, title, payload_json, payload_hash, semantic_hash, source_ref_ids_json, created_at)
-                         VALUES (?1, ?2, ?3, 'user', ?4, ?5, ?6, ?7, ?7, COALESCE((SELECT source_ref_ids_json FROM content_revisions WHERE id = ?3), '[]'), ?8)",
-                        params![&new_rev, entity_id, &cur_rev_opt, rc_str, title.trim(), &p_json, &s_hash, now],
+                         VALUES (?1, ?2, ?3, 'user', ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+                        params![&new_rev, entity_id, &cur_rev_opt, rc_str, title.trim(), &p_json, &s_hash, json!(refs).to_string(), now],
                     )
                     .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
                 if let Some(ref prev_rev) = cur_rev_opt {
@@ -1663,7 +2063,8 @@ impl LibraryService {
                 }
 
                 recover_issue_dependents(ctx, &topic_id, &[entity_id.to_string()], now)?;
-                let _ = ctx.tx.execute("DELETE FROM content_drafts WHERE entity_id = ?1", [entity_id]);
+                ctx.tx.execute("DELETE FROM content_drafts WHERE entity_id = ?1", [entity_id])
+                    .map_err(|error| DomainError::new("COMMIT_FAILED", error.to_string(), true))?;
                 upsert_entity_search_fts(&ctx.tx, &topic_id, entity_id, &kind, title.trim(), payload.template_id())?;
                 let completed: bool = if kind == "summary" {
                     let completed = if let Some(chapter) = parent_id.as_deref() {
@@ -1788,7 +2189,7 @@ impl LibraryService {
             "resolve_review_issue",
             &json!({ "issue_id": issue_id, "action": action }),
             |ctx| {
-                let (topic_id, target_eid, target_rev, issue_kind, issue_state, prop_json, issue_reason): (
+                let (topic_id, target_eid, target_rev, issue_kind, issue_state, prop_json, issue_reason, dependency_snapshot): (
                     String,
                     Option<String>,
                     Option<String>,
@@ -1796,13 +2197,14 @@ impl LibraryService {
                     String,
                     Option<String>,
                     String,
+                    Option<String>,
                 ) = ctx
                     .tx
                     .query_row(
-                        "SELECT ri.topic_id, ri.target_entity_id, ri.target_revision_id, ri.kind, ri.state, ri.proposed_payload_json, ri.reason_code
+                        "SELECT ri.topic_id, ri.target_entity_id, ri.target_revision_id, ri.kind, ri.state, ri.proposed_payload_json, ri.reason_code, ri.proposal_dependencies_json
                          FROM review_issues ri JOIN topics t ON t.id=ri.topic_id AND t.deleted_at IS NULL WHERE ri.id = ?1",
                         [issue_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
                     )
                     .optional()
                     .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
@@ -1834,8 +2236,8 @@ impl LibraryService {
                             "SELECT e.current_revision_id, cr.title
                              FROM entities e
                              LEFT JOIN content_revisions cr ON cr.id = e.current_revision_id
-                             WHERE e.id = ?1 AND e.deleted_at IS NULL",
-                            [eid],
+                             WHERE e.id = ?1 AND e.topic_id = ?2 AND e.deleted_at IS NULL",
+                            params![eid, &topic_id],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()
@@ -1862,6 +2264,11 @@ impl LibraryService {
                             "Loại nội dung đề xuất không khớp với thực thể đích.",
                         ));
                     }
+                    let proposal_kus = if issue_reason == "reprocess_proposal" {
+                        crate::app_services::import_service::validate_proposal_dependencies(
+                            &ctx.tx, &topic_id, &tpl, dependency_snapshot.as_deref(),
+                        )?
+                    } else { None };
                     let new_rev = Uuid::new_v4().to_string();
                     let p_json = serde_json::to_string(&tpl).unwrap();
                     let s_hash = compute_semantic_hash(&tpl);
@@ -1878,14 +2285,32 @@ impl LibraryService {
                             params![&new_rev, eid, &cur_rev, &title, &p_json, &s_hash, now],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
-                    let _ = ctx.tx.execute(
+                    ctx.tx.execute(
                         "INSERT OR IGNORE INTO content_dependencies (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
                          SELECT ?1, target_entity_id, target_revision_id, dep_kind
                          FROM content_dependencies
-                         WHERE owner_revision_id = ?2 AND dep_kind != 'linked_item'",
-                        params![&new_rev, &cur_rev],
+                         WHERE owner_revision_id = ?2 AND dep_kind != 'linked_item'
+                           AND (NOT ?3 OR dep_kind != 'ku')",
+                        params![&new_rev, &cur_rev, proposal_kus.is_some()],
+                    ).map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    for ku in proposal_kus.into_iter().flatten() {
+                        ctx.tx.execute(
+                            "INSERT INTO content_dependencies (owner_revision_id, target_entity_id, target_revision_id, dep_kind)
+                             SELECT ?1, id, current_revision_id, 'ku' FROM entities WHERE id = ?2",
+                            params![&new_rev, ku],
+                        ).map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
+                    }
+                    let stale_dependency = || DomainError::conflict(
+                        "STALE_PROPOSAL", "Nội dung liên kết đã thay đổi. Hãy tổng hợp lại để nhận đề xuất mới.", None,
                     );
-                    sync_linked_item_dependencies(&ctx.tx, &topic_id, eid, &new_rev, &tpl)?;
+                    sync_linked_item_dependencies(&ctx.tx, &topic_id, eid, &new_rev, &tpl)
+                        .map_err(|error| match error.code.as_str() {
+                            "CONTENT_NOT_FOUND" | "INVALID_INPUT" | "LEARNING_GATE_LOCKED" => stale_dependency(),
+                            _ => error,
+                        })?;
+                    if !issue_dependencies_valid(&ctx.tx, &topic_id, eid, Some(&new_rev))? {
+                        return Err(stale_dependency());
+                    }
                     let published_status = if has_open_blocking_issues(&ctx.tx,eid,Some(issue_id))? {"suspended"} else {"valid"};
                     ctx.tx
                         .execute(
@@ -1919,7 +2344,7 @@ impl LibraryService {
                     let blocking = has_open_blocking_issues(&ctx.tx,&eid,None)?;
                     let target: Option<(String,Option<String>)> = ctx.tx.query_row(
                         "SELECT e.kind,cr.payload_json FROM entities e LEFT JOIN content_revisions cr ON cr.id=e.current_revision_id
-                         WHERE e.id=?1 AND e.deleted_at IS NULL", [&eid], |r|Ok((r.get(0)?,r.get(1)?))).optional()
+                         WHERE e.id=?1 AND e.topic_id=?2 AND e.deleted_at IS NULL", params![&eid, &topic_id], |r|Ok((r.get(0)?,r.get(1)?))).optional()
                         .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
                     let valid = target.is_some_and(|(kind,payload)| {
                         let legacy_chapter = kind == "chapter" && issue_kind == "lesson"
@@ -1935,12 +2360,10 @@ impl LibraryService {
                          AND reason_code IN ('incorrect','bad-answer','knowledge_wrong','answer_wrong'))", [&eid], |r|r.get(0))
                         .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
                     if blocking {
-                        ctx.tx.execute("UPDATE entities SET status='suspended',updated_at=?1 WHERE id=?2 AND status='valid'",params![now,&eid])
+                        ctx.tx.execute("UPDATE entities SET status='suspended',updated_at=?1 WHERE id=?2 AND topic_id=?3 AND status='valid'",params![now,&eid,&topic_id])
                             .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
-                    } else if valid && caused_by_issue {
-                        ctx.tx.execute("UPDATE entities SET status='valid',updated_at=?1 WHERE id=?2 AND status='suspended' AND deleted_at IS NULL
-                         AND NOT EXISTS(SELECT 1 FROM content_dependencies d JOIN entities owner ON owner.current_revision_id=d.owner_revision_id
-                           JOIN entities target ON target.id=d.target_entity_id WHERE owner.id=?2 AND (target.deleted_at IS NOT NULL OR target.status!='valid'))",params![now,&eid])
+                    } else if valid && caused_by_issue && issue_dependencies_valid(&ctx.tx, &topic_id, &eid, None)? {
+                        ctx.tx.execute("UPDATE entities SET status='valid',updated_at=?1 WHERE id=?2 AND topic_id=?3 AND status='suspended' AND deleted_at IS NULL",params![now,&eid,&topic_id])
                             .map_err(|e|DomainError::new("COMMIT_FAILED",e.to_string(),true))?;
                     }
                     recover_issue_dependents(ctx, &topic_id, &[eid.clone()], now)?;
@@ -2875,7 +3298,7 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String], detail_ids: O
             "WITH open_issues AS MATERIALIZED (
                  SELECT i.*,
                         CAST(CASE WHEN i.kind = 'source' AND i.old_payload_json IS NULL
-                              AND (i.reason_code IN ('markdown_table_limit', 'unreadable_scan_page')
+                              AND (i.reason_code IN ('markdown_table_limit', 'unreadable_scan_page', 'docx_table_grid_inconsistent')
                                    OR i.reason_code GLOB 'low_ocr_confidence_*')
                               AND substr(i.title, 1, length(?2)) = ?2 AND substr(i.title, -1) = ')'
                              THEN substr(i.title, length(?2) + 1, length(i.title) - length(?2) - 1)
@@ -2912,17 +3335,25 @@ fn load_topic_projections(conn: &Connection, topic_ids: &[String], detail_ids: O
             let new_s: Option<String> = r.get(9)?;
             let source_context = if kind == "source" {
                 review_issue_source_context(old_s.as_deref(), r.get(11)?, &title, &reason_code)
-                    .filter(|context| {
+                    .and_then(|mut context| {
                         let key = (topic_id.as_str(), context.source_version_id.as_str());
-                        let Some(source) = available_sources.get(&key) else { return false };
-                        match &context.locator {
+                        let source = available_sources.get(&key)?;
+                        let valid = match &context.locator {
                             Some(SourceLocator::PdfPage { page, .. }) => source.format == "pdf"
                                 && source.page_count.is_none_or(|max| i64::from(*page) <= max),
-                            Some(SourceLocator::TextBlock { end_byte, .. }) => source.format == "markdown"
-                                && usize::try_from(source.byte_length).is_ok_and(|len| *end_byte <= len),
-                            None => source.format == "markdown",
+                            // DOCX table offsets refer to the extracted block, not the ZIP bytes.
+                            Some(SourceLocator::TextBlock { .. }) if source.format == "docx" =>
+                                reason_code == "docx_table_grid_inconsistent",
+                            Some(SourceLocator::TextBlock { end_byte, .. }) =>
+                                matches!(source.format.as_str(), "markdown" | "text")
+                                    && usize::try_from(source.byte_length).is_ok_and(|len| *end_byte <= len),
+                            None => matches!(source.format.as_str(), "markdown" | "docx"),
                             _ => false,
+                        };
+                        if matches!(source.format.as_str(), "docx" | "text") {
+                            context.format = Some(source.format.clone());
                         }
+                        valid.then_some(context)
                     })
             } else {
                 None

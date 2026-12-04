@@ -309,7 +309,7 @@ fn duplicated_game_keeps_blocking_chain_and_recovers_with_its_own_question() {
 
 #[test]
 fn docx_and_plain_text_proposals_stay_with_the_selected_source() {
-    for ext in ["docx", "txt"] {
+    for (ext, utf16) in [("docx", false), ("txt", false), ("txt", true)] {
         let dir = tempfile::tempdir().unwrap();
         let b = boot(dir.path());
         let lib = LibraryService::new(b.clone());
@@ -321,7 +321,7 @@ fn docx_and_plain_text_proposals_stay_with_the_selected_source() {
         .unwrap();
         let topic = import(&b, original, "original", None);
         let path = dir.path().join(format!("second.{ext}"));
-        let body = "PostgreSQL stores durable information in database tables.";
+        let body = "PostgreSQL lưu trữ dữ liệu bền vững trong các bảng cơ sở dữ liệu.";
         if ext == "docx" {
             let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
             zip.start_file(
@@ -331,6 +331,10 @@ fn docx_and_plain_text_proposals_stay_with_the_selected_source() {
             .unwrap();
             write!(zip,r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{body}</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
             zip.finish().unwrap();
+        } else if utf16 {
+            let mut encoded = vec![0xff, 0xfe];
+            encoded.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
+            fs::write(&path, encoded).unwrap();
         } else {
             fs::write(&path, body).unwrap();
         }
@@ -343,9 +347,14 @@ fn docx_and_plain_text_proposals_stay_with_the_selected_source() {
             .unwrap()
             .id;
         let requested = &detail.sources.iter().find(|s| s.id != *old).unwrap().id;
+        if ext == "txt" {
+            let source_text = lib.render_source_page(None, requested, 1, 100.0, None).unwrap();
+            assert_eq!(source_text.text_content.as_deref(), Some(body));
+            assert!(detail.issues.iter().all(|issue| issue.kind != "source"));
+        }
         let imp = ImportService::new(b.clone());
         let correct = imp
-            .reprocess_document("valid-reprocess", None, &topic, Some(requested))
+            .reprocess_document_with_options("valid-reprocess", None, &topic, Some(requested), None, true, false)
             .unwrap()
             .0;
         assert!(
@@ -368,13 +377,29 @@ fn docx_and_plain_text_proposals_stay_with_the_selected_source() {
             .unwrap();
         }
         let proposals = ImportService::new(b.clone())
-            .reprocess_document("reprocess", None, &topic, Some(requested))
+            .reprocess_document_with_options("reprocess", None, &topic, Some(requested), None, true, false)
             .unwrap()
             .0;
         assert!(
             proposals.is_empty(),
             "{ext} should not target the Markdown slide {old}"
         );
+        let practice = imp.reprocess_document_with_options(
+            "practice-reprocess", None, &topic, Some(requested), None, false, true,
+        ).unwrap().0;
+        let c = b.db.lock_writer().unwrap();
+        for id in practice {
+            let (kind, source): (String, String) = c.query_row(
+                "SELECT e.kind, sr.source_version_id FROM review_issues i
+                 JOIN entities e ON e.id = i.target_entity_id
+                 JOIN content_revisions r ON r.id = i.target_revision_id
+                 JOIN json_each(r.source_ref_ids_json) ref JOIN source_references sr ON sr.id = ref.value
+                 WHERE i.id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert!(matches!(kind.as_str(), "flashcard" | "question" | "game_content"));
+            assert_eq!(&source, requested);
+        }
+
     }
 }
 
@@ -791,4 +816,490 @@ fn backup_round_trip_preserves_source_draft_review_and_lesson_links() {
         serde_json::to_value(restored_draft).unwrap(),
         serde_json::to_value(draft).unwrap()
     );
+}
+
+#[test]
+fn pop17_draft_sources_survive_legacy_upgrade_and_backup_without_changing_learning() {
+    use knowledge_desktop_lib::app_services::library_service::EditorSourceSelection;
+    use knowledge_desktop_lib::domain::types::SourceLocator;
+
+    let dir = tempfile::tempdir().unwrap();
+    let boot = boot(dir.path());
+    let library = LibraryService::new(boot.clone());
+    let learning = LearningService::new(boot.clone());
+    let settings = SettingsService::new(boot.clone(), Arc::new(LocalAiRuntime::new()));
+    let path = dir.path().join("original.md");
+    fs::write(&path, "# Chapter\n\n## Lesson\n\nSQLite stores data in a database file.\n").unwrap();
+    let topic_id = import(&boot, path, "original", None);
+    let source_path = dir.path().join("manual.md");
+    fs::write(&source_path, "# Nguồn đính kèm\n").unwrap();
+    let other_topic = import(&boot, source_path, "manual", None);
+    let source = library.get_topic_detail(None, &other_topic).unwrap().sources[0].id.clone();
+    let (_, blocks) = library.editor_source_blocks(None, &other_topic, &source).unwrap();
+    let selection = EditorSourceSelection {
+        source_version_id: source.clone(),
+        locator: blocks[0].locator.clone(),
+        quote: Some("Nguồn đính kèm".into()),
+    };
+    let topic = library.get_topic_detail(None, &topic_id).unwrap();
+    let lesson = topic.entities.iter().find(|entity| entity.kind == "lesson").unwrap();
+    let slides: Vec<_> = topic.entities.iter().filter(|entity| entity.kind == "slide").collect();
+    let slide = slides[0];
+    let slide_ids = slides.iter().map(|slide| slide.id.clone()).collect::<Vec<_>>();
+    assert!(learning.complete_lesson("complete", None, &lesson.id, &slide_ids).unwrap().0);
+    let revision = slide.current_revision_id.as_deref().unwrap();
+    let payload = serde_json::from_value::<TemplatePayload>(slide.payload.clone()).unwrap();
+    library.save_content_draft_checked("legacy", None, &slide.id, &payload, Some(revision)).unwrap();
+
+    let published_refs = |revision_id: &str| -> Vec<String> {
+        let db = boot.db.lock_writer().unwrap();
+        let json: String = db.query_row("SELECT source_ref_ids_json FROM content_revisions WHERE id=?1",
+            [revision_id], |row| row.get(0)).unwrap();
+        serde_json::from_str(&json).unwrap()
+    };
+    let originals = published_refs(revision);
+    let legacy_archive = dir.path().join("before-column.knowledgebackup");
+    let current_archive = dir.path().join("before-rewrite.knowledgebackup");
+    settings.start_backup(&current_archive, "manual", false).unwrap();
+    make_legacy_draft_archive(&current_archive, &legacy_archive);
+    settings.restore_backup_transition(&legacy_archive).unwrap();
+    assert!(library.load_content_editor_draft(None, &slide.id, revision).unwrap().1.unwrap().source_refs.is_empty());
+
+    let before = boot.db.current_meta().unwrap().data_revision;
+    assert_eq!(library.save_content_draft_with_sources("foreign", None, &slide.id, &payload,
+        Some(revision), &[selection.clone()]).unwrap_err().code, "SOURCE_NOT_FOUND");
+    assert_eq!(boot.db.current_meta().unwrap().data_revision, before);
+    {
+        let db = boot.db.lock_writer().unwrap();
+        db.execute("UPDATE topic_documents SET topic_id=?1 WHERE source_version_id=?2", params![topic_id, source]).unwrap();
+        db.execute("INSERT INTO flashcard_schedules(card_id, recall_revision_id, state, stability, difficulty,
+            due_at, last_review_at, reps, updated_at)
+            SELECT id, current_revision_id, 'review', 5.0, 5.0, 100, 50, 3, 50 FROM entities
+            WHERE topic_id=?1 AND kind='flashcard' LIMIT 1", [&topic_id]).unwrap();
+    }
+    let checks = [
+        ("bad-block", EditorSourceSelection { locator: SourceLocator::TextBlock {
+            block_id: "md-b999".into(), start_byte: 0, end_byte: 0 }, ..selection.clone() }),
+        ("bad-offset", EditorSourceSelection { locator: SourceLocator::TextBlock {
+            block_id: "md-b0".into(), start_byte: 5, end_byte: 6 }, ..selection.clone() }),
+        ("bad-quote", EditorSourceSelection { quote: Some("wrong excerpt".into()), ..selection.clone() }),
+    ];
+    for (request, bad) in checks {
+        assert_eq!(library.save_content_draft_with_sources(request, None, &slide.id, &payload,
+            Some(revision), &[bad]).unwrap_err().code, "INVALID_LOCATOR");
+    }
+    assert_eq!(library.save_content_draft_with_sources("stale", None, &slide.id, &payload,
+        Some("obsolete"), &[selection.clone()]).unwrap_err().code, "REVISION_CONFLICT");
+    assert_eq!(boot.db.current_meta().unwrap().data_revision, before);
+    assert_eq!(published_refs(revision), originals);
+
+    library.save_content_draft_with_sources("attach", None, &slide.id, &payload, Some(revision),
+        &[selection.clone(), selection.clone()]).unwrap();
+    library.save_content_draft_checked("plain-save", None, &slide.id, &payload, Some(revision)).unwrap();
+    let read_refs = || library.load_content_editor_draft(None, &slide.id, revision)
+        .unwrap().1.unwrap().source_refs;
+    assert_eq!(read_refs(), vec![selection.clone()]);
+    assert_eq!(published_refs(revision), originals);
+
+    let learning_rows = || {
+        let db = boot.db.lock_writer().unwrap();
+        db.query_row("SELECT
+            (SELECT json_group_array(json_array(lesson_id, completed_revision_id)) FROM lesson_progress),
+            (SELECT json_group_array(json_array(card_id, recall_revision_id, reps, due_at)) FROM flashcard_schedules),
+            (SELECT COUNT(*) FROM review_events)", [], |row|
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))).unwrap()
+    };
+    let before_learning = learning_rows();
+    library.detach_source("detach", None, &topic_id, &source).unwrap();
+    assert!(!library.render_source_page(None, &source, 1, 100.0, None).unwrap().is_missing);
+    let archive = dir.path().join("draft-only.knowledgebackup");
+    settings.start_backup(&archive, "manual", false).unwrap();
+    settings.restore_backup_transition(&archive).unwrap();
+    assert_eq!(read_refs(), vec![selection]);
+    assert!(!library.render_source_page(None, &source, 1, 100.0, None).unwrap().is_missing);
+    let (applied, _) = library.publish_content_revision_checked(
+        "apply", None, &slide.id, &slide.title, &payload, Some(revision)).unwrap();
+    let applied_refs = published_refs(applied.current_revision_id.as_deref().unwrap());
+    assert!(applied_refs.starts_with(&originals));
+    assert_eq!(applied_refs.len(), originals.len() + 1);
+    assert_eq!(learning_rows(), before_learning);
+    assert_eq!(published_refs(revision), originals);
+    assert!(library.load_content_draft(None, &slide.id).unwrap().is_none());
+}
+
+
+fn make_legacy_draft_archive(source: &Path, destination: &Path) {
+    use knowledge_desktop_lib::infra::backup::BackupManifest;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut archive = zip::ZipArchive::new(fs::File::open(source).unwrap()).unwrap();
+    let mut manifest: BackupManifest = serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+    let snapshot = tempfile::NamedTempFile::new().unwrap();
+    let database_entry = "database/snapshot.sqlite";
+    std::io::copy(&mut archive.by_name(database_entry).unwrap(), &mut snapshot.as_file()).unwrap();
+    let db = rusqlite::Connection::open(snapshot.path()).unwrap();
+    db.execute_batch("PRAGMA journal_mode=DELETE; ALTER TABLE content_drafts DROP COLUMN source_ref_ids_json").unwrap();
+    drop(db);
+    let database = fs::read(snapshot.path()).unwrap();
+    let meta = manifest.entries.iter_mut().find(|entry| entry.relative_path == database_entry).unwrap();
+    meta.size_bytes = database.len() as u64;
+    meta.sha256 = hex::encode(Sha256::digest(&database));
+
+    let mut output = zip::ZipWriter::new(fs::File::create(destination).unwrap());
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        output.start_file(entry.name(), zip::write::SimpleFileOptions::default()).unwrap();
+        match entry.name() {
+            "manifest.json" => serde_json::to_writer(&mut output, &manifest).unwrap(),
+            "database/snapshot.sqlite" => output.write_all(&database).unwrap(),
+            _ => {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                output.write_all(&bytes).unwrap();
+            }
+        }
+    }
+    output.finish().unwrap();
+}
+
+#[test]
+fn practice_reprocess_uses_current_source_links_and_rejects_stale_dependencies_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = boot(dir.path());
+    let lib = LibraryService::new(b.clone());
+    let imp = ImportService::new(b.clone());
+    let path = dir.path().join("terms.md");
+    fs::write(&path, "# Chương 1. Thuật ngữ\n\n## Khái niệm\n\nPrompt là chỉ dẫn đầu vào giúp định hướng mô hình AI tạo kết quả chính xác.\n\nContext là thông tin nền giúp mô hình hiểu rõ phạm vi và yêu cầu nhiệm vụ.\n\nOutput là kết quả đầu ra được định dạng theo mong muốn của người dùng.\n").unwrap();
+    let topic = import(&b, path, "link-import", None);
+    let source = lib.get_topic_detail(None, &topic).unwrap().sources.remove(0).id;
+    let reprocess = |request: &str| {
+        imp.reprocess_document_with_options(request, None, &topic, Some(&source), None, false, true).unwrap().0
+    };
+    let read_game = |proposal_ids: &[String], template: &str| {
+        let db = b.db.lock_writer().unwrap();
+        db.query_row(
+            "SELECT i.id, e.id, i.target_revision_id, i.proposed_payload_json
+             FROM review_issues i JOIN entities e ON e.id=i.target_entity_id
+             WHERE i.id IN (SELECT value FROM json_each(?1)) AND e.template_id=?2 ORDER BY e.id LIMIT 1",
+            params![serde_json::to_string(proposal_ids).unwrap(), template],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+        ).unwrap()
+    };
+    // Reordering existing games must leave their source locator and base revision as the match keys.
+    b.db.lock_writer().unwrap().execute(
+        "UPDATE entities SET sort_order=-sort_order WHERE topic_id=?1 AND kind='game_content'", [&topic],
+    ).unwrap();
+    let ids = reprocess("links-only");
+    let game3 = read_game(&ids, "G-T03");
+    let game1 = read_game(&ids, "G-T01");
+    let TemplatePayload::GT03 { question_ref: Some(question), .. } = serde_json::from_str(&game3.3).unwrap() else {
+        panic!("reprocessed search game must reference a persisted question")
+    };
+    let TemplatePayload::GT01 { pairs, .. } = serde_json::from_str(&game1.3).unwrap() else {
+        panic!("matching proposal expected")
+    };
+    let mut ku_ids: Vec<_> = pairs.into_iter().flat_map(|pair| pair.dependency_refs).collect();
+    ku_ids.sort();
+    assert!(ku_ids.len() >= 2);
+    {
+        let db = b.db.lock_writer().unwrap();
+        let (kind, template, game_locator, question_locator, revision): (String, String, String, String, String) = db.query_row(
+            "SELECT q.kind, q.template_id, gref.locator_json, qref.locator_json, g.current_revision_id
+             FROM entities q JOIN content_revisions qr ON qr.id=q.current_revision_id
+             JOIN source_references qref ON qref.id=json_extract(qr.source_ref_ids_json,'$[0]')
+             JOIN entities g ON g.id=?2 JOIN content_revisions gr ON gr.id=g.current_revision_id
+             JOIN source_references gref ON gref.id=json_extract(gr.source_ref_ids_json,'$[0]')
+             WHERE q.id=?1 AND q.topic_id=g.topic_id AND qref.source_version_id=gref.source_version_id
+               AND qref.source_version_id=?3",
+            params![question, game3.1, source],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).unwrap();
+        assert_eq!((kind.as_str(), template.as_str()), ("question", "Q-T01"));
+        assert_eq!(game_locator, question_locator);
+        assert_eq!(revision, game3.2);
+        let kinds: i64 = db.query_row(
+            "SELECT COUNT(*) FROM review_issues i JOIN entities e ON e.id=i.target_entity_id
+             WHERE i.id IN (SELECT value FROM json_each(?1)) AND e.kind NOT IN ('question','game_content','flashcard')",
+            [serde_json::to_string(&ids).unwrap()], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(kinds, 0);
+    }
+
+    let mut question_payload: TemplatePayload = {
+        let db = b.db.lock_writer().unwrap();
+        let payload: String = db.query_row(
+            "SELECT r.payload_json FROM entities e JOIN content_revisions r ON r.id=e.current_revision_id WHERE e.id=?1",
+            [&question], |r| r.get(0),
+        ).unwrap();
+        serde_json::from_str(&payload).unwrap()
+    };
+    let TemplatePayload::QT01 { explanation, .. } = &mut question_payload else { panic!("Expected Q-T01") };
+    *explanation = Some("Giải thích được trình bày lại.".into());
+    lib.publish_content_revision("cosmetic-question", None, &question, "Trắc nghiệm", &question_payload).unwrap();
+    lib.resolve_or_dismiss_issue("apply-matching", None, &game1.0, "apply").unwrap();
+    lib.resolve_or_dismiss_issue("apply-find-answer", None, &game3.0, "apply").unwrap();
+    let targets = |entity: &str, kind: &str| {
+        let db = b.db.lock_writer().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT d.target_entity_id, d.target_revision_id=target.current_revision_id
+             FROM entities e JOIN content_dependencies d ON d.owner_revision_id=e.current_revision_id
+             JOIN entities target ON target.id=d.target_entity_id
+             WHERE e.id=?1 AND d.dep_kind=?2 AND target.topic_id=e.topic_id ORDER BY d.target_entity_id",
+        ).unwrap();
+        stmt.query_map(params![entity, kind], |r| {
+            assert!(r.get::<_, bool>(1)?);
+            r.get::<_, String>(0)
+        }).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert_eq!(targets(&game1.1, "ku"), ku_ids);
+    assert_eq!(targets(&game3.1, "linked_item"), [question.clone()]);
+
+    let learning = LearningService::new(b.clone());
+    let refreshed = lib.get_topic_detail(None, &topic).unwrap();
+    for lesson in refreshed.entities.iter().filter(|e| e.kind == "lesson") {
+        let slides = refreshed.entities.iter()
+            .filter(|e| e.kind == "slide" && e.parent_id.as_ref() == Some(&lesson.id))
+            .map(|e| e.id.clone()).collect::<Vec<_>>();
+        learning.complete_lesson(&format!("read-{}", lesson.id), None, &lesson.id, &slides).unwrap();
+    }
+    for chapter in refreshed.entities.iter().filter(|e| e.kind == "chapter") {
+        learning.complete_chapter_summary(&format!("summary-{}", chapter.id), None, &chapter.id).unwrap();
+    }
+    let game_session = learning.start_or_resume_session(
+        "post-apply-game", None, "topic", Some(&topic), None, "game", "practice", Some("G-T03"), None, None,
+    ).unwrap().0;
+    let game_item = game_session.items.iter().find(|item| item.entity_id == game3.1).unwrap();
+    let refreshed_game = refreshed.entities.iter().find(|entity| entity.id == game3.1).unwrap();
+    assert_eq!(Some(&game_item.revision_id), refreshed_game.current_revision_id.as_ref());
+    assert!(game_item.public_payload["options"].as_array().is_some_and(|options| options.len() >= 2));
+
+    let fresh = reprocess("again");
+    let blocked = read_game(&fresh, "G-T03");
+    let stale_ku = read_game(&fresh, "G-T01");
+    // Seed a draft and change linked targets after proposal creation.
+    lib.save_content_draft("save-game", None, &blocked.1, &serde_json::from_str(&blocked.3).unwrap()).unwrap();
+    let snapshot = || {
+        let db = b.db.lock_writer().unwrap();
+        db.query_row(
+            "SELECT json_array(
+                (SELECT COUNT(*) FROM content_revisions),
+                (SELECT COUNT(*) FROM content_dependencies),
+                (SELECT COUNT(*) FROM content_drafts),
+                (SELECT COUNT(*) FROM search_fts),
+                (SELECT COUNT(*) FROM lesson_progress),
+                (SELECT COUNT(*) FROM flashcard_schedules),
+                (SELECT COUNT(*) FROM learning_sessions),
+                (SELECT current_revision_id FROM entities WHERE id=?1),
+                (SELECT current_revision_id FROM entities WHERE id=?2),
+                (SELECT state FROM review_issues WHERE id=?3),
+                (SELECT state FROM review_issues WHERE id=?4)
+             )",
+            params![blocked.1, stale_ku.1, blocked.0, stale_ku.0], |r| r.get::<_, String>(0),
+        ).unwrap()
+    };
+    let TemplatePayload::QT01 { question: prompt, .. } = &mut question_payload else { panic!("Expected Q-T01") };
+    *prompt = "Câu hỏi có nội dung mới?".into();
+    lib.publish_content_revision("semantic-question", None, &question, "Trắc nghiệm", &question_payload).unwrap();
+    let before = snapshot();
+    let error = lib.resolve_or_dismiss_issue("apply-stale-question", None, &blocked.0, "apply").unwrap_err();
+    assert_eq!(error.code, "STALE_PROPOSAL");
+    assert_eq!(snapshot(), before);
+    {
+        let db = b.db.lock_writer().unwrap();
+        db.execute("UPDATE entities SET status='suspended' WHERE id=?1", [&question]).unwrap();
+        db.execute("UPDATE entities SET deleted_at=1 WHERE id=?1", [&ku_ids[0]]).unwrap();
+    }
+    let before = snapshot();
+    for (request, proposal) in [("apply-blocked", &blocked.0), ("apply-stale-ku", &stale_ku.0)] {
+        assert_eq!(lib.resolve_or_dismiss_issue(request, None, proposal, "apply").unwrap_err().code, "STALE_PROPOSAL");
+        assert_eq!(snapshot(), before);
+    }
+}
+
+#[test]
+fn docx_review_context_uses_extracted_offsets_and_recovers_the_exact_legacy_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = boot(dir.path());
+    let lib = LibraryService::new(b.clone());
+    let path = dir.path().join("grid.docx");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)).unwrap();
+    let grid = "<w:gridCol w:w=\"2000\"/>".repeat(1025);
+    let long = "Điện toán ".repeat(1024);
+    write!(zip, r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblGrid>{grid}</w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>{long}</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#).unwrap();
+    zip.finish().unwrap();
+    let zip_size = fs::metadata(&path).unwrap().len();
+    let topic = import(&b, path, "docx-grid", None);
+    let detail = lib.get_topic_detail(None, &topic).unwrap();
+    let source = &detail.sources[0];
+    let issue = detail.issues.iter().find(|issue| issue.reason_code == "docx_table_grid_inconsistent").unwrap();
+    let context = issue.source_context.as_ref().unwrap();
+    assert_eq!(context.source_version_id, source.id);
+    assert_eq!(context.format.as_deref(), Some("docx"));
+    use knowledge_desktop_lib::domain::types::SourceLocator;
+    let locator = context.locator.clone().unwrap();
+    let SourceLocator::TextBlock { block_id, end_byte, .. } = &locator else { panic!("DOCX block expected") };
+    assert_eq!(block_id, "docx-tbl-0");
+    assert!(*end_byte as u64 > zip_size);
+    use knowledge_desktop_lib::app_services::library_service::EditorSourceSelection;
+    lib.validate_editor_source_selection(None, &topic, &EditorSourceSelection {
+        source_version_id: source.id.clone(), locator: locator.clone(), quote: None,
+    }).unwrap();
+    assert!(lib.validate_editor_source_selection(None, &topic, &EditorSourceSelection {
+        source_version_id: source.id.clone(),
+        locator: SourceLocator::TextBlock { block_id: block_id.clone(), start_byte: 1, end_byte: 2 }, quote: None,
+    }).is_err());
+    b.db.lock_writer().unwrap().execute("UPDATE review_issues SET old_payload_json=NULL WHERE id=?1", [&issue.id]).unwrap();
+    let legacy = lib.get_topic_detail(None, &topic).unwrap().issues.into_iter()
+        .find(|candidate| candidate.id == issue.id).unwrap().source_context.unwrap();
+    assert_eq!(legacy.source_version_id, source.id);
+    assert_eq!(legacy.format.as_deref(), Some("docx"));
+    assert!(legacy.locator.is_none());
+}
+
+#[test]
+fn proposal_apply_validates_inherited_dependencies_and_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = boot(dir.path());
+    let lib = LibraryService::new(b.clone());
+    let path = dir.path().join("dependency.md");
+    fs::write(&path, "# Chương 1\n\n## Bài 1\n\nSQLite là cơ sở dữ liệu nhúng lưu trữ bảng và chỉ mục trong một tệp.\n").unwrap();
+    let topic = import(&b, path, "dependency-import", None);
+    let other_topic = lib.create_topic("other-topic", None, "Other", "", None).unwrap().0.id;
+    let (entity, base, ku, ku_revision, payload): (String, String, String, String, String) = {
+        let db = b.db.lock_writer().unwrap();
+        db.query_row(
+            "SELECT e.id, r.id, d.target_entity_id, d.target_revision_id, r.payload_json
+             FROM entities e JOIN content_revisions r ON r.id=e.current_revision_id
+             JOIN content_dependencies d ON d.owner_revision_id=r.id
+             WHERE e.topic_id=?1 AND e.kind='slide' AND d.dep_kind='ku' LIMIT 1",
+            [&topic], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).unwrap()
+    };
+    let template: TemplatePayload = serde_json::from_str(&payload).unwrap();
+    lib.save_content_draft("dependency-draft", None, &entity, &template).unwrap();
+    {
+        let db = b.db.lock_writer().unwrap();
+        db.execute(
+            "INSERT INTO review_issues (id,topic_id,target_entity_id,target_revision_id,kind,reason_code,title,detail,proposed_payload_json,created_at,updated_at)
+             VALUES ('dependency-proposal',?1,?2,?3,'proposal','reprocess_proposal','Proposal','Update',?4,0,0)",
+            params![topic, entity, base, payload],
+        ).unwrap();
+    }
+    let snapshot = || {
+        let db = b.db.lock_writer().unwrap();
+        db.query_row(
+            "SELECT json_array(
+               (SELECT json_array(current_revision_id, recall_revision_id, status) FROM entities WHERE id=?1),
+               (SELECT COUNT(*) FROM content_revisions),
+               (SELECT COUNT(*) FROM content_dependencies),
+               (SELECT json_array(id,base_revision_id,payload_json,source_ref_ids_json) FROM content_drafts WHERE entity_id=?1),
+               (SELECT source_ref_ids_json FROM content_revisions WHERE id=?2),
+               (SELECT COUNT(*) FROM source_references),
+               (SELECT COUNT(*) FROM search_fts),
+               (SELECT COUNT(*) FROM lesson_progress),
+               (SELECT COUNT(*) FROM flashcard_schedules),
+               (SELECT COUNT(*) FROM learning_sessions),
+               (SELECT state FROM review_issues WHERE id='dependency-proposal')
+             )",
+            params![entity, base], |r| r.get::<_, String>(0),
+        ).unwrap()
+    };
+    for variant in ["suspended", "deleted", "different-topic", "stale-revision", "cycle"] {
+        {
+            let db = b.db.lock_writer().unwrap();
+            db.execute("UPDATE entities SET status=?1,deleted_at=?2,topic_id=?3 WHERE id=?4",
+                params![if variant == "suspended" { "suspended" } else { "valid" },
+                    (variant=="deleted").then_some(1), if variant=="different-topic" { &other_topic } else { &topic }, ku],
+            ).unwrap();
+            db.execute("UPDATE content_dependencies SET target_revision_id=?1 WHERE owner_revision_id=?2 AND target_entity_id=?3",
+                params![if variant=="stale-revision" { &base } else { &ku_revision }, base, ku],
+            ).unwrap();
+            if variant=="cycle" {
+                db.execute("INSERT INTO content_dependencies VALUES (?1,?2,?3,'ku')", params![ku_revision,entity,base]).unwrap();
+            }
+        }
+        let before = snapshot();
+        let error = lib.resolve_or_dismiss_issue(&format!("reject-{variant}"), None, "dependency-proposal", "apply").unwrap_err();
+        assert_eq!(error.code, "STALE_PROPOSAL", "{variant}");
+        assert_eq!(snapshot(), before, "{variant}");
+    }
+    {
+        let db = b.db.lock_writer().unwrap();
+        db.execute("DELETE FROM content_dependencies WHERE owner_revision_id=?1 AND target_entity_id=?2", params![ku_revision,entity]).unwrap();
+        db.execute("INSERT INTO content_revisions (id,entity_id,base_revision_id,origin,revision_class,title,payload_json,payload_hash,semantic_hash,source_ref_ids_json,created_at)
+                    SELECT 'ku-cosmetic',entity_id,id,origin,'cosmetic',title,payload_json,payload_hash,semantic_hash,source_ref_ids_json,1 FROM content_revisions WHERE id=?1", [&ku_revision]).unwrap();
+        db.execute("UPDATE entities SET current_revision_id='ku-cosmetic',recall_revision_id=?1 WHERE id=?2", params![ku_revision,ku]).unwrap();
+    }
+    lib.resolve_or_dismiss_issue("compatible-recall", None, "dependency-proposal", "apply").unwrap();
+    let detail = lib.get_topic_detail(None, &topic).unwrap();
+    let published = detail.entities.iter().find(|e| e.id == entity).unwrap();
+    assert_ne!(published.current_revision_id.as_deref(), Some(base.as_str()));
+    let db = b.db.lock_writer().unwrap();
+    let linked: (String, String, bool) = db.query_row(
+        "SELECT d.target_entity_id,d.target_revision_id,r.source_ref_ids_json=old.source_ref_ids_json
+         FROM content_revisions r JOIN content_dependencies d ON d.owner_revision_id=r.id
+         JOIN content_revisions old ON old.id=r.base_revision_id
+         WHERE r.id=?1 AND d.target_entity_id=?2",
+        params![published.current_revision_id,ku], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(linked, (ku, ku_revision, true));
+}
+
+#[test]
+fn reprocess_ignores_ambiguous_practice_updates_but_resolves_their_game_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = boot(dir.path());
+    let lib = LibraryService::new(b.clone());
+    let imp = ImportService::new(b.clone());
+    let path = dir.path().join("multi-reference.md");
+    fs::write(&path, "# Chương 1. Thuật ngữ\n\n## Khái niệm\n\nPrompt là chỉ dẫn đầu vào giúp định hướng mô hình AI tạo kết quả chính xác.\n\nContext là thông tin nền giúp mô hình hiểu rõ phạm vi và yêu cầu nhiệm vụ.\n\nOutput là kết quả đầu ra được định dạng theo mong muốn của người dùng.\n").unwrap();
+    let topic = import(&b, path, "multi-ref-import", None);
+    let source = lib.get_topic_detail(None, &topic).unwrap().sources.remove(0).id;
+    let (first, second, control) = {
+        let db = b.db.lock_writer().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT e.id,r.id,r.source_ref_ids_json FROM entities e JOIN content_revisions r ON r.id=e.current_revision_id
+             WHERE e.topic_id=?1 AND e.template_id='Q-T01' ORDER BY e.sort_order,e.id"
+        ).unwrap();
+        let ids = stmt.query_map([&topic], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
+            .unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert!(ids.len() >= 3);
+        (ids[0].clone(), ids[1].clone(), ids[2].clone())
+    };
+    let mut references: Vec<String> = serde_json::from_str(&first.2).unwrap();
+    references.extend(serde_json::from_str::<Vec<String>>(&second.2).unwrap());
+    for reverse in [false, true] {
+        let revision = format!("multi-{reverse}");
+        if reverse { references.reverse(); }
+        {
+            let db = b.db.lock_writer().unwrap();
+            db.execute(
+                "INSERT INTO content_revisions (id,entity_id,base_revision_id,origin,revision_class,title,payload_json,payload_hash,semantic_hash,source_ref_ids_json,created_at)
+                 SELECT ?1,entity_id,id,origin,revision_class,title,payload_json,payload_hash,semantic_hash,?2,0
+                 FROM content_revisions WHERE id=?3",
+                params![revision, serde_json::to_string(&references).unwrap(), first.1],
+            ).unwrap();
+            db.execute("UPDATE entities SET current_revision_id=?1,recall_revision_id=?1 WHERE id=?2", params![revision,first.0]).unwrap();
+            db.execute("UPDATE entities SET deleted_at=1 WHERE id=?1", [&second.0]).unwrap();
+        }
+        let ids = imp.reprocess_document_with_options(&format!("practice-{reverse}"),None,&topic,Some(&source),None,false,true).unwrap().0;
+        let db = b.db.lock_writer().unwrap();
+        let (ambiguous, unique, game, slides): (i64,i64,i64,i64) = db.query_row(
+            "SELECT
+               COUNT(*) FILTER (WHERE e.id=?2),
+               COUNT(*) FILTER (WHERE e.id=?3 AND i.target_revision_id=?4),
+               COUNT(*) FILTER (WHERE e.template_id='G-T03' AND json_extract(i.proposed_payload_json,'$.question_ref')=?2),
+               COUNT(*) FILTER (WHERE e.kind='slide')
+             FROM review_issues i JOIN entities e ON e.id=i.target_entity_id
+             WHERE i.id IN (SELECT value FROM json_each(?1))",
+            params![serde_json::to_string(&ids).unwrap(),first.0,control.0,control.1],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).unwrap();
+        assert_eq!((ambiguous, unique, game, slides), (0, 1, 2, 0));
+        let actual: String = db.query_row("SELECT current_revision_id FROM entities WHERE id=?1",[&first.0],|r|r.get(0)).unwrap();
+        assert_eq!(actual, revision);
+    }
 }

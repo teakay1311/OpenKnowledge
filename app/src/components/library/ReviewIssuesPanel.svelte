@@ -1,6 +1,7 @@
 <script lang="ts">
   import { translateUi } from '../../lib/i18n';
   import { settingsStore } from '../../lib/stores/settings.svelte';
+  const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import { untrack } from 'svelte';
   import SidePanel from '../primitives/SidePanel.svelte';
@@ -13,16 +14,18 @@
     issues: readonly ReviewIssueItem[];
     onOpenEditor: (issue: ReviewIssueItem) => void;
     onDismissProposal?: (issue: ReviewIssueItem) => Promise<void>;
+    onResolveIssue?: (issue: ReviewIssueItem, action: 'resolve' | 'dismiss') => Promise<void>;
     onApplySelected: (ids: string[]) => void;
     onClose: () => void;
   }
 
-  let { issues, onOpenEditor, onDismissProposal, onApplySelected, onClose }: Props = $props();
+  let { issues, onOpenEditor, onDismissProposal, onResolveIssue, onApplySelected, onClose }: Props = $props();
 
   let typeFilter = $state('all');
   let reasonFilter = $state('all');
   let selectedIds = $state<string[]>([]);
   let dismissingId = $state<string | null>(null);
+  let resolvingId = $state<string | null>(null);
   let comparingId = $state<string | null>(null);
   let initialized = false;
 
@@ -51,6 +54,7 @@
         return code.startsWith('low_ocr_confidence_')
           || code === 'unreadable_scan_page'
           || code === 'markdown_table_limit'
+          || code === 'docx_table_grid_inconsistent'
           || i.reason.toLowerCase().includes('ocr')
           || i.reason.toLowerCase().includes('trích');
       }
@@ -65,6 +69,13 @@
     dismissingId = issue.id;
     try { await onDismissProposal(issue); }
     finally { dismissingId = null; }
+  }
+
+  async function resolveIssue(issue: ReviewIssueItem, action: 'resolve' | 'dismiss') {
+    if (!onResolveIssue || resolvingId) return;
+    resolvingId = issue.id;
+    try { await onResolveIssue(issue, action); }
+    finally { resolvingId = null; }
   }
 
   function toggleSelect(id: string) {
@@ -141,6 +152,28 @@
             </Button>
           {/if}
         {:else}
+          {#if onResolveIssue}
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={Boolean(resolvingId)}
+              actionId="UI-015.resolve"
+              entityId={issue.id}
+              onclick={() => void resolveIssue(issue, 'resolve')}
+            >
+              {isEn ? 'Resolve' : 'Đã xử lý'}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={Boolean(resolvingId)}
+              actionId="UI-015.dismiss"
+              entityId={issue.id}
+              onclick={() => void resolveIssue(issue, 'dismiss')}
+            >
+              {isEn ? 'Dismiss' : 'Bỏ qua'}
+            </Button>
+          {/if}
           <Button
             variant="secondary"
             size="sm"

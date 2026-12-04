@@ -27,6 +27,19 @@ it('P1-03 user cannot bulk apply a non-proposal from the panel', async () => {
  console.log('P1-03 non-proposal cannot be included in bulk apply');
 });
 
+it('Audit #2 closes a non-proposal issue as resolved or dismissed', async () => {
+ const resolve = vi.fn().mockResolvedValue(undefined);
+ render(ReviewIssuesPanel, {
+   issues: [{ id: 'wrong', kind: 'flashcard', title: 'Wrong answer', reason: 'answer_wrong' }],
+   onApplySelected: vi.fn(), onOpenEditor: vi.fn(), onResolveIssue: resolve, onClose: vi.fn(),
+ });
+ await fireEvent.click(screen.getByRole('button', { name: /Đã xử lý/ }));
+ await fireEvent.click(screen.getByRole('button', { name: /Bỏ qua/ }));
+ expect(resolve.mock.calls.map(([issue, action]) => [issue.id, action])).toEqual([
+   ['wrong', 'resolve'], ['wrong', 'dismiss'],
+ ]);
+});
+
 it('P1-06 checks precisely the reported error catalog coverage and fallback',()=>{
  const codes=['SESSION_LEASE_CONFLICT','SESSION_VERSION_CONFLICT','SESSION_NOT_FOUND','JOB_NOT_FOUND','SETTINGS_SAVE_FAILED','SEARCH_CURSOR_STALE','INVALID_DRAFT','INVALID_LOCATOR','IDEMPOTENCY_CONFLICT','CONFLICT','DATA_CONSISTENCY_ERROR','SCHEDULER_ERROR','SOURCE_CHANGED_DURING_COPY','CANCELLED','PAUSED','RESTORE_RECOVERY_REQUIRED'];
  const raw='diagnostic from backend';

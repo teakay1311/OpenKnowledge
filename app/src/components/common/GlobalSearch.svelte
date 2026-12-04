@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { registerModal } from '../../lib/ui/modal-stack';
+  import { isTopModal, registerModal } from '../../lib/ui/modal-stack';
   import { onMount } from 'svelte';
   import Icon from '../primitives/Icon.svelte';
   import { normalizeSearchText } from '../../lib/i18n';
@@ -207,13 +207,22 @@
     }
   }
 
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented || !isTopModal(backdropEl)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    onClose();
+  }
+
   onMount(() => {
     if (inlinePreview) return;
     const previousFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const releaseModal = backdropEl ? registerModal(backdropEl) : () => {};
+    window.addEventListener('keydown', handleWindowKeydown, true);
     inputEl?.focus();
     return () => {
+      window.removeEventListener('keydown', handleWindowKeydown, true);
       releaseModal();
       if (previousFocused && document.contains(previousFocused) && !previousFocused.closest('[inert]')) {
         previousFocused.focus();

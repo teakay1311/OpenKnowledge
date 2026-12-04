@@ -77,10 +77,27 @@ export interface ReviewIssueProjection {
   source_label?: string | null;
   source_context?: {
     source_version_id: string;
+    format?: string | null;
     locator?:
       | { kind: 'pdf_page'; page: number; rects: [number, number, number, number][]; block_id?: string }
       | { kind: 'text_block'; block_id: string; start_byte: number; end_byte: number };
   } | null;
+}
+
+export type EditorSourceLocator =
+  | { kind: 'pdf_page'; page: number; rects: [number, number, number, number][]; block_id?: string }
+  | { kind: 'text_block'; block_id: string; start_byte: number; end_byte: number }
+  | { kind: 'json_pointer'; pointer: string };
+
+export interface EditorSourceSelection {
+  source_version_id: string;
+  locator: EditorSourceLocator;
+  quote?: string | null;
+}
+
+export interface EditorSourceBlock {
+  locator: EditorSourceLocator;
+  preview: string;
 }
 
 export interface TopicProjection {
@@ -1071,8 +1088,14 @@ export function mapTopicProjectionToTopicItem(proj: TopicProjection, locale: Loc
     ...(iss.source_context ? {
       sourceContext: {
         sourceVersionId: iss.source_context.source_version_id,
-        format: iss.source_context.locator?.kind === 'pdf_page' ? 'pdf' : 'markdown',
+        format: iss.source_context.locator?.kind === 'pdf_page'
+          ? 'pdf'
+          : (iss.source_context.format === 'docx' || iss.source_context.format === 'text'
+            ? iss.source_context.format
+            : 'markdown'),
         page: iss.source_context.locator?.kind === 'pdf_page' ? iss.source_context.locator.page : 1,
+        ...(iss.source_context.format === 'docx' && iss.source_context.locator?.kind === 'text_block'
+          ? { locator: iss.source_context.locator } : {}),
       },
     } : {}),
     // Keep linked entity id accessible via ReviewIssueItem extended prop or lookup
@@ -1217,8 +1240,20 @@ export const ipcCommands = {
     invokeUnwrap<TaskJobView>('cancel_job', { jobId }, { includeGeneration: false }),
   hideTaskReceipt: (jobId: string) =>
     invokeUnwrap<boolean>('hide_task_receipt', { jobId }, { includeGeneration: false }),
-  reprocessDocument: (topicId: string, sourceVersionId?: string | null, password: string | null = null) =>
-    invokeUnwrap<string[]>('reprocess_document', { topicId, sourceVersionId: sourceVersionId ?? null, password }),
+  reprocessDocument: (
+    topicId: string,
+    sourceVersionId?: string | null,
+    password: string | null = null,
+    includeSlides = true,
+    includePractice = true,
+  ) =>
+    invokeUnwrap<string[]>('reprocess_document', {
+      topicId,
+      sourceVersionId: sourceVersionId ?? null,
+      password,
+      includeSlides,
+      includePractice,
+    }),
 
   // Library, Editor, Review & Source Viewer
   listFolders: () => invokeUnwrap<FolderProjection[]>('list_folders'),
@@ -1272,10 +1307,28 @@ export const ipcCommands = {
     invokeUnwrap<Record<string, unknown> | null>('load_content_draft', {
       entityId, ...(expectedRevisionId ? { expectedRevisionId } : {}),
     }),
-  saveContentDraft: (entityId: string, payload: Record<string, unknown>, expectedRevisionId?: string | null) =>
-    invokeUnwrap<string>('save_content_draft', { entityId, payload, ...(expectedRevisionId ? {expectedRevisionId} : {}) }),
-  publishContentRevision: (entityId: string, title: string, payload: Record<string, unknown>, expectedRevisionId?: string | null) =>
-    invokeUnwrap<EntityNodeProjection>('publish_content_revision', { entityId, title, payload, ...(expectedRevisionId ? {expectedRevisionId} : {}) }),
+  loadContentEditorDraft: (entityId: string, expectedRevisionId: string) =>
+    invokeUnwrap<{ payload: Record<string, unknown>; source_refs: EditorSourceSelection[] } | null>(
+      'load_content_editor_draft', { entityId, expectedRevisionId },
+    ),
+  editorSourceBlocks: (topicId: string, sourceVersionId: string) =>
+    invokeUnwrap<EditorSourceBlock[]>('editor_source_blocks', { topicId, sourceVersionId }),
+  validateEditorSourceSelection: (topicId: string, selection: EditorSourceSelection) =>
+    invokeUnwrap<null>('validate_editor_source_selection', { topicId, selection }),
+  saveContentDraft: (
+    entityId: string, payload: Record<string, unknown>, expectedRevisionId?: string | null,
+    sourceSelections?: EditorSourceSelection[],
+  ) => invokeUnwrap<string>('save_content_draft', {
+    entityId, payload, ...(expectedRevisionId ? { expectedRevisionId } : {}),
+    ...(sourceSelections?.length ? { sourceSelections } : {}),
+  }),
+  publishContentRevision: (
+    entityId: string, title: string, payload: Record<string, unknown>, expectedRevisionId?: string | null,
+    sourceSelections?: EditorSourceSelection[],
+  ) => invokeUnwrap<EntityNodeProjection>('publish_content_revision', {
+    entityId, title, payload, ...(expectedRevisionId ? { expectedRevisionId } : {}),
+    ...(sourceSelections?.length ? { sourceSelections } : {}),
+  }),
   createPracticeEntity: (
     topicId: string,
     parentId: string | null,
@@ -1290,7 +1343,7 @@ export const ipcCommands = {
     }),
   detachSource: (topicId: string, sourceVersionId: string) =>
     invokeUnwrap<boolean>('detach_source', { topicId, sourceVersionId }),
-  resolveReviewIssue: (issueId: string, action: 'apply' | 'dismiss') =>
+  resolveReviewIssue: (issueId: string, action: 'apply' | 'resolve' | 'dismiss') =>
     invokeUnwrap<boolean>('resolve_review_issue', { issueId, action }),
   renderSourcePage: (sourceVersionId: string, page: number, scalePercent = 100, password: string | null = null) =>
     invokeUnwrap<SourcePageRender>('render_source_page', { sourceVersionId, page, scalePercent, password }),

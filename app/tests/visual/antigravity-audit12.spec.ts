@@ -75,6 +75,7 @@ async function openTopic(page: Page, variant: 'default' | 'protected' | 'catalog
             list_folders: [],
             record_topic_access: true,
             load_content_draft: null,
+            load_content_editor_draft: null,
             save_content_draft: 'fixture-draft',
             publish_content_revision: true,
             complete_lesson: true,

@@ -1372,6 +1372,17 @@ impl ImportService {
         &self, request_id: &str, generation: Option<&str>, topic_id: &str,
         source_version_id: Option<&str>, password: Option<&str>,
     ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
+        self.reprocess_document_with_options(request_id, generation, topic_id, source_version_id, password, true, true)
+    }
+
+    pub fn reprocess_document_with_options(
+        &self, request_id: &str, generation: Option<&str>, topic_id: &str,
+        source_version_id: Option<&str>, password: Option<&str>,
+        include_slides: bool, include_practice: bool,
+    ) -> Result<(Vec<Id>, Vec<EventEnvelope<Value>>), DomainError> {
+        if !include_slides && !include_practice {
+            return Err(DomainError::invalid_input("include_slides", "Chọn ít nhất một loại nội dung để tổng hợp lại."));
+        }
         self.boot.require_ready_for_mutation()?;
         let (_, src_info) = self.boot.db.with_read(generation, |conn, _| {
             let alive: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM topics WHERE id=?1 AND deleted_at IS NULL)",[topic_id],|r|r.get(0))
@@ -1428,16 +1439,22 @@ impl ImportService {
             request_id,
             generation,
             "reprocess_document",
-            &json!({ "topic_id": topic_id, "source_version_id": source_version_id }),
+            &json!({ "topic_id": topic_id, "source_version_id": source_version_id,
+                     "include_slides": include_slides, "include_practice": include_practice }),
             |ctx| {
                 let alive: bool = ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM topics t JOIN topic_documents td ON td.topic_id=t.id WHERE t.id=?1 AND t.deleted_at IS NULL AND td.source_version_id=?2 AND td.detached_at IS NULL)",params![topic_id,&sv_id],|r|r.get(0))
                     .map_err(|e|DomainError::new("READ_FAILED",e.to_string(),true))?;
                 if !alive { return Err(DomainError::not_found("CONTENT_NOT_FOUND","Chủ đề hoặc liên kết nguồn không còn tồn tại.")); }
                 // PDF/Markdown synthesis can change the number of slides. Match by
                 // the saved source locator before creating a proposal for an existing slide.
-                let candidates = synth.chapters.iter().flat_map(|ch| &ch.lessons)
+                let slide_candidates = synth.chapters.iter().flat_map(|ch| &ch.lessons)
                     .flat_map(|lesson| &lesson.slides).collect::<Vec<_>>();
-                let targets = if matches!(fmt, DocumentFormat::Pdf | DocumentFormat::Markdown) {
+                let practice_candidates = synth.flashcards.iter()
+                    .map(|item| ("flashcard", item))
+                    .chain(synth.questions.iter().map(|item| ("question", item)))
+                    .chain(synth.games.iter().map(|item| ("game_content", item)))
+                    .collect::<Vec<_>>();
+                let targets = if matches!(fmt, DocumentFormat::Pdf | DocumentFormat::Docx | DocumentFormat::Markdown | DocumentFormat::Text) {
                     let mut stmt = ctx.tx.prepare(
                         "SELECT DISTINCT e.id, r.id, r.payload_json, sr.locator_json
                          FROM entities e JOIN content_revisions r ON r.id=e.current_revision_id AND r.entity_id=e.id
@@ -1467,7 +1484,7 @@ impl ImportService {
                     }
                     let mut by_entity = HashMap::new();
                     let mut matches = Vec::new();
-                    for candidate in candidates {
+                    for candidate in slide_candidates {
                         let locator = reprocess_locator_key(&candidate.locator)
                             .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
                         if let Some(Some(target)) = by_locator.get(&locator) {
@@ -1499,30 +1516,123 @@ impl ImportService {
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
-                    candidates.into_iter().zip(slides).collect()
+                    slide_candidates.into_iter().zip(slides).collect()
                 };
 
+                let practice_targets = if include_practice {
+                    let mut stmt = ctx.tx.prepare(
+                        "SELECT e.id, r.id, r.payload_json, e.kind, e.template_id, sr.locator_json
+                         FROM entities e JOIN content_revisions r ON r.id=e.current_revision_id AND r.entity_id=e.id
+                         JOIN json_each(CASE WHEN json_valid(r.source_ref_ids_json) THEN r.source_ref_ids_json ELSE '[]' END) ref
+                         JOIN source_references sr ON sr.id=ref.value
+                         WHERE e.topic_id=?1 AND e.kind IN ('flashcard','question','game_content') AND e.deleted_at IS NULL
+                           AND sr.source_version_id=?2 AND sr.availability='available'",
+                    ).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let rows = stmt.query_map(params![topic_id, &sv_id], |r| {
+                        Ok((r.get::<_, String>(5)?, (r.get::<_, String>(0)?, Some(r.get(1)?), r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)))
+                    }).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                    let mut by_key: HashMap<String, Option<(String, Option<String>, String)>> = HashMap::new();
+                    for row in rows {
+                        let (locator, target) = row.map_err(|e| DomainError::new("READ_FAILED", e.to_string(), true))?;
+                        let Some(locator) = (if fmt == DocumentFormat::Pdf {
+                            read_pdf_locator_exact(&locator)
+                        } else {
+                            serde_json::from_str::<SourceLocator>(&locator).ok()
+                        }) else { continue };
+                        let key = format!("{}:{}:{}", reprocess_locator_key(&locator)
+                            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?,
+                            target.3, target.4.as_deref().unwrap_or(""));
+                        by_key.entry(key).and_modify(|entry| {
+                            if entry.as_ref().is_some_and(|(entity, _, _)| entity != &target.0) { *entry = None; }
+                        }).or_insert(Some((target.0, target.1, target.2)));
+                    }
+                    let mut source_counts: HashMap<String, usize> = HashMap::new();
+                    for (kind, item) in &practice_candidates {
+                        let key = format!("{}:{}:{}", reprocess_locator_key(&item.locator)
+                            .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?,
+                            kind, item.payload.template_id());
+                        *source_counts.entry(key).or_insert(0) += 1;
+                    }
+                    practice_candidates.into_iter().filter_map(|(kind, item)| {
+                        let key = format!("{}:{}:{}", reprocess_locator_key(&item.locator).ok()?, kind, item.payload.template_id());
+                        if source_counts.get(&key) != Some(&1) { return None; }
+                        let target = by_key.get(&key)?.clone()?;
+                        Some((item, target))
+                    }).collect::<Vec<_>>()
+                } else { Vec::new() };
+
+                let remapped_questions: HashMap<_, _> = practice_targets.iter()
+                    .filter(|(item, _)| item.payload.template_id() == "Q-T01")
+                    .map(|(item, (entity, _, _))| (item.id.as_str(), entity.as_str()))
+                    .collect();
+                let mut practice_by_entity = HashMap::new();
+                for (_, (entity, _, _)) in &practice_targets {
+                    *practice_by_entity.entry(entity.as_str()).or_insert(0) += 1;
+                }
+                let kus: HashMap<_, _> = synth.chapters.iter().flat_map(|chapter| &chapter.lessons)
+                    .flat_map(|lesson| &lesson.kus).map(|ku| (ku.id.as_str(), ku)).collect();
+                let mut dependency_matches = HashMap::new();
                 let now = WriteContext::now_ms();
                 let mut pids = Vec::new();
-                for (sl, (target_eid, target_rev, old_payload)) in targets {
+                let selected = targets.into_iter().filter(|_| include_slides)
+                    .map(|(item, target)| (item.title.as_str(), &item.payload, &item.locator, target))
+                    .chain(practice_targets.iter()
+                        .filter(|(_, (entity, _, _))| practice_by_entity.get(entity.as_str()) == Some(&1))
+                        .map(|(item, target)| (item.title.as_str(), &item.payload, &item.locator, target.clone())));
+                'proposals: for (title, payload, locator, (target_eid, target_rev, old_payload)) in selected {
+                    let mut payload = payload.clone();
+                    let mut dependencies = Vec::new();
+                    match &mut payload {
+                        TemplatePayload::GT03 { question_ref: Some(reference), .. } => {
+                            let Some(&question) = remapped_questions.get(reference.as_str()) else { continue; };
+                            let key = ProposalDependencyKey::new(&sv_id, locator, "question", "Q-T01", None)?;
+                            let Some(found) = find_proposal_dependency(&ctx.tx, topic_id, &key)? else { continue; };
+                            if found.entity_id != question { continue; }
+                            *reference = found.entity_id.clone();
+                            dependencies.push(found);
+                        }
+                        TemplatePayload::GT01 { pairs, .. } => {
+                            for reference in pairs.iter_mut().flat_map(|pair| &mut pair.dependency_refs) {
+                                let Some(ku) = kus.get(reference.as_str()) else { continue 'proposals; };
+                                let dependency = if let Some(found) = dependency_matches.get(&ku.id) {
+                                    found
+                                } else {
+                                    let statement = canonical_json_sha256(&json!({ "statement": ku.statement }));
+                                    let key = ProposalDependencyKey::new(&sv_id, &ku.locator, "ku", "", Some(statement))?;
+                                    let Some(found) = find_proposal_dependency(&ctx.tx, topic_id, &key)? else { continue 'proposals; };
+                                    dependency_matches.entry(ku.id.clone()).or_insert(found)
+                                };
+                                *reference = dependency.entity_id.clone();
+                                if !dependencies.contains(dependency) {
+                                    dependencies.push(dependency.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let proposed_payload = serde_json::to_string(&payload).unwrap();
+                    let dependency_json = (!dependencies.is_empty())
+                        .then(|| serde_json::to_string(&dependencies).unwrap());
                     let pid = Uuid::new_v4().to_string();
                     let Some(target_rev) = target_rev else { continue };
                     ctx.tx
                         .execute(
                             "INSERT INTO review_issues
-                             (id, topic_id, target_entity_id, target_revision_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at)
-                             VALUES (?1, ?2, ?3, ?4, 'proposal', 'reprocess_proposal', ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?10)",
+                             (id, topic_id, target_entity_id, target_revision_id, kind, reason_code, title, detail, state, old_payload_json, proposed_payload_json, source_label, created_at, updated_at, proposal_dependencies_json)
+                             VALUES (?1, ?2, ?3, ?4, 'proposal', 'reprocess_proposal', ?5, ?6, 'open', ?7, ?8, ?9, ?10, ?10, ?11)",
                             params![
                                 &pid,
                                 topic_id,
                                 target_eid,
                                 target_rev,
-                                format!("Đề xuất cập nhật: {}", sl.title),
+                                format!("Đề xuất cập nhật: {}", title),
                                 "Đề xuất tổng hợp lại từ tài liệu nguồn. Nội dung bạn đã sửa vẫn được bảo vệ cho tới khi áp dụng.",
                                 old_payload,
-                                serde_json::to_string(&sl.payload).unwrap(),
+                                proposed_payload,
                                 &filename,
-                                now
+                                now,
+                                dependency_json,
                             ],
                         )
                         .map_err(|e| DomainError::new("COMMIT_FAILED", e.to_string(), true))?;
@@ -2203,6 +2313,109 @@ fn reprocess_locator_key(locator: &SourceLocator) -> serde_json::Result<String> 
     serde_json::to_string(locator)
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct ProposalDependencyKey {
+    source_version: String,
+    locator: String,
+    kind: String,
+    template: String,
+    statement_hash: Option<String>,
+}
+
+impl ProposalDependencyKey {
+    fn new(
+        source_version: &str, locator: &SourceLocator, kind: &str, template: &str,
+        statement_hash: Option<String>,
+    ) -> Result<Self, DomainError> {
+        Ok(Self {
+            source_version: source_version.into(),
+            locator: reprocess_locator_key(locator)
+                .map_err(|error| DomainError::new("READ_FAILED", error.to_string(), false))?,
+            kind: kind.into(), template: template.into(), statement_hash,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct ProposalDependency {
+    key: ProposalDependencyKey,
+    entity_id: String,
+    semantic_hash: String,
+}
+
+fn find_proposal_dependency(
+    tx: &rusqlite::Connection, topic: &str, key: &ProposalDependencyKey,
+) -> Result<Option<ProposalDependency>, DomainError> {
+    let read_error = |error: rusqlite::Error| DomainError::new("READ_FAILED", error.to_string(), true);
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT e.id, COALESCE(recall.semantic_hash, r.semantic_hash), sr.locator_json, e.status,
+                EXISTS(SELECT 1 FROM review_issues i WHERE i.target_entity_id=e.id AND i.state='open'
+                  AND i.reason_code IN ('incorrect','bad-answer','knowledge_wrong','answer_wrong'))
+         FROM entities e
+         JOIN content_revisions r ON r.id=e.current_revision_id AND r.entity_id=e.id
+         LEFT JOIN content_revisions recall ON recall.id=e.recall_revision_id AND recall.entity_id=e.id
+         JOIN json_each(CASE WHEN json_valid(r.source_ref_ids_json) THEN r.source_ref_ids_json ELSE '[]' END) ref
+         JOIN source_references sr ON sr.id=ref.value
+         JOIN topic_documents td ON td.topic_id=e.topic_id AND td.source_version_id=sr.source_version_id
+         WHERE e.topic_id=?1 AND e.deleted_at IS NULL AND e.kind=?2
+           AND COALESCE(e.template_id,'')=?3 AND sr.source_version_id=?4
+           AND sr.availability='available' AND td.detached_at IS NULL
+           AND (?5 IS NULL OR r.semantic_hash=?5)",
+    ).map_err(read_error)?;
+    let mut rows = statement.query(params![topic, key.kind, key.template, key.source_version, key.statement_hash])
+        .map_err(read_error)?;
+    let mut found: Option<(ProposalDependency, bool)> = None;
+    while let Some(row) = rows.next().map_err(read_error)? {
+        let raw: String = row.get(2).map_err(read_error)?;
+        let locator = read_pdf_locator_exact(&raw).or_else(|| serde_json::from_str(&raw).ok());
+        if locator.and_then(|value| reprocess_locator_key(&value).ok()).as_ref() != Some(&key.locator) {
+            continue;
+        }
+        let entity_id: String = row.get(0).map_err(read_error)?;
+        if let Some((previous, _)) = &found {
+            if previous.entity_id != entity_id { return Ok(None); }
+            continue;
+        }
+        let status: String = row.get(3).map_err(read_error)?;
+        let blocked: bool = row.get(4).map_err(read_error)?;
+        found = Some((ProposalDependency {
+            key: key.clone(), entity_id, semantic_hash: row.get(1).map_err(read_error)?,
+        }, status == "valid" && !blocked));
+    }
+    Ok(found.and_then(|(dependency, available)| available.then_some(dependency)))
+}
+
+pub(crate) fn validate_proposal_dependencies(
+    tx: &rusqlite::Connection, topic: &str, payload: &TemplatePayload, snapshot: Option<&str>,
+) -> Result<Option<Vec<Id>>, DomainError> {
+    let stale = || DomainError::conflict(
+        "STALE_PROPOSAL", "Nội dung liên kết đã thay đổi. Hãy tổng hợp lại để nhận đề xuất mới.", None,
+    );
+    let (kind, mut ids) = match payload {
+        TemplatePayload::GT03 { question_ref: Some(id), .. } => ("question", vec![id.clone()]),
+        TemplatePayload::GT01 { pairs, .. } => (
+            "ku", pairs.iter().flat_map(|pair| pair.dependency_refs.iter().cloned()).collect(),
+        ),
+        _ => return Ok(None),
+    };
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() { return Ok(None); }
+    let dependencies: Vec<ProposalDependency> = snapshot
+        .and_then(|raw| serde_json::from_str(raw).ok()).ok_or_else(stale)?;
+    let mut saved: Vec<_> = dependencies.iter().map(|dependency| dependency.entity_id.clone()).collect();
+    saved.sort();
+    if saved != ids { return Err(stale()); }
+    for dependency in dependencies {
+        if dependency.key.kind != kind
+            || find_proposal_dependency(tx, topic, &dependency.key)?.as_ref() != Some(&dependency)
+        {
+            return Err(stale());
+        }
+    }
+    Ok((kind == "ku").then_some(ids))
+}
+
 fn ready_source_size(conn: &rusqlite::Connection, sha: &str) -> Result<Option<u64>, DomainError> {
     conn.query_row(
         "SELECT byte_length FROM source_blobs WHERE sha256 = ?1 AND state = 'ready'",
@@ -2773,7 +2986,7 @@ mod tests {
             refs
         };
         assert_eq!(refs.len(), 2);
-        let (proposals, _) = svc.reprocess_document("reordered", None, topic, None).unwrap();
+        let (proposals, _) = svc.reprocess_document_with_options("reordered", None, topic, None, None, true, false).unwrap();
         assert_eq!(proposals.len(), 2);
         {
             let conn = boot.db.lock_writer().unwrap();
@@ -2786,14 +2999,14 @@ mod tests {
             }
             conn.execute("UPDATE source_references SET locator_json=?1 WHERE id=?2", params![refs[0].3, refs[1].2]).unwrap();
         }
-        let (ambiguous, _) = svc.reprocess_document("ambiguous", None, topic, None).unwrap();
+        let (ambiguous, _) = svc.reprocess_document_with_options("ambiguous", None, topic, None, None, true, false).unwrap();
         assert!(ambiguous.is_empty());
         {
             let conn = boot.db.lock_writer().unwrap();
             conn.execute("UPDATE source_references SET availability='missing' WHERE id IN (?1,?2)",
                 params![refs[0].2, refs[1].2]).unwrap();
         }
-        let (missing, _) = svc.reprocess_document("missing", None, topic, None).unwrap();
+        let (missing, _) = svc.reprocess_document_with_options("missing", None, topic, None, None, true, false).unwrap();
         assert!(missing.is_empty());
         let conn = boot.db.lock_writer().unwrap();
         for (entity, revision, _, _) in &refs {

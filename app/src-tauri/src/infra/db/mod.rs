@@ -34,6 +34,18 @@ pub const SOURCE_BLOB_IN_USE_PREDICATE: &str = "(
         WHERE dv.blob_sha256 = sb.sha256
     )
     OR EXISTS (
+        SELECT 1 FROM document_versions dv
+        JOIN source_references sr ON sr.source_version_id = dv.id
+        JOIN content_drafts d ON d.entity_id IN (
+            SELECT e.id FROM entities e
+            JOIN topics t ON t.id = e.topic_id AND t.deleted_at IS NULL
+            WHERE e.deleted_at IS NULL
+        )
+        JOIN json_each(CASE WHEN json_valid(d.source_ref_ids_json) THEN d.source_ref_ids_json ELSE '[]' END) je
+          ON je.value = sr.id
+        WHERE dv.blob_sha256 = sb.sha256
+    )
+    OR EXISTS (
         SELECT 1 FROM import_jobs ij
         WHERE ij.staged_blob_sha256 = sb.sha256
           AND ij.state NOT IN ('completed', 'partial', 'cancelled', 'skipped')
@@ -944,6 +956,7 @@ fn initialize_schema(conn: &Connection, generation_id: &str) -> Result<(), Domai
 
     conn.execute_batch(MIGRATION_0001)
         .map_err(|e| DomainError::new("STORAGE_UNAVAILABLE", format!("migration failed: {e}"), false))?;
+    ensure_editor_schema_columns(conn)?;
 
     let now = Utc::now().timestamp_millis();
     conn.execute(
@@ -970,6 +983,27 @@ fn initialize_schema(conn: &Connection, generation_id: &str) -> Result<(), Domai
 
     // Seed authoritative 31 default settings from Part O
     seed_default_settings(conn, now)?;
+    Ok(())
+}
+
+pub(crate) fn ensure_editor_schema_columns(conn: &Connection) -> Result<(), DomainError> {
+    let schema_error = |error: rusqlite::Error| DomainError::new(
+        "STORAGE_UNAVAILABLE", format!("editor schema upgrade failed: {error}"), false,
+    );
+    for (table, column, migration) in [
+        ("content_drafts", "source_ref_ids_json",
+         "ALTER TABLE content_drafts ADD COLUMN source_ref_ids_json TEXT NOT NULL DEFAULT '[]'"),
+        ("review_issues", "proposal_dependencies_json",
+         "ALTER TABLE review_issues ADD COLUMN proposal_dependencies_json TEXT"),
+    ] {
+        let has_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column], |row| row.get(0),
+        ).map_err(schema_error)?;
+        if !has_column {
+            conn.execute(migration, []).map_err(schema_error)?;
+        }
+    }
     Ok(())
 }
 

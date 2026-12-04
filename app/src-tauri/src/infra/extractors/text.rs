@@ -59,7 +59,10 @@ fn decode_text(bytes: &[u8]) -> Result<String, DomainError> {
 
 pub fn extract_text_bytes(bytes: &[u8], display_name: &str) -> Result<ExtractedDocument, DomainError> {
     let decoded = decode_text(bytes)?;
-    let normalized_full = decoded.replace("\r\n", "\n");
+    Ok(extract_decoded_text(&decoded, display_name))
+}
+
+pub(crate) fn extract_decoded_text(normalized_full: &str, display_name: &str) -> ExtractedDocument {
     let mut blocks = Vec::new();
     let mut order = 0usize;
     let mut cursor = 0usize;
@@ -109,13 +112,13 @@ pub fn extract_text_bytes(bytes: &[u8], display_name: &str) -> Result<ExtractedD
         order += 1;
     }
 
-    Ok(ExtractedDocument {
+    ExtractedDocument {
         format: DocumentFormat::Text,
         display_name: display_name.to_string(),
         page_count: None,
         blocks,
         warnings: Vec::new(),
-    })
+    }
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String, DomainError> {

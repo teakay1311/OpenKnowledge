@@ -274,6 +274,50 @@ fn safety_backup_snapshot_is_standalone_after_marking_a_missing_blob() {
 }
 
 #[test]
+fn safety_restore_rejects_an_archive_that_keeps_a_ready_blob_but_drops_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = Arc::new(AppBootstrap::start(&dir.path().join("data"), &dir.path().join("cache")).unwrap());
+    imported_source(&boot, dir.path());
+    let original = dir.path().join("safety-source.knowledgebackup");
+    create_backup_archive(&boot, &original, "safety", false).unwrap();
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(original).unwrap()).unwrap();
+    let stripped = dir.path().join("safety-without-source.knowledgebackup");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&stripped).unwrap());
+    let mut removed = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().to_string();
+        if name.starts_with("sources/") { removed += 1; continue; }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    archive = zip::ZipArchive::new(std::fs::File::open(&stripped).unwrap()).unwrap();
+    let mut manifest: serde_json::Value = {
+        let mut bytes = Vec::new();
+        archive.by_name("manifest.json").unwrap().read_to_end(&mut bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    manifest["entries"].as_array_mut().unwrap().retain(|e| !e["relative_path"].as_str().unwrap().starts_with("sources/"));
+    let rewritten = dir.path().join("safety-missing-source.knowledgebackup");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&rewritten).unwrap());
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name == "manifest.json" { bytes = serde_json::to_vec(&manifest).unwrap(); }
+        writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    assert!(removed > 0);
+    assert_eq!(validate_restore_archive(&rewritten).unwrap_err().code, "RESTORE_INVALID");
+}
+
+#[test]
 fn matching_compiler_keeps_a_valid_pair_after_a_rejected_duplicate() {
     let doc = knowledge_desktop_lib::infra::extractors::markdown::extract_markdown_str(
         "# Chapter\n## Terms\nAlpha là định nghĩa chung được dùng để minh họa thuật ngữ đầu tiên.\n\nBeta là định nghĩa chung được dùng để minh họa thuật ngữ đầu tiên.\n\nBeta là định nghĩa khác dùng cho thuật ngữ thứ hai trong chương này.\n", "terms.md").unwrap();

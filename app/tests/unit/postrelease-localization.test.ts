@@ -62,3 +62,38 @@ it('localizes incorrect-result controls and question navigation status', async (
   expect(translateUi('Câu 2: Sai','en')).toBe('Question 2: Incorrect');
   expect(translateUi('Câu 3: Chưa làm','en')).toBe('Question 3: Not attempted');
 });
+
+it('translates audit feedback and practice context without leaking internal labels', () => {
+  expect(translateUi('Đã đánh dấu đã xử lý', 'en')).toBe('Marked as resolved');
+  expect(translateUi('Đã bỏ qua mục cần kiểm tra', 'en')).toBe('Review item dismissed');
+  expect(translateUi('Dữ liệu chủ đề vừa thay đổi; vui lòng xác nhận lại thao tác.', 'en')).toBe('The topic data changed. Please confirm again.');
+  expect(translateUi('Ôn tập hằng ngày', 'en')).toBe('Daily review');
+  expect(translateUi('Vòng 4', 'en')).toBe('Round 4');
+  expect(translateUi('Tổng kết chương', 'en')).toBe('Chapter summary');
+});
+
+it('localizes page counts and issue actions without translating document names', async () => {
+  const topic = structuredClone(FIXTURE_TOPICS[0]);
+  topic.sources = [
+    { id: 'a', filename: 'Tài liệu A.pdf', format: 'pdf', pageCount: 1, status: 'ready', sizeLabel: '10 KB' },
+    { id: 'b', filename: 'Tài liệu B.pdf', format: 'pdf', pageCount: 2, status: 'ready', sizeLabel: '20 KB' },
+  ];
+  const { default: LibraryPopups } = await import('../../src/components/library/LibraryPopups.svelte');
+  const { default: ReviewIssuesPanel } = await import('../../src/components/library/ReviewIssuesPanel.svelte');
+  render(LibraryPopups, { spec: 'POP-17', folders: [], targetTopic: topic, onClose: () => {} });
+  render(ReviewIssuesPanel, {
+    issues: [{ id: 'review', kind: 'lesson', title: 'Nội dung gốc', reason: 'Review' }],
+    onResolveIssue: async () => {}, onClose: () => {}, onOpenEditor: () => {}, onApplySelected: () => {},
+  });
+  expect(screen.getByRole('option', { name: 'Tài liệu A.pdf (1 trang)' })).toBeInTheDocument();
+  await settingsStore.update('appearance.locale', 'en');
+  expect(screen.getByRole('option', { name: 'Tài liệu A.pdf (1 page)' })).toBeInTheDocument();
+  expect(screen.getByRole('option', { name: 'Tài liệu B.pdf (2 pages)' })).toBeInTheDocument();
+  expect(screen.getByRole('textbox', { name: 'Page' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Resolve' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+  expect(screen.getByText('Nội dung gốc')).toBeInTheDocument();
+  expect(translateUi('Không thể đọc dữ liệu lúc này. Vui lòng thử lại.', 'en')).toBe('Could not read the data. Try again.');
+  expect(translateUi('Không thể tải bản nháp.', 'en')).toBe('Could not load the draft.');
+  expect(translateUi('Không thể tải lại bài học.', 'en')).toBe('Could not reload the lesson.');
+});

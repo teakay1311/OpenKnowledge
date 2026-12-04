@@ -5,6 +5,7 @@
   const isEn = $derived(settingsStore.values['appearance.locale'] === 'en');
   const t = (text: string) => translateUi(text, settingsStore.values['appearance.locale']);
   import { untrack } from 'svelte';
+  import { ipcCommands, type EditorSourceBlock, type EditorSourceLocator } from '../../lib/ipc/commands';
   import { flashcardClozeError, flashcardClozeIds, GAME_COMPLETION_INPUT_ERROR, GAME_PAIR_INPUT_ERROR, parseGameCompletionInput, parseGamePairRows, qaChoicesError, readFlashcardClozeBlanks } from '../../lib/content/payloads';
   import ModalDialog from '../primitives/ModalDialog.svelte';
   import ConfirmDialog from '../primitives/ConfirmDialog.svelte';
@@ -57,6 +58,9 @@
     targetFolder?: FolderItem | null;
     targetSourceId?: string | null;
     bulkCount?: number;
+    deleteImpactCounts?: Record<string, number> | null;
+    deleteImpactLoading?: boolean;
+    deleteImpactError?: boolean;
     inlinePreview?: boolean;
     submitting?: boolean;
     initialValues?: Record<string, unknown> | null;
@@ -71,6 +75,9 @@
     targetFolder = null,
     targetSourceId = null,
     bulkCount = 0,
+    deleteImpactCounts = null,
+    deleteImpactLoading = false,
+    deleteImpactError = false,
     inlinePreview = false,
     submitting = false,
     initialValues = null,
@@ -155,7 +162,54 @@
   let reprocSlides = $state(true);
   let reprocPractice = $state(true);
   let sourceRefId = $state('');
-  let sourceLocation = $state('1');
+  let sourcePage = $state('1');
+  let sourcePointer = $state('');
+  let sourceQuote = $state('');
+  let sourceBlockId = $state('');
+  let sourceBlocks = $state.raw<EditorSourceBlock[]>([]);
+  let sourceBlocksLoading = $state(false);
+  let sourceBlocksError = $state(false);
+  const sourceOptions = $derived((targetTopic?.sources ?? []).filter((source) => source.status !== 'missing'));
+  const selectedSource = $derived(sourceOptions.find((source) => source.id === sourceRefId));
+
+  $effect(() => {
+    const topicId = targetTopic?.id;
+    const source = selectedSource;
+    sourcePage = '1';
+    sourcePointer = '';
+    sourceQuote = '';
+    sourceBlockId = '';
+    sourceBlocks = [];
+    sourceBlocksError = false;
+    sourceBlocksLoading = false;
+    if (spec !== 'POP-17' || !topicId || !source || source.format === 'pdf' || source.format === 'json' ||
+        !isTauriRuntime() || inlinePreview) return;
+    let cancelled = false;
+    sourceBlocksLoading = true;
+    void ipcCommands.editorSourceBlocks(topicId, source.id).then((blocks) => {
+      if (!cancelled) sourceBlocks = blocks;
+    }).catch(() => {
+      if (!cancelled) sourceBlocksError = true;
+    }).finally(() => {
+      if (!cancelled) sourceBlocksLoading = false;
+    });
+    return () => { cancelled = true; };
+  });
+
+  const sourceLocator = $derived.by<EditorSourceLocator | undefined>(() => {
+    if (selectedSource?.format === 'pdf') {
+      const page = Number(sourcePage);
+      if (/^[1-9][0-9]*$/.test(sourcePage) && Number.isSafeInteger(page) && page <= (selectedSource.pageCount ?? 0)) {
+        return { kind: 'pdf_page', page, rects: [] };
+      }
+      return;
+    }
+    if (selectedSource?.format === 'json') {
+      if (sourcePointer !== '' && !sourcePointer.startsWith('/')) return;
+      return { kind: 'json_pointer', pointer: sourcePointer };
+    }
+    return sourceBlocks.find(({ locator }) => locator.kind === 'text_block' && locator.block_id === sourceBlockId)?.locator;
+  });
 
   function defaultTemplateForSpec(s: LibraryPopupSpec): string | null {
     if (s === 'POP-14-term') return 'F-T02';
@@ -183,7 +237,7 @@
 
   $effect(() => {
     if (spec === 'POP-17' && targetTopic) {
-      const sources = targetTopic.sources;
+      const sources = sourceOptions;
       const curSourceRefId = untrack(() => sourceRefId);
       if (!sources.some((source) => source.id === curSourceRefId)) {
         sourceRefId = sources[0]?.id ?? '';
@@ -317,9 +371,9 @@
     qaType === 'Q-T03' && !inlinePreview && !qaRefAnswer.trim(),
   );
   const sourceOpts = $derived(
-    (targetTopic?.sources ?? []).map((source) => ({
+    sourceOptions.map((source) => ({
       value: source.id,
-      label: source.pageCount ? `${source.filename} (${source.pageCount} trang)` : source.filename,
+      label: source.pageCount ? `${source.filename} (${t(`${source.pageCount} trang`)})` : source.filename,
     })),
   );
 
@@ -335,6 +389,12 @@
         : t("Các chủ đề bên trong");
       return (isEn ? `Folder ${fName} will be deleted. ${countText} will be moved safely to Unclassified.` : `Thư mục ${fName} sẽ bị xóa. ${countText} sẽ được chuyển an toàn về Chưa phân loại.`);
     }
+    if (deleteImpactLoading) {
+      return (isEn ? 'Checking the affected topics before deletion…' : 'Đang kiểm tra dữ liệu sẽ bị ảnh hưởng trước khi xóa…');
+    }
+    if (deleteImpactError) {
+      return (isEn ? 'Could not check the deletion impact. Close this dialog and try again.' : 'Không thể kiểm tra tác động của thao tác xóa. Hãy đóng hộp thoại và thử lại.');
+    }
     if (bulkCount > 1) {
       return (isEn ? `${bulkCount} selected topics, their learning content and review schedules will be permanently deleted. Original files outside the app are unaffected.` : `${bulkCount} chủ đề đã chọn cùng toàn bộ nội dung học và lịch ôn liên quan sẽ bị xóa vĩnh viễn. File gốc ngoài ứng dụng không bị ảnh hưởng.`);
     }
@@ -343,6 +403,18 @@
   });
   const pop11Impacts = $derived.by(() => {
     if (pop11IsFolder) return [];
+    if (deleteImpactCounts) {
+      const count = (key: string) => deleteImpactCounts[key] ?? 0;
+      return [
+        isEn
+          ? `${count('chapters')} chapters · ${count('lessons')} lessons · ${count('flashcards')} Flashcards`
+          : `${count('chapters')} chương · ${count('lessons')} bài học · ${count('flashcards')} Flashcard`,
+        isEn
+          ? `${count('questions')} Q&A questions · ${count('games')} Mini Games`
+          : `${count('questions')} câu Q&A · ${count('games')} bộ Mini Game`,
+      ];
+    }
+    if (deleteImpactLoading || deleteImpactError) return [];
     if (targetTopic && bulkCount <= 1) {
       const slideTotal = targetTopic.chapters.reduce(
         (s, c) => s + c.lessons.reduce((ls, l) => ls + l.slideCount, 0),
@@ -495,6 +567,7 @@
     title={pop11Title}
     description={pop11Description}
     impactItems={pop11Impacts}
+    confirmDisabled={isTauriRuntime() && !inlinePreview && !pop11IsFolder && (deleteImpactLoading || !deleteImpactCounts || deleteImpactError)}
     confirmLabel={pop11ConfirmLabel}
     cancelLabel={t("Hủy")}
     destructive
@@ -809,19 +882,38 @@
 {:else if spec === 'POP-17'}
   <ModalDialog closeDisabled={submitting} title={t("Tham chiếu nguồn")} width={420} popId="POP-17" {inlinePreview} onClose={onClose}>
     {#if sourceOpts.length === 0}
-      <p class="lp-desc">{t("Chủ đề này chưa có tài liệu nguồn để mở.")}</p>
+      <p class="lp-desc">{t("Chủ đề này chưa có tài liệu nguồn khả dụng.")}</p>
     {:else}
-      <Select label={t("Tài liệu nguồn")} bind:value={sourceRefId} options={sourceOpts} />
-      <Input label={t("Trang / vị trí")} bind:value={sourceLocation} />
+      <Select label={t("Tài liệu nguồn")} bind:value={sourceRefId} options={sourceOpts} disabled={submitting} />
+      {#if selectedSource?.format === 'pdf'}
+        <Input label={t("Trang")} bind:value={sourcePage} disabled={submitting} required />
+      {:else if selectedSource?.format === 'json'}
+        <Input label="JSON Pointer" bind:value={sourcePointer} disabled={submitting}
+          hint={t("Để trống để chọn toàn bộ tài liệu JSON.")} />
+      {:else if sourceBlocksLoading}
+        <p role="status">{t("Đang tải các đoạn nguồn…")}</p>
+      {:else if sourceBlocksError || sourceBlocks.length === 0}
+        <p role="status">{t("Không có đoạn nguồn khả dụng.")}</p>
+      {:else}
+        <Select label={t("Đoạn nguồn")} bind:value={sourceBlockId} disabled={submitting}
+          options={[{ value: '', label: t("Chọn đoạn nguồn") }, ...sourceBlocks.flatMap(({ locator, preview }) =>
+            locator.kind === 'text_block' ? [{ value: locator.block_id, label: `${locator.block_id} · ${preview}` }] : [])]} />
+      {/if}
+      <Textarea label={t("Đoạn trích (không bắt buộc)")} bind:value={sourceQuote} disabled={submitting} rows={2} />
     {/if}
     {#snippet footer()}
-      <Button variant="secondary" disabled={submitting} onclick={onClose}>{t("Đóng")}</Button>
+      <Button variant="secondary" disabled={submitting} onclick={onClose}>{t("Hủy")}</Button>
       <Button
         variant="primary"
-        disabled={submitting || sourceOpts.length === 0}
-        onclick={() => onConfirm?.({ sourceId: sourceRefId, sourceLocation })}
+        disabled={submitting || !selectedSource || !sourceLocator}
+        onclick={() => {
+          if (!selectedSource || !sourceLocator) return;
+          onConfirm?.({ selection: {
+            source_version_id: selectedSource.id, locator: sourceLocator, quote: sourceQuote || null,
+          } });
+        }}
       >
-        {t("Mở tài liệu")}
+        {t("Chọn tham chiếu")}
       </Button>
     {/snippet}
   </ModalDialog>

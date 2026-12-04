@@ -415,6 +415,8 @@ const UI_TEXT_EN: Record<string, string> = {
   "Không khả dụng": "Unavailable",
   "Tất cả chương": "All chapters",
   "Ghép cặp": "Matching",
+  "Đúng một phần": "Partially correct",
+  "Nhiều chương trong chủ đề này chưa được mở khóa. Hãy hoàn thành bài học và tổng kết chương tương ứng trước khi luyện tập.": "Multiple chapters in this topic are still locked. Complete the relevant lessons and chapter summaries before practicing.",
   "Chưa có bộ ghép cặp": "No matching sets yet",
   "Khả dụng": "Available",
   "Thiếu dữ liệu": "Insufficient content",
@@ -572,7 +574,17 @@ const UI_TEXT_EN: Record<string, string> = {
   ". Cần tối thiểu 2 dòng.": ". At least two lines are required.",
   "Tham chiếu nguồn": "Source references",
   "Chủ đề này chưa có tài liệu nguồn để mở.": "This topic has no source documents to open.",
+  "Trang": "Page",
   "Trang / vị trí": "Page / location",
+  "Chủ đề này chưa có tài liệu nguồn khả dụng.": "This topic has no available source documents.",
+  "Để trống để chọn toàn bộ tài liệu JSON.": "Leave blank to select the entire JSON document.",
+  "Đang tải các đoạn nguồn…": "Loading source blocks…",
+  "Không có đoạn nguồn khả dụng.": "No source blocks available.",
+  "Đoạn nguồn": "Source block",
+  "Chọn đoạn nguồn": "Select a source block",
+  "Đoạn trích (không bắt buộc)": "Quote (optional)",
+  "Chọn tham chiếu": "Select reference",
+  "Tài liệu nguồn đã gỡ": "Detached source document",
   "Mở tài liệu": "Open document",
   "Tổng hợp lại kiến thức": "Reprocess knowledge",
   "Tạo đề xuất cập nhật cho": "Create update proposals for",
@@ -942,6 +954,10 @@ const UI_TEXT_EN: Record<string, string> = {
   "Không thể lưu thư mục sao lưu.": "Could not save the backup folder.",
   "Đã chọn thư mục sao lưu mẫu": "Sample backup folder selected",
   "Không thể kiểm tra dữ liệu sẽ xóa. Vui lòng thử lại.": "Could not check the data to delete. Please retry.",
+  "Ôn tập hằng ngày": "Daily review",
+  "Không thể kiểm tra dữ liệu sẽ xóa.": "Could not check the data to delete.",
+  "Đang tải số liệu tác động. Vui lòng chờ.": "Checking what will be deleted. Please wait.",
+  "Dữ liệu chủ đề vừa thay đổi; vui lòng xác nhận lại thao tác.": "The topic data changed. Please confirm again.",
   "Ôn tập hằng ngày / Flashcard": "Daily review / Flashcards",
   "Mở thông tin phiên ôn": "Open review session information",
   "Đang chờ lặp lại thẻ ngắn hạn": "Waiting for a short-term repeat",
@@ -1007,6 +1023,13 @@ const UI_TEXT_EN: Record<string, string> = {
   "Không có đề xuất phù hợp để cập nhật": "No matching update proposals",
   "Giữ bản cũ": "Keep current version",
   "Bỏ đề xuất": "Discard proposal",
+  "Đã đánh dấu đã xử lý": "Marked as resolved",
+  "Đã bỏ qua mục cần kiểm tra": "Review item dismissed",
+  "Không thể cập nhật mục cần kiểm tra.": "Could not update the review item.",
+  "Đã áp dụng đề xuất nhưng chưa tải lại được nội dung bài học. Hãy thử lại.": "The proposal was applied. Try reloading the lesson.",
+  "Không thể đọc dữ liệu lúc này. Vui lòng thử lại.": "Could not read the data. Try again.",
+  "Không thể tải bản nháp.": "Could not load the draft.",
+  "Không thể tải lại bài học.": "Could not reload the lesson.",
   "Đã bỏ đề xuất": "Proposal discarded",
   "Không thể bỏ đề xuất.": "Could not discard the proposal.",
   "Chủ đề đã tồn tại": "Existing topic",
@@ -1019,6 +1042,8 @@ const UI_TEXT_EN: Record<string, string> = {
 export function translateUi(text: string, locale: Locale): string {
   if (locale !== 'en') return text;
   if (UI_TEXT_EN[text]) return UI_TEXT_EN[text];
+  const pageCount = /^(\d+) trang$/.exec(text);
+  if (pageCount) return `${pageCount[1]} ${pageCount[1] === '1' ? 'page' : 'pages'}`;
   const lessonCount = /^(\d+) bài học · (\d+) bài hoàn thành$/.exec(text);
   if (lessonCount) return `${lessonCount[1]} lessons · ${lessonCount[2]} completed`;
   const counts = /^(\d+) (bài học|thẻ khả dụng|câu hỏi khả dụng|vòng khả dụng|thẻ đã đánh giá|thẻ|câu|vòng|phút|câu hỏi|loại game)$/.exec(text);
@@ -1039,6 +1064,7 @@ export function translateUi(text: string, locale: Locale): string {
   const chapterSection=/^Chương (\d+) \/ (Tổng kết|Ôn luyện|Flashcard|Q&A|Mini Game|Kết quả)$/.exec(text);
   if(chapterSection){const labels:Record<string,string>={'Tổng kết':'Summary','Ôn luyện':'Practice','Flashcard':'Flashcards','Q&A':'Q&A','Mini Game':'Mini Game','Kết quả':'Results'};return `Chapter ${chapterSection[1]} / ${labels[chapterSection[2]]}`;}
   const messages: [RegExp,(m:RegExpExecArray)=>string][] = [
+    [/^Vòng (\d+)$/,m=>`Round ${m[1]}`],
     [/^Đã xuất (\d+) chủ đề ra tệp JSON$/,m=>`Exported ${m[1]} topics to JSON`],
     [/^Đã tạo thư mục “([\s\S]*)”$/,m=>`Created folder “${m[1]}”`],
     [/^Đã tạo chủ đề “([\s\S]*)”$/,m=>`Created topic “${m[1]}”`],

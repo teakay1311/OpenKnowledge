@@ -1304,7 +1304,7 @@ mod tests {
     #[test]
     fn build_metadata_uses_the_released_version() {
         // About (menu.rs) and the backup manifest both read CARGO_PKG_VERSION.
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.3");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.4");
     }
 
     #[test]

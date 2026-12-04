@@ -15,6 +15,7 @@ it('B13 keeps standalone total review and an empty gate checklist free of sample
   render(ResultAndTotalViews, { view: 'total-review', topic });
   expect(screen.queryByText(/Chương 1\. Kiến thức nền tảng/)).toBeNull();
   render(LearningPopups, { spec: 'POP-23', lessonChecklist: [] });
+  expect(screen.getByTestId('popup-pop-23').querySelector('.lp-checklist')).toBeNull();
   expect(screen.queryByText(/Bài 1\. Prompt là gì/)).toBeNull();
 });
 

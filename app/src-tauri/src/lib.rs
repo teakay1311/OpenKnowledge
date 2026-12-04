@@ -6,7 +6,7 @@ mod menu;
 
 use app_services::bootstrap::AppBootstrap;
 use domain::types::IpcResult;
-use ipc::AppServices;
+use ipc::{run_blocking, AppServices};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -81,47 +81,72 @@ fn close_settings_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn sync_settings_broadcast(
+async fn sync_settings_broadcast(
     app: AppHandle, svc: State<'_, AppServices>, payload: serde_json::Value, generation: String,
 ) -> Result<(), String> {
-    let meta = svc.boot.db.current_meta().map_err(|error| error.code)?;
-    if meta.generation_id != generation {
-        return Err("STALE_GENERATION".into());
+    let svc = svc.inner().clone();
+    let request_id = Uuid::new_v4().to_string();
+    let result = run_blocking(request_id.clone(), move || {
+        let meta = match svc.boot.db.current_meta() {
+            Ok(meta) => meta,
+            Err(error) => return IpcResult::err(request_id, generation, error),
+        };
+        if meta.generation_id != generation {
+            return IpcResult::err(request_id, generation, domain::types::DomainError::new(
+                "STALE_GENERATION", "STALE_GENERATION", false,
+            ));
+        }
+        let emitted = app.emit(
+            "knowledge://settings-sync",
+            serde_json::json!({ "values": payload, "generation": generation }),
+        ).map_err(|error| error.to_string());
+        IpcResult::ok(request_id, generation, meta.data_revision, meta.event_sequence, emitted)
+    }).await?;
+    match result {
+        IpcResult::Ok { data, .. } => data,
+        IpcResult::Error { error, .. } => Err(error.code),
+        IpcResult::Cancelled { .. } => Err("CANCELLED".into()),
     }
-    app.emit("knowledge://settings-sync", serde_json::json!({ "values": payload, "generation": generation }))
-        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-fn get_notification_permission_status(app: AppHandle, svc: State<'_, AppServices>) -> IpcResult<String> {
-    let status = match app.notification().permission_state() {
-        Ok(state) => format!("{state:?}").to_lowercase(),
-        Err(_) => "denied".to_string(),
-    };
-    let meta = svc.boot.db.current_meta().ok();
-    IpcResult::ok(
-        Uuid::new_v4().to_string(),
-        meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
-        meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
-        meta.as_ref().map(|m| m.event_sequence).unwrap_or(0),
-        status,
-    )
+async fn get_notification_permission_status(app: AppHandle, svc: State<'_, AppServices>) -> Result<IpcResult<String>, String> {
+    let svc = svc.inner().clone();
+    let request_id = Uuid::new_v4().to_string();
+    run_blocking(request_id.clone(), move || {
+        let status = match app.notification().permission_state() {
+            Ok(state) => format!("{state:?}").to_lowercase(),
+            Err(_) => "denied".to_string(),
+        };
+        let meta = svc.boot.db.current_meta().ok();
+        IpcResult::ok(
+            request_id,
+            meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
+            meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
+            meta.as_ref().map(|m| m.event_sequence).unwrap_or(0),
+            status,
+        )
+    }).await
 }
 
 #[tauri::command]
-fn request_notification_permission(app: AppHandle, svc: State<'_, AppServices>) -> IpcResult<String> {
-    let status = match app.notification().request_permission() {
-        Ok(state) => format!("{state:?}").to_lowercase(),
-        Err(_) => "denied".to_string(),
-    };
-    let meta = svc.boot.db.current_meta().ok();
-    IpcResult::ok(
-        Uuid::new_v4().to_string(),
-        meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
-        meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
-        meta.as_ref().map(|m| m.event_sequence).unwrap_or(0),
-        status,
-    )
+async fn request_notification_permission(app: AppHandle, svc: State<'_, AppServices>) -> Result<IpcResult<String>, String> {
+    let svc = svc.inner().clone();
+    let request_id = Uuid::new_v4().to_string();
+    run_blocking(request_id.clone(), move || {
+        let status = match app.notification().request_permission() {
+            Ok(state) => format!("{state:?}").to_lowercase(),
+            Err(_) => "denied".to_string(),
+        };
+        let meta = svc.boot.db.current_meta().ok();
+        IpcResult::ok(
+            request_id,
+            meta.as_ref().map(|m| m.generation_id.clone()).unwrap_or_default(),
+            meta.as_ref().map(|m| m.data_revision).unwrap_or(0),
+            meta.as_ref().map(|m| m.event_sequence).unwrap_or(0),
+            status,
+        )
+    }).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -379,6 +404,9 @@ pub fn run() {
             ipc::get_delete_topics_impact,
             ipc::delete_topics,
             ipc::load_content_draft,
+            ipc::load_content_editor_draft,
+            ipc::editor_source_blocks,
+            ipc::validate_editor_source_selection,
             ipc::save_content_draft,
             ipc::publish_content_revision,
             ipc::detach_source,

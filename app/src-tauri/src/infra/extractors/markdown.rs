@@ -21,19 +21,53 @@ fn table_cost(width: usize, rows: usize, remaining: usize) -> Option<usize> {
     (width <= MAX_TABLE_COLUMNS && cells <= remaining).then_some(cells)
 }
 
-// GFM parsing itself pads sparse rows while building its tree. Inspect paragraph
-// extents with table support disabled before handing the document to that parser.
-fn bounded_table_input(raw: &str) -> (Cow<'_, str>, BTreeMap<usize, Range<usize>>) {
-    let mut rejected = BTreeMap::new();
-    let mut remaining = MAX_TABLE_CELLS;
-    if !raw.contains('|') { return (Cow::Borrowed(raw), rejected); }
+// GFM parsing pads sparse rows before yielding events. Use the ranges from
+// parsing with tables disabled, including inline content directly in tight items.
+fn table_candidate_ranges(raw: &str) -> Vec<(Range<usize>, bool, bool)> {
+    let mut ranges = Vec::new();
+    let mut stack = Vec::new();
+    let mut direct_item_text: Option<Range<usize>> = None;
     for (event, range) in Parser::new(raw).into_offset_iter() {
-        if !matches!(event, Event::Start(Tag::Paragraph | Tag::Heading { .. })) { continue; }
+        let inline = matches!(&event,
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+            | Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak
+        );
+        if stack.last() == Some(&TagEnd::Item) {
+            if inline {
+                let span = direct_item_text.get_or_insert(range.clone());
+                span.end = range.end;
+            } else if let Some(mut span) = direct_item_text.take() {
+                if raw.as_bytes().get(span.end) == Some(&b'\r') { span.end += 1; }
+                if raw.as_bytes().get(span.end) == Some(&b'\n') { span.end += 1; }
+                ranges.push((span, true, stack.iter().any(|tag| matches!(tag, TagEnd::BlockQuote(_)))));
+            }
+        }
+        match event {
+            Event::Start(tag) => {
+                if matches!(tag, Tag::Paragraph | Tag::Heading { .. }) {
+                    let quoted = stack.iter().any(|tag| matches!(tag, TagEnd::BlockQuote(_)));
+                    ranges.push((range, quoted || stack.contains(&TagEnd::Item), quoted));
+                }
+                stack.push(tag.to_end());
+            }
+            Event::End(_) => { stack.pop(); }
+            _ => {}
+        }
+    }
+    ranges.sort_by_key(|(range, _, _)| range.start);
+    ranges
+}
+
+fn bounded_table_input(raw: &str, mut remaining: usize) -> (Cow<'_, str>, BTreeMap<usize, Range<usize>>) {
+    let mut rejected = BTreeMap::new();
+    if !raw.contains('|') { return (Cow::Borrowed(raw), rejected); }
+    for (range, nested, quoted) in table_candidate_ranges(raw) {
         let mut lines = raw[range.clone()].split_inclusive('\n');
         let mut start = range.start;
         let Some(mut head) = lines.next() else { continue; };
         while let Some(line) = lines.next() {
-            let delimiter = line.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '>').trim_end();
+            let trim_prefix = |c: char| c.is_ascii_whitespace() || (quoted && c == '>');
+            let delimiter = line.trim_start_matches(trim_prefix).trim_end();
             if head.contains('|') && delimiter.contains('|') && delimiter.contains('-') {
                 let mut width = 0;
                 let separator = delimiter.strip_prefix('|').unwrap_or(delimiter);
@@ -46,7 +80,14 @@ fn bounded_table_input(raw: &str) -> (Cow<'_, str>, BTreeMap<usize, Range<usize>
                     // The two-line header probe cannot expand a sparse body.
                     let header_end = start + head.len() + line.len();
                     let header = &raw[start..header_end];
-                    if Parser::new_ext(header, Options::ENABLE_TABLES).any(|e| matches!(e, Event::Start(Tag::Table(_)))) {
+                    // The table probe has no surrounding quote or list, so
+                    // normalize its container indentation without changing source offsets.
+                    let probe = if nested {
+                        Cow::Owned(format!("{}\n{}\n", head.trim_start_matches(trim_prefix).trim_end(), delimiter))
+                    } else {
+                        Cow::Borrowed(header)
+                    };
+                    if Parser::new_ext(&probe, Options::ENABLE_TABLES).any(|e| matches!(e, Event::Start(Tag::Table(_)))) {
                         let rows = 1 + lines.count();
                         if let Some(cost) = table_cost(width, rows, remaining) { remaining -= cost; }
                         else { rejected.insert(start, start..range.end); }
@@ -69,14 +110,17 @@ fn bounded_table_input(raw: &str) -> (Cow<'_, str>, BTreeMap<usize, Range<usize>
 }
 
 pub fn extract_markdown(path: &Path, display_name: &str) -> Result<ExtractedDocument, DomainError> {
+    let raw = read_markdown(path)?;
+    extract_markdown_str(&raw, display_name)
+}
+
+pub(crate) fn read_markdown(path: &Path) -> Result<String, DomainError> {
     let meta = fs::metadata(path)
         .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
     if meta.len() > MAX_MARKDOWN_BYTES {
         return Err(DomainError::new("UNSUPPORTED_FORMAT", "Tệp Markdown vượt quá giới hạn 64 MB.", false));
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))?;
-    extract_markdown_str(&raw, display_name)
+    fs::read_to_string(path).map_err(|e| DomainError::new("READ_FAILED", e.to_string(), false))
 }
 
 pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDocument, DomainError> {
@@ -84,10 +128,11 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
 
-    let (input, rejected) = bounded_table_input(raw);
+    let (input, rejected) = bounded_table_input(raw, MAX_TABLE_CELLS);
     let parser = Parser::new_ext(&input, opts).into_offset_iter();
     let mut remaining = MAX_TABLE_CELLS;
     let mut skipped_table = None;
+    let mut reported_tables = std::collections::BTreeSet::new();
     let mut warnings = Vec::new();
     let mut blocks = Vec::new();
     let mut order = 0usize;
@@ -118,20 +163,15 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
             if matches!(ev, Event::End(TagEnd::Table)) { skipped_table = None; }
             continue;
         }
-        if matches!(ev, Event::Text(_) | Event::SoftBreak | Event::HardBreak)
-            && rejected.range(..=range.start).next_back().is_some_and(|(_, masked)| {
-                range.start < masked.end && range.end <= masked.end
-            })
-        {
-            continue;
-        }
+        let masked_text = matches!(ev, Event::Text(_) | Event::SoftBreak | Event::HardBreak)
+            .then(|| rejected.range(..=range.start).next_back())
+            .flatten()
+            .map(|(_, masked)| masked)
+            .filter(|masked| range.start < masked.end && range.end <= masked.end);
         let oversized = match &ev {
-            // A masked table can begin in the middle of a paragraph when the preceding text line
-            // has no blank separator, so match the overlap instead of the exact start offset.
-            Event::Start(Tag::Paragraph) => rejected
-                .values()
-                .find(|masked| masked.start >= range.start && masked.start < range.end)
-                .cloned(),
+            Event::Start(Tag::Paragraph) => rejected.range(range.start..range.end)
+                .next().map(|(_, masked)| masked.clone()),
+            _ if masked_text.is_some() => masked_text.cloned(),
             Event::Start(Tag::Table(cols)) => {
                 let rows = raw[range.clone()].lines().count().saturating_sub(1);
                 if let Some(cost) = table_cost(cols.len(), rows, remaining) {
@@ -145,8 +185,9 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
             _ => None,
         };
         if let Some(source) = oversized {
+            if !reported_tables.insert(source.start) { continue; }
             // Inside a list, the text events below already append this prefix to the item.
-            let leading = raw[range.start..source.start].trim();
+            let leading = raw.get(range.start..source.start).unwrap_or("").trim();
             if !in_list_item && !leading.is_empty() {
                 let id = format!("md-b{}", order);
                 let norm: String = leading.nfc().collect();
@@ -452,4 +493,47 @@ pub fn extract_markdown_str(raw: &str, display_name: &str) -> Result<ExtractedDo
         blocks,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_tables_use_the_same_cell_budget_and_keep_source_offsets() {
+        for (first, next) in [("> ", "> "), ("1000. ", "      ")] {
+            let doc = format!("Tiếng Việt\n\n{first}| A | B |\n{next}| - | - |\n{next}| a | b |\n\nKết.\n");
+            let (normal, no_warnings) = bounded_table_input(&doc, 4);
+            assert_eq!(normal, doc);
+            assert!(no_warnings.is_empty());
+            assert!(extract_markdown_str(&doc, "nested.md").unwrap().blocks.iter()
+                .any(|block| block.kind == BlockKind::Table));
+            let (masked, rejected) = bounded_table_input(&doc, 3);
+            let start = doc.find("| A").unwrap();
+            assert_eq!(rejected.len(), 1);
+            let range = rejected.get(&start).unwrap();
+            assert!(doc.is_char_boundary(range.start) && doc.is_char_boundary(range.end));
+            assert_eq!(masked.len(), doc.len());
+            assert!(masked.starts_with("Tiếng Việt") && masked.ends_with("Kết.\n"));
+        }
+    }
+
+    #[test]
+    fn masks_oversized_tight_list_table_before_gfm_parsing() {
+        let header = format!("|{}", "h|".repeat(MAX_TABLE_COLUMNS + 1));
+        let delimiter = format!("|{}", "-|".repeat(MAX_TABLE_COLUMNS + 1));
+        let raw = format!("- Before\n- {header}\n  {delimiter}\n  |v|\n- After\n");
+        let (masked, regions) = bounded_table_input(&raw, MAX_TABLE_CELLS);
+        let start = raw.find(&header).unwrap();
+        let end = raw.find("- After").unwrap();
+        assert_eq!(regions.values().cloned().collect::<Vec<_>>(), [start..end]);
+        assert_eq!(masked.len(), raw.len());
+        assert!(!Parser::new_ext(&masked, Options::ENABLE_TABLES)
+            .any(|event| matches!(event, Event::Start(Tag::Table(_)))));
+        let doc = extract_markdown_str(&raw, "tight.md").unwrap();
+        let unresolved = doc.blocks.iter().filter(|block| block.unresolved_reason.is_some()).count();
+        assert_eq!(unresolved, 1);
+        assert_eq!(doc.blocks.iter().flat_map(|block| &block.list_items)
+            .map(String::as_str).collect::<Vec<_>>(), ["Before", "After"]);
+    }
 }

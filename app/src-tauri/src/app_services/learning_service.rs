@@ -884,18 +884,38 @@ impl LearningService {
             "start_or_resume_session",
             &payload,
             |ctx| {
+                let mut retry_game_type = game_type.map(str::to_string);
                 if let Some(source) = retry_source_session_id {
-                    let valid: bool = ctx.tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE id=?1 AND status IN ('completed_full','completed_partial')
-                         AND topic_id IS ?2 AND chapter_id IS ?3 AND mode=?4 AND game_type IS ?5)",
-                        params![source, topic_id, chapter_id, mode, game_type], |r| r.get(0)).map_err(read_failed)?;
-                    if !valid { return Err(DomainError::invalid_input("retry_source_session_id", "Retry source scope or status is invalid.")); }
+                    let source_row: Option<(String, Option<String>, Option<String>, String, Option<String>)> = ctx.tx.query_row(
+                        "SELECT status, topic_id, chapter_id, mode, game_type FROM learning_sessions WHERE id=?1",
+                        [source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    ).optional().map_err(read_failed)?;
+                    let Some((status, source_topic, source_chapter, source_mode, source_game_type)) = source_row else {
+                        return Err(DomainError::invalid_input("retry_source_session_id", "Retry source scope or status is invalid."));
+                    };
+                    if !matches!(status.as_str(), "completed_full" | "completed_partial")
+                        || source_topic.as_deref() != topic_id || source_chapter.as_deref() != chapter_id
+                        || source_mode != mode {
+                        return Err(DomainError::invalid_input("retry_source_session_id", "Retry source scope or status is invalid."));
+                    }
+                    if mode == "qa" {
+                        if let Some(requested) = retry_game_type.as_deref() {
+                            if source_game_type.as_deref().is_some_and(|source_type| source_type != requested) {
+                                return Err(DomainError::invalid_input("retry_source_session_id", "Retry source question type does not match."));
+                            }
+                        } else if source_game_type.is_some() {
+                            retry_game_type = source_game_type.clone();
+                        }
+                    } else if source_game_type != retry_game_type {
+                        return Err(DomainError::invalid_input("retry_source_session_id", "Retry source game type does not match."));
+                    }
                     if let Some(sid) = resume_session_id {
-                        let expected = format!("{}:{}:{}:{}:{}:retry-source:{}",scope_kind,topic_id.unwrap_or("all"),chapter_id.unwrap_or("all"),mode,game_type.unwrap_or(submode),source);
+                        let expected = format!("{}:{}:{}:{}:{}:retry-source:{}",scope_kind,topic_id.unwrap_or("all"),chapter_id.unwrap_or("all"),mode,retry_game_type.as_deref().unwrap_or(submode),source);
                         let compatible: bool = ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE id=?1 AND session_key=?2)",params![sid,expected],|r|r.get(0)).map_err(read_failed)?;
                         if !compatible {return Err(DomainError::invalid_input("resume_session_id","Retry source does not match the session."));}
                     }
                 }
+                let game_type = retry_game_type.as_deref();
                 if resume_only {
                     let sid=resume_session_id.ok_or_else(||DomainError::invalid_input("resume_session_id","Thiếu mã phiên."))?;
                     let exists:bool=ctx.tx.query_row("SELECT EXISTS(SELECT 1 FROM learning_sessions WHERE id=?1)",[sid],|r|r.get(0)).map_err(read_failed)?;
@@ -1165,12 +1185,16 @@ impl LearningService {
 
                 if candidate_ids.is_empty() {
                     if !locked_missing.is_empty() && !(scope_kind == "global" && submode == "due") {
-                        return Err(DomainError::new(
+                        let mut error = DomainError::new(
                             "LEARNING_GATE_LOCKED",
                             "Cần hoàn thành bài học và tổng kết chương trước khi luyện tập.",
                             false,
                         )
-                        .with_affected(locked_missing));
+                        .with_affected(locked_missing.clone());
+                        if let Some(chapter_id) = missing_gate_chapter_id(&ctx.tx, &locked_missing)? {
+                            error = error.with_detail("chapter_id", json!(chapter_id));
+                        }
+                        return Err(error);
                     }
                     if !invalid_quizzes.is_empty() {
                         return Err(DomainError::new("NO_ELIGIBLE_CONTENT","Nội dung câu hỏi của vòng chơi không hợp lệ.",false)
@@ -3113,16 +3137,59 @@ fn verify_practice_item_gate(
     verify_session_item_entity_valid(conn, entity_id, revision_id, check_recall)?;
     match evaluate_entity_gate_cached(conn, entity_id, &mut GateEvalCache::default())? {
         GateDecision::Eligible => Ok(()),
-        GateDecision::Locked { .. } => Err(DomainError::new(
-            "LEARNING_GATE_LOCKED",
-            "Cần hoàn thành phần đọc bắt buộc trước khi luyện tập.",
-            false,
-        )),
+        GateDecision::Locked { missing_ids } => {
+            let mut error = DomainError::new(
+                "LEARNING_GATE_LOCKED",
+                "Cần hoàn thành phần đọc bắt buộc trước khi luyện tập.",
+                false,
+            )
+            .with_affected(missing_ids.clone());
+            if let Some(chapter_id) = missing_gate_chapter_id(conn, &missing_ids)? {
+                error = error.with_detail("chapter_id", json!(chapter_id));
+            }
+            Err(error)
+        }
         GateDecision::Unavailable { .. } => Err(DomainError::new(
             "INVALID_STATE",
             "Nội dung hoặc tổng kết chương đang không khả dụng.",
             false,
         )),
+    }
+}
+
+/// Returns the chapter shared by every missing gate item. A gate error may
+/// include lessons and their chapter summary, so resolve the parent chapter
+/// rather than assuming the affected IDs are lessons themselves.
+fn missing_gate_chapter_id(
+    conn: &Connection,
+    missing_ids: &[String],
+) -> Result<Option<String>, DomainError> {
+    let mut chapter_ids = std::collections::BTreeSet::new();
+    for missing_id in missing_ids {
+        // Climb lesson/summary/KU/slide ancestors until the owning chapter.
+        let chapter_id: Option<String> = conn
+            .query_row(
+                "WITH RECURSIVE ancestors(id, parent_id, kind, depth) AS (
+                     SELECT id, parent_id, kind, 0 FROM entities WHERE id = ?1
+                     UNION ALL
+                     SELECT e.id, e.parent_id, e.kind, ancestors.depth + 1
+                     FROM entities e JOIN ancestors ON e.id = ancestors.parent_id
+                     WHERE ancestors.depth < 4
+                 )
+                 SELECT id FROM ancestors WHERE kind = 'chapter' LIMIT 1",
+                [missing_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(read_failed)?;
+        if let Some(chapter_id) = chapter_id {
+            chapter_ids.insert(chapter_id);
+        }
+    }
+    if chapter_ids.len() == 1 {
+        Ok(chapter_ids.into_iter().next())
+    } else {
+        Ok(None)
     }
 }
 
@@ -4534,6 +4601,12 @@ mod tests {
             .start_or_resume_session("rs0", Some(&gen), "chapter", Some(&tid), Some(&ch_id), "flashcard", "scheduled", None, None, None)
             .unwrap_err();
         assert_eq!(lock_err.code, "LEARNING_GATE_LOCKED");
+        assert_eq!(lock_err.details.as_ref().unwrap().get("chapter_id"), Some(&json!(ch_id)));
+        let topic_lock = lrn.start_or_resume_session(
+            "topic-locked", Some(&gen), "topic", Some(&tid), None, "flashcard", "scheduled", None, None, None,
+        ).unwrap_err();
+        assert_eq!(topic_lock.code, "LEARNING_GATE_LOCKED");
+        assert_eq!(topic_lock.details.as_ref().unwrap().get("chapter_id"), Some(&json!(ch_id)));
 
         // 2. Complete lesson & chapter summary -> unlocks Gate!
         lrn.complete_lesson("rl1", Some(&gen), &les_id, &slide_ids).unwrap();

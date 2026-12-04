@@ -121,8 +121,9 @@ fn oversized_table_in_list_keeps_one_copy_and_links_to_the_imported_source() {
 
 #[test]
 fn audited_database_commands_run_off_the_ui_thread() {
-    let source = include_str!("../src/ipc/mod.rs");
-    for name in [
+    let ipc = include_str!("../src/ipc/mod.rs");
+    let lib = include_str!("../src/lib.rs");
+    for (source, names) in [(ipc, &[
         "get_task_snapshot",
         "list_folders",
         "create_folder",
@@ -153,15 +154,26 @@ fn audited_database_commands_run_off_the_ui_thread() {
         "get_settings_snapshot",
         "save_shortcut",
         "reset_settings",
-    ] {
-        let signature = format!("pub async fn {name}(");
-        let body = source
-            .split_once(&signature)
-            .unwrap_or_else(|| panic!("{name} must be async"))
-            .1
-            .split_once("\n}")
-            .expect("handler end")
-            .0;
-        assert!(body.contains("run_blocking("), "{name} must dispatch blocking work");
+        "bootstrap_app",
+        "release_import_handles",
+        "open_data_folder",
+        "open_model_folder",
+        "request_ai_shutdown",
+    ][..]), (lib, &[
+        "sync_settings_broadcast",
+        "get_notification_permission_status",
+        "request_notification_permission",
+    ][..])] {
+        for name in names {
+            let signature = format!("async fn {name}(");
+            let body = source
+                .split_once(&signature)
+                .unwrap_or_else(|| panic!("{name} must be async"))
+                .1
+                .split_once("\n}")
+                .expect("handler end")
+                .0;
+            assert!(body.contains("run_blocking("), "{name} must dispatch blocking work");
+        }
     }
 }

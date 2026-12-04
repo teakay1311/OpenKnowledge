@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS content_drafts (
     entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
     base_revision_id TEXT REFERENCES content_revisions(id) ON DELETE SET NULL,
     payload_json TEXT NOT NULL,
+    source_ref_ids_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_drafts_entity ON content_drafts(entity_id);
@@ -192,6 +193,7 @@ CREATE TABLE IF NOT EXISTS review_issues (
     state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'resolved', 'dismissed')),
     old_payload_json TEXT,
     proposed_payload_json TEXT,
+    proposal_dependencies_json TEXT,
     source_label TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL

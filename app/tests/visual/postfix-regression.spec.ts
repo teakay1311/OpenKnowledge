@@ -99,6 +99,7 @@ async function openTopic(page: Page, variant: 'default' | 'standalone' | 'last-l
             list_folders: [],
             record_topic_access: true,
             load_content_draft: null,
+            load_content_editor_draft: null,
             publish_content_revision: true,
             complete_lesson: true,
             start_or_resume_session: {id:'standalone-session',session_key:'topic:postfix-topic:all:flashcard:practice',scope_kind:'topic',topic_id:topic.id,chapter_id:null,mode:'flashcard',submode:'practice',game_type:null,status:'active',session_version:1,lease_id:'lease',cursor_index:0,planned_count:1,active_duration_ms:0,items:[{id:'occurrence',ordinal:0,entity_id:'card',revision_id:'card-revision',item_kind:'F-T02',phase:'front',assisted:false,skip_count:0,first_revealed:false,public_payload:{template_id:'F-T02',term:'Thuật toán'}}]},
